@@ -1,0 +1,1765 @@
+import crypto from 'node:crypto';
+import type { IncomingMessage } from 'node:http';
+import { eq, inArray } from 'drizzle-orm';
+import { fromZonedTime, formatInTimeZone } from 'date-fns-tz';
+import { db } from '../../db/index.js';
+import * as schema from '../../db/schema.js';
+import {
+  ensureLiveSyncSchema,
+  getSyncStateValue,
+  setSyncStateValue,
+} from '../../db/syncSchemaInit.js';
+import { formatPtSessionForGoogleCalendar } from '../../integrations/googleCalendar.js';
+import {
+  autoCompletePastScheduledPtSessions,
+  resolveRestoredPtSessionRate,
+} from '../../db/scheduleQueries.js';
+import { SYNC_KEYS } from './manusClient.js';
+import {
+  dismissCalendarCancellationNotices,
+  recordCalendarCancellationNotices,
+  type CalendarCancellationNotice,
+} from './manusInboundSync.js';
+
+export const GCAL_KEYS = {
+  CLIENT_ID: 'gcal_client_id',
+  CLIENT_SECRET: 'gcal_client_secret',
+  ACCESS_TOKEN: 'gcal_access_token',
+  REFRESH_TOKEN: 'gcal_refresh_token',
+  TOKEN_EXPIRES_AT: 'gcal_token_expires_at',
+  CALENDAR_ID: 'gcal_calendar_id',
+  ACCOUNT_EMAIL: 'gcal_account_email',
+  CALENDAR_SUMMARY: 'gcal_calendar_summary',
+  OAUTH_STATE: 'gcal_oauth_state',
+  LAST_SYNC_AT: 'gcal_last_sync_at',
+  LAST_SYNC_ERROR: 'gcal_last_sync_error',
+  LAST_SYNC_SUMMARY: 'gcal_last_sync_summary',
+} as const;
+
+const GOOGLE_AUTH_ENDPOINT = 'https://accounts.google.com/o/oauth2/v2/auth';
+const GOOGLE_TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token';
+const GOOGLE_REVOKE_ENDPOINT = 'https://oauth2.googleapis.com/revoke';
+const GOOGLE_CALENDAR_API_BASE = 'https://www.googleapis.com/calendar/v3';
+const GOOGLE_CALENDAR_SCOPE = 'https://www.googleapis.com/auth/calendar';
+
+const ISO_DOW_TO_RRULE_DAY = ['', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA', 'SU'] as const;
+
+let activeDirectGcalSync: Promise<DirectGoogleCalendarSyncResult> | null = null;
+
+export interface GoogleCalendarConfigInfo {
+  clientId: string;
+  clientSecret: string;
+  calendarId: string;
+  configuredViaEnv: boolean;
+}
+
+export interface DirectGoogleCalendarStatus {
+  connected: boolean;
+  configured: boolean;
+  configuredViaEnv: boolean;
+  accountEmail: string | null;
+  calendarId: string;
+  calendarSummary: string | null;
+  lastSyncAt: string | null;
+  lastSyncError: string | null;
+  lastSyncSummary: {
+    rescheduledCount: number;
+    cancelledCount: number;
+    createdCount: number;
+    restoredCount?: number;
+  } | null;
+  redirectUri: string;
+}
+
+export interface RescheduledSessionSummary {
+  sessionId: string;
+  clientId: string;
+  clientName: string;
+  oldStartDatetime: string;
+  newStartDatetime: string;
+}
+
+export interface DirectGoogleCalendarSyncResult {
+  scanned: boolean;
+  rescheduledCount: number;
+  rescheduledSessions: RescheduledSessionSummary[];
+  cancelledCount: number;
+  autoCancelled: CalendarCancellationNotice[];
+  createdCount: number;
+  restoredCount?: number;
+  calendarScanError: string | null;
+}
+
+export interface GoogleCalendarListItem {
+  id: string;
+  summary: string;
+  primary: boolean;
+  accessRole: string;
+}
+
+export function deriveGoogleRedirectUri(req?: IncomingMessage): string {
+  const envUri = (process.env.GOOGLE_CALENDAR_REDIRECT_URI || '').trim();
+  if (envUri) return envUri;
+
+  if (req) {
+    const forwardedHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
+    const host = forwardedHost || String(req.headers.host || '').split(',')[0].trim();
+    if (host) {
+      const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+      const lowerHost = host.toLowerCase();
+      const isLocal =
+        lowerHost.startsWith('localhost') ||
+        lowerHost.startsWith('127.0.0.1') ||
+        lowerHost.startsWith('[::1]') ||
+        lowerHost.startsWith('192.168.');
+      const proto = forwardedProto || (isLocal ? 'http' : 'https');
+      return `${proto}://${host}/api/google-calendar/callback`;
+    }
+  }
+
+  return 'http://localhost:3000/api/google-calendar/callback';
+}
+
+export async function getGoogleCalendarConfig(
+  database: typeof db = db
+): Promise<GoogleCalendarConfigInfo> {
+  if (database === db) {
+    await ensureLiveSyncSchema();
+  }
+
+  const [storedClientId, storedClientSecret, storedCalendarId] = await Promise.all([
+    getSyncStateValue(GCAL_KEYS.CLIENT_ID, database).catch(() => null),
+    getSyncStateValue(GCAL_KEYS.CLIENT_SECRET, database).catch(() => null),
+    getSyncStateValue(GCAL_KEYS.CALENDAR_ID, database).catch(() => null),
+  ]);
+
+  const envClientId = (
+    process.env.GOOGLE_CALENDAR_CLIENT_ID ||
+    process.env.GOOGLE_CLIENT_ID ||
+    ''
+  ).trim();
+  const envClientSecret = (
+    process.env.GOOGLE_CALENDAR_CLIENT_SECRET ||
+    process.env.GOOGLE_CLIENT_SECRET ||
+    ''
+  ).trim();
+
+  const clientId = (storedClientId || envClientId).trim();
+  const clientSecret = (storedClientSecret || envClientSecret).trim();
+  const calendarId = (storedCalendarId || 'primary').trim() || 'primary';
+  const configuredViaEnv = Boolean(!storedClientId && !storedClientSecret && envClientId && envClientSecret);
+
+  return {
+    clientId,
+    clientSecret,
+    calendarId,
+    configuredViaEnv,
+  };
+}
+
+export async function isDirectGoogleCalendarConnected(
+  database: typeof db = db
+): Promise<boolean> {
+  if (database === db) {
+    await ensureLiveSyncSchema();
+  }
+
+  const [refreshToken, accessToken, expiresAtRaw] = await Promise.all([
+    getSyncStateValue(GCAL_KEYS.REFRESH_TOKEN, database).catch(() => null),
+    getSyncStateValue(GCAL_KEYS.ACCESS_TOKEN, database).catch(() => null),
+    getSyncStateValue(GCAL_KEYS.TOKEN_EXPIRES_AT, database).catch(() => null),
+  ]);
+
+  if (refreshToken && refreshToken.trim().length > 0) {
+    return true;
+  }
+
+  if (accessToken && accessToken.trim().length > 0) {
+    const expiresAt = Number(expiresAtRaw || 0);
+    if (Number.isFinite(expiresAt) && expiresAt > Date.now() + 30_000) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export async function getDirectGoogleCalendarStatus(
+  req?: IncomingMessage,
+  database: typeof db = db
+): Promise<DirectGoogleCalendarStatus> {
+  if (database === db) {
+    await ensureLiveSyncSchema();
+  }
+
+  const [
+    config,
+    connected,
+    accountEmail,
+    calendarSummary,
+    lastSyncAt,
+    lastSyncError,
+    rawSummary,
+  ] = await Promise.all([
+    getGoogleCalendarConfig(database),
+    isDirectGoogleCalendarConnected(database),
+    getSyncStateValue(GCAL_KEYS.ACCOUNT_EMAIL, database).catch(() => null),
+    getSyncStateValue(GCAL_KEYS.CALENDAR_SUMMARY, database).catch(() => null),
+    getSyncStateValue(GCAL_KEYS.LAST_SYNC_AT, database).catch(() => null),
+    getSyncStateValue(GCAL_KEYS.LAST_SYNC_ERROR, database).catch(() => null),
+    getSyncStateValue(GCAL_KEYS.LAST_SYNC_SUMMARY, database).catch(() => null),
+  ]);
+
+  let lastSyncSummary: DirectGoogleCalendarStatus['lastSyncSummary'] = null;
+  if (rawSummary) {
+    try {
+      const parsed = JSON.parse(rawSummary);
+      if (parsed && typeof parsed === 'object') {
+        lastSyncSummary = {
+          rescheduledCount: Number(parsed.rescheduledCount || 0),
+          cancelledCount: Number(parsed.cancelledCount || 0),
+          createdCount: Number(parsed.createdCount || 0),
+          ...(parsed.restoredCount !== undefined
+            ? { restoredCount: Number(parsed.restoredCount || 0) }
+            : {}),
+        };
+      }
+    } catch {
+      lastSyncSummary = null;
+    }
+  }
+
+  return {
+    connected,
+    configured: Boolean(config.clientId && config.clientSecret),
+    configuredViaEnv: config.configuredViaEnv,
+    accountEmail: accountEmail || null,
+    calendarId: config.calendarId,
+    calendarSummary: calendarSummary || null,
+    lastSyncAt: lastSyncAt || null,
+    lastSyncError: lastSyncError || null,
+    lastSyncSummary,
+    redirectUri: deriveGoogleRedirectUri(req),
+  };
+}
+
+export async function saveGoogleCalendarConfig(
+  params: {
+    clientId?: string;
+    clientSecret?: string;
+    calendarId?: string;
+    calendarSummary?: string;
+  },
+  database: typeof db = db
+): Promise<void> {
+  if (database === db) {
+    await ensureLiveSyncSchema();
+  }
+
+  const writes: Promise<void>[] = [];
+  if (typeof params.clientId === 'string' && params.clientId.trim()) {
+    writes.push(setSyncStateValue(GCAL_KEYS.CLIENT_ID, params.clientId.trim(), database));
+  }
+  if (typeof params.clientSecret === 'string' && params.clientSecret.trim()) {
+    writes.push(setSyncStateValue(GCAL_KEYS.CLIENT_SECRET, params.clientSecret.trim(), database));
+  }
+  if (typeof params.calendarId === 'string' && params.calendarId.trim()) {
+    writes.push(setSyncStateValue(GCAL_KEYS.CALENDAR_ID, params.calendarId.trim(), database));
+  }
+  if (typeof params.calendarSummary === 'string' && params.calendarSummary.trim()) {
+    writes.push(
+      setSyncStateValue(GCAL_KEYS.CALENDAR_SUMMARY, params.calendarSummary.trim(), database)
+    );
+  }
+  await Promise.all(writes);
+}
+
+export async function createGoogleAuthUrl(
+  redirectUri: string,
+  database: typeof db = db
+): Promise<{ url: string; state: string }> {
+  const config = await getGoogleCalendarConfig(database);
+  if (!config.clientId || !config.clientSecret) {
+    throw new Error('Google Calendar Client ID and Client Secret must be configured first.');
+  }
+
+  const state = crypto.randomBytes(24).toString('hex');
+  await setSyncStateValue(
+    GCAL_KEYS.OAUTH_STATE,
+    JSON.stringify({ state, redirectUri, createdAt: Date.now() }),
+    database
+  );
+
+  const params = new URLSearchParams({
+    client_id: config.clientId,
+    redirect_uri: redirectUri,
+    response_type: 'code',
+    scope: GOOGLE_CALENDAR_SCOPE,
+    access_type: 'offline',
+    prompt: 'consent',
+    state,
+  });
+
+  return {
+    url: `${GOOGLE_AUTH_ENDPOINT}?${params.toString()}`,
+    state,
+  };
+}
+
+export async function handleGoogleOAuthCallback(
+  params: { code: string; state: string },
+  database: typeof db = db,
+  fetchFn: typeof fetch = fetch
+): Promise<{ accountEmail: string | null; calendarSummary: string }> {
+  if (database === db) {
+    await ensureLiveSyncSchema();
+  }
+
+  const rawState = await getSyncStateValue(GCAL_KEYS.OAUTH_STATE, database);
+  // Immediately invalidate state to guarantee single-use
+  await setSyncStateValue(GCAL_KEYS.OAUTH_STATE, '', database);
+
+  if (!rawState) {
+    throw new Error('Missing or expired Google OAuth state. Please try connecting again.');
+  }
+
+  let parsedState: { state?: string; redirectUri?: string; createdAt?: number } | null = null;
+  try {
+    parsedState = JSON.parse(rawState);
+  } catch {
+    parsedState = null;
+  }
+
+  if (
+    !parsedState?.state ||
+    parsedState.state !== params.state ||
+    !parsedState.redirectUri ||
+    !parsedState.createdAt ||
+    Date.now() - parsedState.createdAt > 15 * 60 * 1000
+  ) {
+    throw new Error('Invalid or expired Google OAuth state. Please try connecting again.');
+  }
+
+  const config = await getGoogleCalendarConfig(database);
+  if (!config.clientId || !config.clientSecret) {
+    throw new Error('Google Calendar Client ID and Client Secret are missing.');
+  }
+
+  const tokenRes = await fetchFn(GOOGLE_TOKEN_ENDPOINT, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      code: params.code,
+      client_id: config.clientId,
+      client_secret: config.clientSecret,
+      redirect_uri: parsedState.redirectUri,
+      grant_type: 'authorization_code',
+    }).toString(),
+  });
+
+  const tokenJson: any = await tokenRes.json().catch(() => ({}));
+  if (!tokenRes.ok || !tokenJson?.access_token) {
+    const errMsg =
+      tokenJson?.error_description || tokenJson?.error || `Token exchange failed (${tokenRes.status})`;
+    throw new Error(errMsg);
+  }
+
+  const expiresInSec = Number(tokenJson.expires_in || 3600);
+  const expiresAt = Date.now() + Math.max(60, expiresInSec) * 1000;
+
+  await setSyncStateValue(GCAL_KEYS.ACCESS_TOKEN, String(tokenJson.access_token), database);
+  await setSyncStateValue(GCAL_KEYS.TOKEN_EXPIRES_AT, String(expiresAt), database);
+  if (tokenJson.refresh_token) {
+    await setSyncStateValue(GCAL_KEYS.REFRESH_TOKEN, String(tokenJson.refresh_token), database);
+  }
+
+  let accountEmail: string | null = null;
+  let calendarSummary = 'Primary Calendar';
+
+  try {
+    const calRes = await fetchFn(`${GOOGLE_CALENDAR_API_BASE}/calendars/primary`, {
+      headers: { Authorization: `Bearer ${tokenJson.access_token}` },
+    });
+    if (calRes.ok) {
+      const calJson: any = await calRes.json().catch(() => ({}));
+      if (typeof calJson?.id === 'string' && calJson.id.trim()) {
+        const trimmedEmail = calJson.id.trim();
+        accountEmail = trimmedEmail;
+        await setSyncStateValue(GCAL_KEYS.ACCOUNT_EMAIL, trimmedEmail, database);
+      }
+      if (typeof calJson?.summary === 'string' && calJson.summary.trim()) {
+        calendarSummary = calJson.summary.trim();
+      }
+    }
+  } catch {
+    // Non-fatal metadata fetch
+  }
+
+  const existingCalendarId = await getSyncStateValue(GCAL_KEYS.CALENDAR_ID, database);
+  let targetCalendarId = existingCalendarId || 'primary';
+
+  // Auto-detect which Google Calendar actually holds the PT sessions
+  try {
+    const [allSessions, allRules] = await Promise.all([
+      database.select().from(schema.ptSessions),
+      database.select().from(schema.recurringPtRules),
+    ]);
+    if (allSessions.some((s) => Boolean(s.googleEventId)) || allRules.some((r) => Boolean(r.googleRecurringEventId))) {
+      const detected = await autoDetectMatchingCalendar(
+        String(tokenJson.access_token),
+        allSessions,
+        allRules,
+        null,
+        Date.now(),
+        fetchFn
+      );
+      if (detected) {
+        targetCalendarId = detected.id;
+        calendarSummary = detected.summary;
+      }
+    }
+  } catch {
+    // Non-fatal auto-detection fallback
+  }
+
+  await setSyncStateValue(GCAL_KEYS.CALENDAR_ID, targetCalendarId, database);
+  await setSyncStateValue(GCAL_KEYS.CALENDAR_SUMMARY, calendarSummary, database);
+  await setSyncStateValue(GCAL_KEYS.LAST_SYNC_ERROR, '', database);
+  await setSyncStateValue(SYNC_KEYS.LAST_CALENDAR_SCAN_ERROR, '', database).catch(() => {});
+
+  return { accountEmail, calendarSummary };
+}
+
+export async function getValidGoogleAccessToken(
+  database: typeof db = db,
+  fetchFn: typeof fetch = fetch
+): Promise<string> {
+  if (database === db) {
+    await ensureLiveSyncSchema();
+  }
+
+  const [accessToken, refreshToken, expiresAtRaw, config] = await Promise.all([
+    getSyncStateValue(GCAL_KEYS.ACCESS_TOKEN, database),
+    getSyncStateValue(GCAL_KEYS.REFRESH_TOKEN, database),
+    getSyncStateValue(GCAL_KEYS.TOKEN_EXPIRES_AT, database),
+    getGoogleCalendarConfig(database),
+  ]);
+
+  const expiresAt = Number(expiresAtRaw || 0);
+  if (accessToken && Number.isFinite(expiresAt) && expiresAt > Date.now() + 120_000) {
+    return accessToken;
+  }
+
+  if (!refreshToken) {
+    if (accessToken && expiresAt > Date.now()) {
+      return accessToken;
+    }
+    throw new Error('Google Calendar is not connected. Please connect Google Calendar.');
+  }
+
+  if (!config.clientId || !config.clientSecret) {
+    throw new Error('Google Calendar Client ID and Client Secret are required to refresh tokens.');
+  }
+
+  const res = await fetchFn(GOOGLE_TOKEN_ENDPOINT, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      client_id: config.clientId,
+      client_secret: config.clientSecret,
+      refresh_token: refreshToken,
+      grant_type: 'refresh_token',
+    }).toString(),
+  });
+
+  const data: any = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.access_token) {
+    if (data?.error === 'invalid_grant') {
+      const msg = 'Google Calendar connection expired — please reconnect Google Calendar.';
+      await setSyncStateValue(GCAL_KEYS.LAST_SYNC_ERROR, msg, database).catch(() => {});
+      await setSyncStateValue(SYNC_KEYS.LAST_CALENDAR_SCAN_ERROR, msg, database).catch(() => {});
+      throw new Error(msg);
+    }
+    const errMsg =
+      data?.error_description || data?.error || `Failed to refresh Google token (${res.status})`;
+    await setSyncStateValue(GCAL_KEYS.LAST_SYNC_ERROR, errMsg, database).catch(() => {});
+    throw new Error(errMsg);
+  }
+
+  const nextExpiresAt = Date.now() + Math.max(60, Number(data.expires_in || 3600)) * 1000;
+  await setSyncStateValue(GCAL_KEYS.ACCESS_TOKEN, String(data.access_token), database);
+  await setSyncStateValue(GCAL_KEYS.TOKEN_EXPIRES_AT, String(nextExpiresAt), database);
+  if (data.refresh_token) {
+    await setSyncStateValue(GCAL_KEYS.REFRESH_TOKEN, String(data.refresh_token), database);
+  }
+
+  return String(data.access_token);
+}
+
+export async function listGoogleCalendars(
+  database: typeof db = db,
+  fetchFn: typeof fetch = fetch
+): Promise<GoogleCalendarListItem[]> {
+  const token = await getValidGoogleAccessToken(database, fetchFn);
+  const res = await fetchFn(`${GOOGLE_CALENDAR_API_BASE}/users/me/calendarList`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const data: any = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `Failed to list Google Calendars (${res.status})`);
+  }
+
+  const items = Array.isArray(data?.items) ? data.items : [];
+  return items
+    .filter((item: any) => item?.accessRole === 'owner' || item?.accessRole === 'writer')
+    .map((item: any) => ({
+      id: String(item.id),
+      summary: String(item.summary || item.id),
+      primary: Boolean(item.primary),
+      accessRole: String(item.accessRole),
+    }));
+}
+
+export async function disconnectGoogleCalendar(
+  database: typeof db = db,
+  fetchFn: typeof fetch = fetch
+): Promise<void> {
+  if (database === db) {
+    await ensureLiveSyncSchema();
+  }
+
+  const [refreshToken, accessToken] = await Promise.all([
+    getSyncStateValue(GCAL_KEYS.REFRESH_TOKEN, database).catch(() => null),
+    getSyncStateValue(GCAL_KEYS.ACCESS_TOKEN, database).catch(() => null),
+  ]);
+
+  const tokenToRevoke = refreshToken || accessToken;
+  if (tokenToRevoke) {
+    await fetchFn(`${GOOGLE_REVOKE_ENDPOINT}?token=${encodeURIComponent(tokenToRevoke)}`, {
+      method: 'POST',
+    }).catch(() => {});
+  }
+
+  const keysToDelete = [
+    GCAL_KEYS.ACCESS_TOKEN,
+    GCAL_KEYS.REFRESH_TOKEN,
+    GCAL_KEYS.TOKEN_EXPIRES_AT,
+    GCAL_KEYS.ACCOUNT_EMAIL,
+    GCAL_KEYS.CALENDAR_SUMMARY,
+    GCAL_KEYS.OAUTH_STATE,
+    GCAL_KEYS.LAST_SYNC_AT,
+    GCAL_KEYS.LAST_SYNC_ERROR,
+    GCAL_KEYS.LAST_SYNC_SUMMARY,
+  ];
+  await database.delete(schema.syncState).where(inArray(schema.syncState.key, keysToDelete));
+  await setSyncStateValue(SYNC_KEYS.LAST_CALENDAR_SCAN_ERROR, '', database).catch(() => {});
+}
+
+function toCompactGoogleUtc(isoString: string): string | null {
+  const ms = Date.parse(isoString);
+  if (!Number.isFinite(ms)) return null;
+  return new Date(ms).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
+}
+
+function deterministicNegativeReviewId(sessionId: string): number {
+  const hash = crypto.createHash('sha256').update(sessionId).digest().readUInt32BE(0);
+  return -(1 + (hash % 2_000_000_000));
+}
+
+async function autoDetectMatchingCalendar(
+  token: string,
+  allSessions: Array<typeof schema.ptSessions.$inferSelect>,
+  allRules: Array<typeof schema.recurringPtRules.$inferSelect>,
+  excludeCalendarId: string | null,
+  nowMs: number,
+  fetchFn: typeof fetch
+): Promise<{ id: string; summary: string } | null> {
+  const knownGoogleIds = new Set<string>();
+  const knownPrefixes = new Set<string>();
+
+  for (const s of allSessions) {
+    if (s.googleEventId) {
+      knownGoogleIds.add(s.googleEventId);
+      const idx = s.googleEventId.indexOf('_');
+      if (idx > 0) {
+        knownPrefixes.add(s.googleEventId.slice(0, idx));
+      }
+    }
+  }
+  for (const r of allRules) {
+    if (r.googleRecurringEventId) {
+      knownPrefixes.add(r.googleRecurringEventId);
+    }
+  }
+
+  if (knownGoogleIds.size === 0 && knownPrefixes.size === 0) {
+    return null;
+  }
+
+  const listRes = await fetchFn(`${GOOGLE_CALENDAR_API_BASE}/users/me/calendarList`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!listRes.ok) return null;
+  const listJson: any = await listRes.json().catch(() => ({}));
+  const items = Array.isArray(listJson?.items) ? listJson.items : [];
+
+  const timeMin = new Date(nowMs - 7 * 86400000).toISOString();
+  const timeMax = new Date(nowMs + 35 * 86400000).toISOString();
+
+  let best: { id: string; summary: string; score: number } | null = null;
+
+  for (const cal of items) {
+    const calId = typeof cal?.id === 'string' ? cal.id : '';
+    if (!calId) continue;
+    if (excludeCalendarId) {
+      if (calId === excludeCalendarId) continue;
+      if (excludeCalendarId === 'primary' && cal.primary) continue;
+    }
+
+    const qs = new URLSearchParams({
+      singleEvents: 'true',
+      maxResults: '250',
+      timeMin,
+      timeMax,
+    });
+    const evRes = await fetchFn(
+      `${GOOGLE_CALENDAR_API_BASE}/calendars/${encodeURIComponent(calId)}/events?${qs.toString()}`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    if (!evRes.ok) continue;
+    const evJson: any = await evRes.json().catch(() => ({}));
+    const events = Array.isArray(evJson?.items) ? evJson.items : [];
+
+    let score = 0;
+    for (const ev of events) {
+      const evId = typeof ev?.id === 'string' ? ev.id : '';
+      const recId = typeof ev?.recurringEventId === 'string' ? ev.recurringEventId : '';
+      if ((evId && knownGoogleIds.has(evId)) || (recId && knownPrefixes.has(recId))) {
+        score++;
+      }
+    }
+
+    if (score > 0 && (!best || score > best.score)) {
+      best = {
+        id: calId,
+        summary: String(cal.summary || calId),
+        score,
+      };
+    }
+  }
+
+  return best ? { id: best.id, summary: best.summary } : null;
+}
+
+function normalizeNameForMatch(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[^a-z0-9&\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function matchClientByCalendarEvent(
+  event: any,
+  activeClients: Array<typeof schema.clients.$inferSelect>,
+  ruleByGoogleRecurringId: Map<string, typeof schema.recurringPtRules.$inferSelect>
+): typeof schema.clients.$inferSelect | null {
+  if (event?.recurringEventId) {
+    const matchedRule = ruleByGoogleRecurringId.get(String(event.recurringEventId));
+    if (matchedRule) {
+      const ruleClient = activeClients.find((c) => c.id === matchedRule.clientId);
+      if (ruleClient) return ruleClient;
+    }
+  }
+
+  const rawSummary = String(event?.summary || '').trim();
+  if (!rawSummary) return null;
+
+  const clientByNormName = new Map<string, typeof schema.clients.$inferSelect>();
+  for (const c of activeClients) {
+    clientByNormName.set(normalizeNameForMatch(c.fullName), c);
+  }
+
+  const ptPrefixMatch = rawSummary.match(/^PT\s*[:\-–]\s*(.+)$/i);
+  if (ptPrefixMatch?.[1]) {
+    const candidate = clientByNormName.get(normalizeNameForMatch(ptPrefixMatch[1]));
+    if (candidate) return candidate;
+  }
+
+  const exactClient = clientByNormName.get(normalizeNameForMatch(rawSummary));
+  if (exactClient && exactClient.serviceType !== 'CLASSES_ONLY') {
+    return exactClient;
+  }
+
+  return null;
+}
+
+export async function syncGoogleCalendarDirect(options?: {
+  force?: boolean;
+  database?: typeof db;
+  fetchFn?: typeof fetch;
+  nowMs?: number;
+}): Promise<DirectGoogleCalendarSyncResult> {
+  const database = options?.database ?? db;
+  const force = Boolean(options?.force);
+  const fetchFn = options?.fetchFn ?? fetch;
+
+  if (database === db && activeDirectGcalSync) {
+    return activeDirectGcalSync;
+  }
+
+  const run = async (): Promise<DirectGoogleCalendarSyncResult> => {
+    if (database === db) {
+      await ensureLiveSyncSchema();
+    }
+
+    const nowMs = options?.nowMs ?? Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    if (!(await isDirectGoogleCalendarConnected(database))) {
+      return {
+        scanned: false,
+        rescheduledCount: 0,
+        rescheduledSessions: [],
+        cancelledCount: 0,
+        autoCancelled: [],
+        createdCount: 0,
+        calendarScanError: null,
+      };
+    }
+
+    if (!force) {
+      const lastSyncAt = await getSyncStateValue(GCAL_KEYS.LAST_SYNC_AT, database).catch(() => null);
+      if (lastSyncAt) {
+        const elapsed = nowMs - Date.parse(lastSyncAt);
+        if (Number.isFinite(elapsed) && elapsed >= 0 && elapsed < 60_000) {
+          const prevErr = await getSyncStateValue(GCAL_KEYS.LAST_SYNC_ERROR, database).catch(
+            () => null
+          );
+          return {
+            scanned: false,
+            rescheduledCount: 0,
+            rescheduledSessions: [],
+            cancelledCount: 0,
+            autoCancelled: [],
+            createdCount: 0,
+            calendarScanError: prevErr || null,
+          };
+        }
+      }
+    }
+
+    try {
+      const [token, config] = await Promise.all([
+        getValidGoogleAccessToken(database, fetchFn),
+        getGoogleCalendarConfig(database),
+      ]);
+
+      let calendarId = config.calendarId || 'primary';
+      const timeMin = new Date(nowMs - 14 * 86400000).toISOString();
+      const timeMax = new Date(nowMs + 90 * 86400000).toISOString();
+
+      const fetchEventsForCalendar = async (targetCalId: string): Promise<any[]> => {
+        const collected: any[] = [];
+        let pageToken: string | undefined;
+        do {
+          const qs = new URLSearchParams({
+            singleEvents: 'true',
+            showDeleted: 'true',
+            maxResults: '2500',
+            timeMin,
+            timeMax,
+          });
+          if (pageToken) qs.set('pageToken', pageToken);
+
+          const res = await fetchFn(
+            `${GOOGLE_CALENDAR_API_BASE}/calendars/${encodeURIComponent(targetCalId)}/events?${qs.toString()}`,
+            { headers: { Authorization: `Bearer ${token}` } }
+          );
+          const json: any = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            const errMsg = json?.error?.message || `Google Calendar API error (${res.status})`;
+            throw new Error(errMsg);
+          }
+          if (Array.isArray(json?.items)) {
+            collected.push(...json.items);
+          }
+          pageToken = typeof json?.nextPageToken === 'string' ? json.nextPageToken : undefined;
+        } while (pageToken);
+        return collected;
+      };
+
+      let allEvents = await fetchEventsForCalendar(calendarId);
+
+      const [allSessions, allClients, allRules] = await Promise.all([
+        database.select().from(schema.ptSessions),
+        database.select().from(schema.clients),
+        database.select().from(schema.recurringPtRules),
+      ]);
+
+      const protectedSessionIds = new Set<string>();
+      try {
+        const payLinks = await database
+          .select({ sessionId: schema.ptSessionPaymentLinks.sessionId })
+          .from(schema.ptSessionPaymentLinks);
+        for (const row of payLinks) protectedSessionIds.add(row.sessionId);
+      } catch {
+        // Optional in lightweight test DBs
+      }
+      try {
+        const partnerLinks = await database
+          .select({ sessionId: schema.partnerPayoutAllocations.sessionId })
+          .from(schema.partnerPayoutAllocations);
+        for (const row of partnerLinks) protectedSessionIds.add(row.sessionId);
+      } catch {
+        // Optional in lightweight test DBs
+      }
+
+      const clientById = new Map(allClients.map((c) => [c.id, c]));
+      const activeClients = allClients.filter((c) => c.status !== 'Archived');
+      const ruleById = new Map(allRules.map((r) => [r.id, r]));
+      const ruleByGoogleRecurringId = new Map<string, typeof schema.recurringPtRules.$inferSelect>();
+      for (const r of allRules) {
+        if (r.googleRecurringEventId) {
+          ruleByGoogleRecurringId.set(r.googleRecurringEventId, r);
+        }
+      }
+
+      const sessionByGoogleId = new Map<string, typeof schema.ptSessions.$inferSelect>();
+      const sessionByRecurringAndStart = new Map<string, typeof schema.ptSessions.$inferSelect>();
+      for (const s of allSessions) {
+        if (s.googleEventId) {
+          sessionByGoogleId.set(s.googleEventId, s);
+        }
+        if (s.recurringRuleId) {
+          const rule = ruleById.get(s.recurringRuleId);
+          if (rule?.googleRecurringEventId) {
+            const startMs = Date.parse(s.startDatetime);
+            if (Number.isFinite(startMs)) {
+              sessionByRecurringAndStart.set(
+                `${rule.googleRecurringEventId}|${new Date(startMs).toISOString()}`,
+                s
+              );
+            }
+          }
+        }
+      }
+
+      const matchedLocalSessionIds = new Set<string>();
+      const rescheduledSessions: RescheduledSessionSummary[] = [];
+      const autoCancelled: CalendarCancellationNotice[] = [];
+      const restoredSessionIds: string[] = [];
+      let createdCount = 0;
+
+      const handleCancelledSession = async (
+        existing: typeof schema.ptSessions.$inferSelect,
+        eventSummary?: string | null
+      ) => {
+        if (existing.status === 'CANCELLED_WAIVED' || existing.status === 'CANCELLED_CHARGED') {
+          return;
+        }
+        const client = clientById.get(existing.clientId);
+        const clientName = client?.fullName || 'Client';
+        const sessionDate = formatInTimeZone(existing.startDatetime, 'Europe/London', 'yyyy-MM-dd');
+        const startTime = formatInTimeZone(existing.startDatetime, 'Europe/London', 'HH:mm');
+
+        if (protectedSessionIds.has(existing.id)) {
+          const reviewId = deterministicNegativeReviewId(existing.id);
+          await database
+            .insert(schema.calendarChangeReviews)
+            .values({
+              manusReviewId: reviewId,
+              sessionId: existing.id,
+              clientId: existing.clientId,
+              clientName,
+              sessionDate,
+              startTime,
+              changeType: 'deleted',
+              protectedReasonsJson: JSON.stringify(['paid_session']),
+              summaryText: eventSummary || `PT: ${clientName}`,
+              status: 'PENDING',
+              resolvedAction: null,
+              updatedAt: nowIso,
+            })
+            .onConflictDoUpdate({
+              target: schema.calendarChangeReviews.manusReviewId,
+              set: {
+                sessionId: existing.id,
+                clientId: existing.clientId,
+                clientName,
+                sessionDate,
+                startTime,
+                changeType: 'deleted',
+                protectedReasonsJson: JSON.stringify(['paid_session']),
+                summaryText: eventSummary || `PT: ${clientName}`,
+                status: 'PENDING',
+                resolvedAction: null,
+                updatedAt: nowIso,
+              },
+            });
+          return;
+        }
+
+        await database
+          .update(schema.ptSessions)
+          .set({
+            status: 'CANCELLED_WAIVED',
+            chargedRatePence: 0,
+            lastSyncedAt: nowIso,
+            updatedAt: nowIso,
+          })
+          .where(eq(schema.ptSessions.id, existing.id));
+
+        existing.status = 'CANCELLED_WAIVED';
+        existing.chargedRatePence = 0;
+
+        autoCancelled.push({
+          id: `session:${existing.id}`,
+          sessionId: existing.id,
+          clientId: existing.clientId,
+          clientName,
+          sessionDate,
+          startTime,
+          manusReviewId: null,
+          source: 'GOOGLE_CALENDAR',
+          detectedAt: nowIso,
+          summary: eventSummary || existing.notes || null,
+        });
+      };
+
+      const handleActiveMatchedEvent = async (
+        existing: typeof schema.ptSessions.$inferSelect,
+        event: any
+      ) => {
+        if (!event?.start?.dateTime || !event?.end?.dateTime) return;
+
+        const newStartMs = Date.parse(String(event.start.dateTime));
+        const newEndMs = Date.parse(String(event.end.dateTime));
+        if (!Number.isFinite(newStartMs) || !Number.isFinite(newEndMs)) return;
+
+        const newStartIso = new Date(newStartMs).toISOString();
+        const newEndIso = new Date(newEndMs).toISOString();
+        const existingStartMs = Date.parse(existing.startDatetime);
+        const existingEndMs = Date.parse(existing.endDatetime);
+        const client = clientById.get(existing.clientId);
+        const clientName = client?.fullName || 'Client';
+
+        const timeMoved =
+          !Number.isFinite(existingStartMs) ||
+          !Number.isFinite(existingEndMs) ||
+          Math.abs(newStartMs - existingStartMs) >= 60_000 ||
+          Math.abs(newEndMs - existingEndMs) >= 60_000;
+
+        let safeGoogleId = existing.googleEventId;
+        const incomingEventId = String(event.id || '').trim();
+        if (incomingEventId && existing.googleEventId !== incomingEventId) {
+          const holder = sessionByGoogleId.get(incomingEventId);
+          if (!holder || holder.id === existing.id) {
+            safeGoogleId = incomingEventId;
+            sessionByGoogleId.set(incomingEventId, existing);
+          }
+        }
+
+        const eventLoc = typeof event.location === 'string' && event.location.trim()
+          ? event.location.trim()
+          : null;
+        const locationChanged = Boolean(eventLoc && eventLoc !== existing.locationAddress);
+
+        if (timeMoved) {
+          const oldStartDatetime = existing.startDatetime;
+          let nextStatus = existing.status;
+          let nextRatePence = existing.chargedRatePence;
+
+          if (
+            existing.status === 'COMPLETED' &&
+            newStartMs > nowMs &&
+            !protectedSessionIds.has(existing.id)
+          ) {
+            nextStatus = 'SCHEDULED';
+          } else if (existing.status === 'SCHEDULED' && newEndMs <= nowMs) {
+            nextStatus = 'COMPLETED';
+          } else if (existing.status === 'CANCELLED_WAIVED') {
+            nextStatus = newEndMs <= nowMs ? 'COMPLETED' : 'SCHEDULED';
+            if (nextRatePence === 0) {
+              const resolved = await resolveRestoredPtSessionRate(
+                { ...existing, googleEventId: safeGoogleId },
+                database
+              );
+              nextRatePence = resolved.chargedRatePence;
+            }
+            restoredSessionIds.push(existing.id);
+          }
+
+          await database
+            .update(schema.ptSessions)
+            .set({
+              startDatetime: newStartIso,
+              endDatetime: newEndIso,
+              status: nextStatus,
+              chargedRatePence: nextRatePence,
+              googleEventId: safeGoogleId,
+              ...(locationChanged
+                ? { location: eventLoc, locationAddress: eventLoc }
+                : {}),
+              lastSyncedAt: nowIso,
+              updatedAt: nowIso,
+            })
+            .where(eq(schema.ptSessions.id, existing.id));
+
+          existing.startDatetime = newStartIso;
+          existing.endDatetime = newEndIso;
+          existing.status = nextStatus;
+          existing.chargedRatePence = nextRatePence;
+          existing.googleEventId = safeGoogleId;
+
+          rescheduledSessions.push({
+            sessionId: existing.id,
+            clientId: existing.clientId,
+            clientName,
+            oldStartDatetime,
+            newStartDatetime: newStartIso,
+          });
+        } else if (existing.status === 'CANCELLED_WAIVED') {
+          const restoredStatus = newEndMs <= nowMs ? 'COMPLETED' : 'SCHEDULED';
+          let restoredRate = existing.chargedRatePence;
+          if (restoredRate === 0) {
+            const resolved = await resolveRestoredPtSessionRate(
+              { ...existing, googleEventId: safeGoogleId },
+              database
+            );
+            restoredRate = resolved.chargedRatePence;
+          }
+
+          await database
+            .update(schema.ptSessions)
+            .set({
+              status: restoredStatus,
+              chargedRatePence: restoredRate,
+              googleEventId: safeGoogleId,
+              lastSyncedAt: nowIso,
+              updatedAt: nowIso,
+            })
+            .where(eq(schema.ptSessions.id, existing.id));
+
+          existing.status = restoredStatus;
+          existing.chargedRatePence = restoredRate;
+          existing.googleEventId = safeGoogleId;
+          restoredSessionIds.push(existing.id);
+        } else {
+          const shouldAutoComplete = existing.status === 'SCHEDULED' && newEndMs <= nowMs;
+          if (shouldAutoComplete || safeGoogleId !== existing.googleEventId || locationChanged) {
+            const nextStatus = shouldAutoComplete ? 'COMPLETED' : existing.status;
+            await database
+              .update(schema.ptSessions)
+              .set({
+                status: nextStatus,
+                googleEventId: safeGoogleId,
+                ...(locationChanged
+                  ? { location: eventLoc, locationAddress: eventLoc }
+                  : {}),
+                lastSyncedAt: nowIso,
+                updatedAt: nowIso,
+              })
+              .where(eq(schema.ptSessions.id, existing.id));
+            existing.status = nextStatus;
+            existing.googleEventId = safeGoogleId;
+          }
+        }
+      };
+
+      const findLocalSessionForEvent = (
+        event: any,
+        claimedIds: Set<string> = matchedLocalSessionIds
+      ): typeof schema.ptSessions.$inferSelect | undefined => {
+        const eventId = String(event?.id || '').trim();
+        if (eventId && sessionByGoogleId.has(eventId)) {
+          return sessionByGoogleId.get(eventId);
+        }
+
+        const recurringId = event?.recurringEventId ? String(event.recurringEventId) : '';
+        const origDt = event?.originalStartTime?.dateTime
+          ? String(event.originalStartTime.dateTime)
+          : '';
+        if (recurringId && origDt) {
+          const compactUtc = toCompactGoogleUtc(origDt);
+          if (compactUtc) {
+            const canonicalId = `${recurringId}_${compactUtc}`;
+            if (sessionByGoogleId.has(canonicalId)) {
+              return sessionByGoogleId.get(canonicalId);
+            }
+          }
+          const origMs = Date.parse(origDt);
+          if (Number.isFinite(origMs)) {
+            const byRule = sessionByRecurringAndStart.get(
+              `${recurringId}|${new Date(origMs).toISOString()}`
+            );
+            if (byRule) return byRule;
+          }
+        }
+
+        // Fallback 4: recurringId prefix + same Europe/London date
+        const refDt = origDt || (event?.start?.dateTime ? String(event.start.dateTime) : '');
+        if (recurringId && refDt && Number.isFinite(Date.parse(refDt))) {
+          const targetYmd = formatInTimeZone(refDt, 'Europe/London', 'yyyy-MM-dd');
+          const prefixHit = allSessions.find((s) => {
+            if (claimedIds.has(s.id) || !s.googleEventId) return false;
+            if (!s.googleEventId.startsWith(`${recurringId}_`)) return false;
+            const sYmd = formatInTimeZone(s.startDatetime, 'Europe/London', 'yyyy-MM-dd');
+            return sYmd === targetYmd;
+          });
+          if (prefixHit) return prefixHit;
+        }
+
+        // Fallback 5: matched active PT client + start time within +-15 minutes
+        if (event?.status !== 'cancelled' && event?.start?.dateTime) {
+          const startMs = Date.parse(String(event.start.dateTime));
+          if (Number.isFinite(startMs)) {
+            const matchedClient = matchClientByCalendarEvent(
+              event,
+              activeClients,
+              ruleByGoogleRecurringId
+            );
+            if (matchedClient) {
+              const clientTimeHit = allSessions.find(
+                (s) =>
+                  s.clientId === matchedClient.id &&
+                  !claimedIds.has(s.id) &&
+                  Math.abs(Date.parse(s.startDatetime) - startMs) <= 15 * 60_000
+              );
+              if (clientTimeHit) return clientTimeHit;
+            }
+          }
+        }
+
+        return undefined;
+      };
+
+      const countMatchedEvents = (eventsList: any[]): number => {
+        const tempClaimed = new Set<string>();
+        let hits = 0;
+        for (const ev of eventsList) {
+          const match = findLocalSessionForEvent(ev, tempClaimed);
+          if (match) {
+            tempClaimed.add(match.id);
+            hits++;
+          }
+        }
+        return hits;
+      };
+
+      const localSessionsWithGidInWindow = allSessions.filter((s) => {
+        if (!s.googleEventId) return false;
+        const ms = Date.parse(s.startDatetime);
+        return (
+          Number.isFinite(ms) &&
+          ms >= nowMs - 14 * 86400000 &&
+          ms <= nowMs + 90 * 86400000
+        );
+      }).length;
+
+      if (localSessionsWithGidInWindow > 0 && countMatchedEvents(allEvents) === 0) {
+        const detected = await autoDetectMatchingCalendar(
+          token,
+          allSessions,
+          allRules,
+          calendarId,
+          nowMs,
+          fetchFn
+        );
+        if (detected) {
+          calendarId = detected.id;
+          await setSyncStateValue(GCAL_KEYS.CALENDAR_ID, detected.id, database);
+          await setSyncStateValue(GCAL_KEYS.CALENDAR_SUMMARY, detected.summary, database);
+          allEvents = await fetchEventsForCalendar(detected.id);
+        } else {
+          const mismatchMsg =
+            'No matching PT sessions were found on the selected Google Calendar. Select the calendar containing your PT sessions in Calendar & Sync settings (or reconnect the Google account that owns your PT diary).';
+          await setSyncStateValue(GCAL_KEYS.LAST_SYNC_ERROR, mismatchMsg, database).catch(() => {});
+          await setSyncStateValue(SYNC_KEYS.LAST_CALENDAR_SCAN_ERROR, mismatchMsg, database).catch(
+            () => {}
+          );
+          return {
+            scanned: true,
+            rescheduledCount: 0,
+            rescheduledSessions: [],
+            cancelledCount: 0,
+            autoCancelled: [],
+            createdCount: 0,
+            restoredCount: 0,
+            calendarScanError: mismatchMsg,
+          };
+        }
+      }
+
+      for (const event of allEvents) {
+        const existing = findLocalSessionForEvent(event);
+        if (existing) {
+          matchedLocalSessionIds.add(existing.id);
+          if (event.status === 'cancelled') {
+            await handleCancelledSession(existing, event.summary);
+          } else {
+            await handleActiveMatchedEvent(existing, event);
+          }
+          continue;
+        }
+
+        // Unmatched active event -> check if it belongs to a known PT client
+        if (event.status === 'cancelled' || !event?.start?.dateTime || !event?.end?.dateTime) {
+          continue;
+        }
+        const matchedClient = matchClientByCalendarEvent(
+          event,
+          activeClients,
+          ruleByGoogleRecurringId
+        );
+        if (!matchedClient) continue;
+
+        const newStartMs = Date.parse(String(event.start.dateTime));
+        const newEndMs = Date.parse(String(event.end.dateTime));
+        if (!Number.isFinite(newStartMs) || !Number.isFinite(newEndMs)) continue;
+
+        const newStartIso = new Date(newStartMs).toISOString();
+        const newEndIso = new Date(newEndMs).toISOString();
+        const eventId = String(event.id || '').trim();
+        if (!eventId) continue;
+
+        // Attach to an unlinked local session for this client within +-15 mins
+        const unlinkedNearby = allSessions.find(
+          (s) =>
+            s.clientId === matchedClient.id &&
+            !s.googleEventId &&
+            !matchedLocalSessionIds.has(s.id) &&
+            Math.abs(Date.parse(s.startDatetime) - newStartMs) <= 15 * 60_000
+        );
+
+        if (unlinkedNearby) {
+          await database
+            .update(schema.ptSessions)
+            .set({
+              googleEventId: eventId,
+              startDatetime: newStartIso,
+              endDatetime: newEndIso,
+              lastSyncedAt: nowIso,
+              updatedAt: nowIso,
+            })
+            .where(eq(schema.ptSessions.id, unlinkedNearby.id));
+          unlinkedNearby.googleEventId = eventId;
+          sessionByGoogleId.set(eventId, unlinkedNearby);
+          matchedLocalSessionIds.add(unlinkedNearby.id);
+          continue;
+        }
+
+        const eventLoc = typeof event.location === 'string' && event.location.trim()
+          ? event.location.trim()
+          : null;
+        const recurringRule = event.recurringEventId
+          ? ruleByGoogleRecurringId.get(String(event.recurringEventId))
+          : undefined;
+        const resolvedPricing = await resolveRestoredPtSessionRate(
+          {
+            clientId: matchedClient.id,
+            recurringRuleId: recurringRule?.id || null,
+            googleEventId: eventId,
+            medicalPartner: undefined,
+            chargedRatePence: 0,
+            preferSiblingPartner: true,
+          },
+          database
+        );
+        const isRmr = resolvedPricing.medicalPartner === 'RMR';
+        const status: 'SCHEDULED' | 'COMPLETED' =
+          newEndMs <= nowMs ? 'COMPLETED' : 'SCHEDULED';
+
+        const newId = crypto.randomUUID();
+        const insertedRow = {
+          id: newId,
+          clientId: matchedClient.id,
+          recurringRuleId: recurringRule?.id || null,
+          startDatetime: newStartIso,
+          endDatetime: newEndIso,
+          status,
+          chargedRatePence: resolvedPricing.chargedRatePence,
+          location: eventLoc || (matchedClient.address ? "Client's Home" : 'Personal Training'),
+          locationAddress: eventLoc || matchedClient.address,
+          medicalPartner: resolvedPricing.medicalPartner,
+          rmrFeePence: isRmr ? matchedClient.rmrFeePerSessionPence : 0,
+          loggedToJellyPx: false,
+          googleEventId: eventId,
+          lastSyncedAt: nowIso,
+          notes: typeof event.description === 'string' && event.description.trim()
+            ? event.description.trim()
+            : null,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+
+        await database.insert(schema.ptSessions).values(insertedRow);
+        allSessions.push(insertedRow as any);
+        sessionByGoogleId.set(eventId, insertedRow as any);
+        matchedLocalSessionIds.add(newId);
+        createdCount++;
+      }
+
+      // Verify unseen scheduled future PT sessions in [nowMs, nowMs + 90d] (cap at 15)
+      // Safety guard: ONLY run unseen-session cancellation checks when at least 1 event
+      // in this calendar matched our local DB (proving we are inspecting the right calendar).
+      const unseenFutureSessions =
+        matchedLocalSessionIds.size > 0
+          ? allSessions
+              .filter((s) => {
+                if (s.status !== 'SCHEDULED' || !s.googleEventId) return false;
+                if (matchedLocalSessionIds.has(s.id)) return false;
+                const startMs = Date.parse(s.startDatetime);
+                return (
+                  Number.isFinite(startMs) &&
+                  startMs >= nowMs &&
+                  startMs <= nowMs + 90 * 86400000
+                );
+              })
+              .slice(0, 15)
+          : [];
+
+      for (const unseen of unseenFutureSessions) {
+        const gid = unseen.googleEventId!;
+        const singleRes = await fetchFn(
+          `${GOOGLE_CALENDAR_API_BASE}/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(gid)}`,
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+
+        if (singleRes.status === 404 || singleRes.status === 410) {
+          await handleCancelledSession(unseen, null);
+          continue;
+        }
+
+        if (singleRes.ok) {
+          const singleEvent: any = await singleRes.json().catch(() => null);
+          if (!singleEvent) continue;
+          if (singleEvent.status === 'cancelled') {
+            await handleCancelledSession(unseen, singleEvent.summary);
+          } else if (singleEvent.start?.dateTime && singleEvent.end?.dateTime) {
+            await handleActiveMatchedEvent(unseen, singleEvent);
+          }
+        }
+      }
+
+      let recordedCancelled = autoCancelled;
+      if (autoCancelled.length > 0) {
+        recordedCancelled = await recordCalendarCancellationNotices(autoCancelled, database);
+      }
+
+      if (restoredSessionIds.length > 0) {
+        await dismissCalendarCancellationNotices(restoredSessionIds, database).catch(() => {});
+      }
+
+      const autoCompletedCount = await autoCompletePastScheduledPtSessions(database, nowMs).catch(
+        () => 0
+      );
+
+      const summaryObj = {
+        rescheduledCount: rescheduledSessions.length,
+        cancelledCount: recordedCancelled.length,
+        createdCount,
+        restoredCount: restoredSessionIds.length,
+      };
+
+      await setSyncStateValue(GCAL_KEYS.LAST_SYNC_AT, nowIso, database);
+      await setSyncStateValue(GCAL_KEYS.LAST_SYNC_ERROR, '', database);
+      await setSyncStateValue(SYNC_KEYS.LAST_CALENDAR_SCAN_ERROR, '', database).catch(() => {});
+      await setSyncStateValue(GCAL_KEYS.LAST_SYNC_SUMMARY, JSON.stringify(summaryObj), database);
+
+      if (
+        rescheduledSessions.length +
+          recordedCancelled.length +
+          createdCount +
+          restoredSessionIds.length +
+          autoCompletedCount >
+        0
+      ) {
+        await setSyncStateValue(SYNC_KEYS.DATA_VERSION, String(Date.now()), database).catch(
+          () => {}
+        );
+      }
+
+      return {
+        scanned: true,
+        rescheduledCount: rescheduledSessions.length,
+        rescheduledSessions,
+        cancelledCount: recordedCancelled.length,
+        autoCancelled: recordedCancelled,
+        createdCount,
+        restoredCount: restoredSessionIds.length,
+        calendarScanError: null,
+      };
+    } catch (err: any) {
+      const msg = err?.message || 'Google Calendar sync failed';
+      await setSyncStateValue(GCAL_KEYS.LAST_SYNC_ERROR, msg, database).catch(() => {});
+      await setSyncStateValue(SYNC_KEYS.LAST_CALENDAR_SCAN_ERROR, msg, database).catch(() => {});
+      return {
+        scanned: true,
+        rescheduledCount: 0,
+        rescheduledSessions: [],
+        cancelledCount: 0,
+        autoCancelled: [],
+        createdCount: 0,
+        calendarScanError: msg,
+      };
+    }
+  };
+
+  if (database === db) {
+    activeDirectGcalSync = run().finally(() => {
+      activeDirectGcalSync = null;
+    });
+    return activeDirectGcalSync;
+  }
+
+  return run();
+}
+
+// ---------------------------------------------------------------------------
+// DIRECT OUTBOUND PUSH HELPERS (MYNY App -> Google Calendar API v3)
+// ---------------------------------------------------------------------------
+
+export async function pushPtSessionCreatedToGoogleCalendar(
+  localSessionId: string,
+  database: typeof db = db,
+  fetchFn: typeof fetch = fetch
+): Promise<string | null> {
+  if (!(await isDirectGoogleCalendarConnected(database))) return null;
+
+  const [session] = await database
+    .select()
+    .from(schema.ptSessions)
+    .where(eq(schema.ptSessions.id, localSessionId))
+    .limit(1);
+  if (!session) return null;
+
+  const [client] = await database
+    .select()
+    .from(schema.clients)
+    .where(eq(schema.clients.id, session.clientId))
+    .limit(1);
+  if (!client) return null;
+
+  const [token, config] = await Promise.all([
+    getValidGoogleAccessToken(database, fetchFn),
+    getGoogleCalendarConfig(database),
+  ]);
+  const calendarId = config.calendarId || 'primary';
+
+  const body = {
+    ...formatPtSessionForGoogleCalendar({
+      id: session.id,
+      clientName: client.fullName,
+      startDatetime: session.startDatetime,
+      endDatetime: session.endDatetime,
+      notes: session.notes,
+    }),
+    ...(session.locationAddress || session.location
+      ? { location: session.locationAddress || session.location }
+      : {}),
+  };
+
+  const res = await fetchFn(
+    `${GOOGLE_CALENDAR_API_BASE}/calendars/${encodeURIComponent(calendarId)}/events`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    }
+  );
+  const json: any = await res.json().catch(() => ({}));
+  if (!res.ok || !json?.id) {
+    throw new Error(json?.error?.message || `Failed to create Google Calendar event (${res.status})`);
+  }
+
+  const googleEventId = String(json.id);
+  await database
+    .update(schema.ptSessions)
+    .set({
+      googleEventId,
+      lastSyncedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    })
+    .where(eq(schema.ptSessions.id, localSessionId));
+
+  return googleEventId;
+}
+
+export async function pushPtSessionUpdatedToGoogleCalendar(
+  localSessionId: string,
+  previousStatus?: string,
+  database: typeof db = db,
+  fetchFn: typeof fetch = fetch
+): Promise<void> {
+  if (!(await isDirectGoogleCalendarConnected(database))) return;
+
+  const [session] = await database
+    .select()
+    .from(schema.ptSessions)
+    .where(eq(schema.ptSessions.id, localSessionId))
+    .limit(1);
+  if (!session) return;
+
+  const isNowCancelled =
+    session.status === 'CANCELLED_WAIVED' || session.status === 'CANCELLED_CHARGED';
+  const wasCancelled =
+    previousStatus === 'CANCELLED_WAIVED' || previousStatus === 'CANCELLED_CHARGED';
+
+  if (isNowCancelled && !wasCancelled) {
+    if (session.googleEventId) {
+      await pushPtSessionDeletedToGoogleCalendar(session.googleEventId, database, fetchFn);
+    }
+    return;
+  }
+
+  if (wasCancelled && !isNowCancelled) {
+    await pushPtSessionCreatedToGoogleCalendar(localSessionId, database, fetchFn);
+    return;
+  }
+
+  if (!session.googleEventId) {
+    await pushPtSessionCreatedToGoogleCalendar(localSessionId, database, fetchFn);
+    return;
+  }
+
+  const [client] = await database
+    .select()
+    .from(schema.clients)
+    .where(eq(schema.clients.id, session.clientId))
+    .limit(1);
+  if (!client) return;
+
+  const [token, config] = await Promise.all([
+    getValidGoogleAccessToken(database, fetchFn),
+    getGoogleCalendarConfig(database),
+  ]);
+  const calendarId = config.calendarId || 'primary';
+
+  const body = {
+    ...formatPtSessionForGoogleCalendar({
+      id: session.id,
+      clientName: client.fullName,
+      startDatetime: session.startDatetime,
+      endDatetime: session.endDatetime,
+      notes: session.notes,
+    }),
+    ...(session.locationAddress || session.location
+      ? { location: session.locationAddress || session.location }
+      : {}),
+  };
+
+  const res = await fetchFn(
+    `${GOOGLE_CALENDAR_API_BASE}/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(session.googleEventId)}`,
+    {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    }
+  );
+
+  if (res.status === 404 || res.status === 410) {
+    await pushPtSessionCreatedToGoogleCalendar(localSessionId, database, fetchFn);
+    return;
+  }
+
+  if (!res.ok) {
+    const json: any = await res.json().catch(() => ({}));
+    throw new Error(json?.error?.message || `Failed to update Google Calendar event (${res.status})`);
+  }
+
+  await database
+    .update(schema.ptSessions)
+    .set({ lastSyncedAt: new Date().toISOString() })
+    .where(eq(schema.ptSessions.id, localSessionId));
+}
+
+export async function pushPtSessionDeletedToGoogleCalendar(
+  googleEventId?: string | null,
+  database: typeof db = db,
+  fetchFn: typeof fetch = fetch
+): Promise<void> {
+  const gid = (googleEventId || '').trim();
+  if (!gid || !(await isDirectGoogleCalendarConnected(database))) return;
+
+  const [token, config] = await Promise.all([
+    getValidGoogleAccessToken(database, fetchFn),
+    getGoogleCalendarConfig(database),
+  ]);
+  const calendarId = config.calendarId || 'primary';
+
+  const res = await fetchFn(
+    `${GOOGLE_CALENDAR_API_BASE}/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(gid)}`,
+    {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    }
+  );
+
+  if (!res.ok && res.status !== 404 && res.status !== 410) {
+    const json: any = await res.json().catch(() => ({}));
+    throw new Error(json?.error?.message || `Failed to delete Google Calendar event (${res.status})`);
+  }
+}
+
+function buildRecurringGoogleEventPayload(
+  rule: typeof schema.recurringPtRules.$inferSelect,
+  client: typeof schema.clients.$inferSelect
+) {
+  const anchorYmd = /^\d{4}-\d{2}-\d{2}$/.test(rule.anchorDate)
+    ? rule.anchorDate
+    : new Date().toISOString().slice(0, 10);
+  const startTime = /^\d{1,2}:\d{2}$/.test(rule.startTime)
+    ? rule.startTime.padStart(5, '0')
+    : '09:00';
+  const start = fromZonedTime(`${anchorYmd}T${startTime}:00`, 'Europe/London');
+  const end = new Date(start.getTime() + (rule.durationMinutes || 60) * 60000);
+
+  const byDays = (Array.isArray(rule.daysOfWeek) ? rule.daysOfWeek : [1])
+    .map((d) => ISO_DOW_TO_RRULE_DAY[Number(d)])
+    .filter(Boolean);
+  if (byDays.length === 0) byDays.push('MO');
+
+  const interval = rule.frequency === 'FORTNIGHTLY' ? 2 : 1;
+
+  return {
+    summary: `PT: ${client.fullName}`,
+    description: `Me You New You Personal Training\nRecurring Rule ID: ${rule.id}`,
+    ...(client.address ? { location: client.address } : {}),
+    start: {
+      dateTime: start.toISOString(),
+      timeZone: 'Europe/London',
+    },
+    end: {
+      dateTime: end.toISOString(),
+      timeZone: 'Europe/London',
+    },
+    recurrence: [`RRULE:FREQ=WEEKLY;INTERVAL=${interval};BYDAY=${byDays.join(',')}`],
+  };
+}
+
+export async function pushRecurringRuleCreatedToGoogleCalendar(
+  localRuleId: string,
+  database: typeof db = db,
+  fetchFn: typeof fetch = fetch
+): Promise<string | null> {
+  if (!(await isDirectGoogleCalendarConnected(database))) return null;
+
+  const [rule] = await database
+    .select()
+    .from(schema.recurringPtRules)
+    .where(eq(schema.recurringPtRules.id, localRuleId))
+    .limit(1);
+  if (!rule) return null;
+
+  const [client] = await database
+    .select()
+    .from(schema.clients)
+    .where(eq(schema.clients.id, rule.clientId))
+    .limit(1);
+  if (!client) return null;
+
+  const [token, config] = await Promise.all([
+    getValidGoogleAccessToken(database, fetchFn),
+    getGoogleCalendarConfig(database),
+  ]);
+  const calendarId = config.calendarId || 'primary';
+
+  const res = await fetchFn(
+    `${GOOGLE_CALENDAR_API_BASE}/calendars/${encodeURIComponent(calendarId)}/events`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(buildRecurringGoogleEventPayload(rule, client)),
+    }
+  );
+  const json: any = await res.json().catch(() => ({}));
+  if (!res.ok || !json?.id) {
+    throw new Error(
+      json?.error?.message || `Failed to create recurring Google Calendar event (${res.status})`
+    );
+  }
+
+  const googleRecurringEventId = String(json.id);
+  await database
+    .update(schema.recurringPtRules)
+    .set({
+      googleRecurringEventId,
+      updatedAt: new Date().toISOString(),
+    })
+    .where(eq(schema.recurringPtRules.id, localRuleId));
+
+  return googleRecurringEventId;
+}
+
+export async function pushRecurringRuleUpdatedToGoogleCalendar(
+  localRuleId: string,
+  deleted = false,
+  database: typeof db = db,
+  fetchFn: typeof fetch = fetch
+): Promise<void> {
+  if (!(await isDirectGoogleCalendarConnected(database))) return;
+
+  const [rule] = await database
+    .select()
+    .from(schema.recurringPtRules)
+    .where(eq(schema.recurringPtRules.id, localRuleId))
+    .limit(1);
+  if (!rule) return;
+
+  if (deleted || !rule.active) {
+    if (rule.googleRecurringEventId) {
+      await pushPtSessionDeletedToGoogleCalendar(rule.googleRecurringEventId, database, fetchFn);
+    }
+    return;
+  }
+
+  if (!rule.googleRecurringEventId) {
+    await pushRecurringRuleCreatedToGoogleCalendar(localRuleId, database, fetchFn);
+    return;
+  }
+
+  const [client] = await database
+    .select()
+    .from(schema.clients)
+    .where(eq(schema.clients.id, rule.clientId))
+    .limit(1);
+  if (!client) return;
+
+  const [token, config] = await Promise.all([
+    getValidGoogleAccessToken(database, fetchFn),
+    getGoogleCalendarConfig(database),
+  ]);
+  const calendarId = config.calendarId || 'primary';
+
+  const res = await fetchFn(
+    `${GOOGLE_CALENDAR_API_BASE}/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(rule.googleRecurringEventId)}`,
+    {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(buildRecurringGoogleEventPayload(rule, client)),
+    }
+  );
+  if (res.status === 404 || res.status === 410) {
+    await pushRecurringRuleCreatedToGoogleCalendar(localRuleId, database, fetchFn);
+    return;
+  }
+  if (!res.ok) {
+    const json: any = await res.json().catch(() => ({}));
+    throw new Error(
+      json?.error?.message || `Failed to update recurring Google Calendar event (${res.status})`
+    );
+  }
+}

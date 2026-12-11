@@ -1,0 +1,220 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { db } from '../db/index.js';
+import * as schema from '../db/schema.js';
+import { toDateKey } from '../core/dates.js';
+
+export interface LocalBackupEntry {
+  fileName: string;
+  sizeBytes: number;
+  updatedAt: string;
+}
+
+export interface RollingBackupResult {
+  skippedExisting: boolean;
+  fileName: string;
+  filePath: string;
+  sizeBytes?: number;
+  createdAt?: string;
+  retainedCount: number;
+}
+
+export async function exportDatabaseSnapshotPayload(database = db) {
+  const [
+    clients,
+    ptSessions,
+    recurringPtRules,
+    groupClasses,
+    classAttendance,
+    payments,
+    weeklyBundles,
+    invoices,
+    soapNotes,
+    workoutPlans,
+    parqSubmissions,
+  ] = await Promise.all([
+    database.select().from(schema.clients),
+    database.select().from(schema.ptSessions),
+    database.select().from(schema.recurringPtRules),
+    database.select().from(schema.groupClasses),
+    database.select().from(schema.classAttendance),
+    database.select().from(schema.payments),
+    database.select().from(schema.weeklyClassBundles),
+    database.select().from(schema.invoices),
+    database.select().from(schema.soapNotes),
+    database.select().from(schema.workoutPlans),
+    database.select().from(schema.parqSubmissions),
+  ]);
+
+  let bankTransactions: schema.BankTransaction[] = [];
+  let partnerPayoutAllocations: schema.PartnerPayoutAllocation[] = [];
+  let rmrFeeCosts: schema.RmrFeeCost[] = [];
+  let charityCampaigns: schema.CharityCampaign[] = [];
+  let charityTransactions: schema.CharityTransaction[] = [];
+  let ptSessionPaymentLinks: schema.PtSessionPaymentLink[] = [];
+
+  try {
+    bankTransactions = await database.select().from(schema.bankTransactions);
+  } catch {
+    bankTransactions = [];
+  }
+  try {
+    partnerPayoutAllocations = await database.select().from(schema.partnerPayoutAllocations);
+  } catch {
+    partnerPayoutAllocations = [];
+  }
+  try {
+    rmrFeeCosts = await database.select().from(schema.rmrFeeCosts);
+  } catch {
+    rmrFeeCosts = [];
+  }
+  try {
+    charityCampaigns = await database.select().from(schema.charityCampaigns);
+  } catch {
+    charityCampaigns = [];
+  }
+  try {
+    charityTransactions = await database.select().from(schema.charityTransactions);
+  } catch {
+    charityTransactions = [];
+  }
+  try {
+    ptSessionPaymentLinks = await database.select().from(schema.ptSessionPaymentLinks);
+  } catch {
+    ptSessionPaymentLinks = [];
+  }
+
+  return {
+    exportedAt: new Date().toISOString(),
+    database: 'myny.db',
+    counts: {
+      clients: clients.length,
+      ptSessions: ptSessions.length,
+      recurringPtRules: recurringPtRules.length,
+      groupClasses: groupClasses.length,
+      classAttendance: classAttendance.length,
+      payments: payments.length,
+      weeklyBundles: weeklyBundles.length,
+      invoices: invoices.length,
+      soapNotes: soapNotes.length,
+      workoutPlans: workoutPlans.length,
+      parqSubmissions: parqSubmissions.length,
+      bankTransactions: bankTransactions.length,
+      partnerPayoutAllocations: partnerPayoutAllocations.length,
+      rmrFeeCosts: rmrFeeCosts.length,
+      charityCampaigns: charityCampaigns.length,
+      charityTransactions: charityTransactions.length,
+      ptSessionPaymentLinks: ptSessionPaymentLinks.length,
+    },
+    data: {
+      clients,
+      ptSessions,
+      recurringPtRules,
+      groupClasses,
+      classAttendance,
+      payments,
+      weeklyBundles,
+      invoices,
+      soapNotes,
+      workoutPlans,
+      parqSubmissions,
+      bankTransactions,
+      partnerPayoutAllocations,
+      rmrFeeCosts,
+      charityCampaigns,
+      charityTransactions,
+      ptSessionPaymentLinks,
+    },
+  };
+}
+
+function getDefaultBackupDir(): string {
+  return path.resolve(process.cwd(), 'backups');
+}
+
+function listSnapshotFilesDescending(backupDir: string): string[] {
+  if (!fs.existsSync(backupDir)) return [];
+  return fs
+    .readdirSync(backupDir)
+    .filter((name) => /^myny-snapshot-\d{4}-\d{2}-\d{2}(?:-[\w]+)?\.json$/.test(name))
+    .sort((a, b) => b.localeCompare(a));
+}
+
+function pruneOldSnapshots(backupDir: string, retainDays: number): number {
+  const files = listSnapshotFilesDescending(backupDir);
+  const keepLimit = Math.max(1, retainDays);
+  if (files.length <= keepLimit) return files.length;
+
+  const toDelete = files.slice(keepLimit);
+  for (const fileName of toDelete) {
+    try {
+      fs.unlinkSync(path.join(backupDir, fileName));
+    } catch {
+      // Non-fatal cleanup error
+    }
+  }
+  return keepLimit;
+}
+
+export async function writeRollingDailyBackup(
+  options?: {
+    backupDir?: string;
+    retainDays?: number;
+    force?: boolean;
+    dateKeyOverride?: string;
+  },
+  database = db
+): Promise<RollingBackupResult> {
+  const backupDir = options?.backupDir || getDefaultBackupDir();
+  const retainDays = options?.retainDays ?? 14;
+  const force = Boolean(options?.force);
+  const dateKey = options?.dateKeyOverride || toDateKey(new Date());
+
+  fs.mkdirSync(backupDir, { recursive: true });
+
+  const fileName = `myny-snapshot-${dateKey}.json`;
+  const filePath = path.join(backupDir, fileName);
+
+  if (!force && fs.existsSync(filePath)) {
+    const retainedCount = pruneOldSnapshots(backupDir, retainDays);
+    return {
+      skippedExisting: true,
+      fileName,
+      filePath,
+      retainedCount,
+    };
+  }
+
+  const payload = await exportDatabaseSnapshotPayload(database);
+  const jsonContent = JSON.stringify(payload, null, 2);
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+
+  fs.writeFileSync(tmpPath, jsonContent, 'utf8');
+  fs.renameSync(tmpPath, filePath);
+
+  const stats = fs.statSync(filePath);
+  const retainedCount = pruneOldSnapshots(backupDir, retainDays);
+
+  return {
+    skippedExisting: false,
+    fileName,
+    filePath,
+    sizeBytes: stats.size,
+    createdAt: payload.exportedAt,
+    retainedCount,
+  };
+}
+
+export async function listLocalBackups(
+  backupDir = getDefaultBackupDir()
+): Promise<LocalBackupEntry[]> {
+  const files = listSnapshotFilesDescending(backupDir);
+  return files.map((fileName) => {
+    const st = fs.statSync(path.join(backupDir, fileName));
+    return {
+      fileName,
+      sizeBytes: st.size,
+      updatedAt: st.mtime.toISOString(),
+    };
+  });
+}

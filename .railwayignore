@@ -1,0 +1,9 @@
+node_modules/
+dist/
+myny.db
+myny.db-wal
+myny.db-shm
+backups/
+.git/
+.env
+.env.*

@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: myny-business-hub
+    env: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    healthCheckPath: /api/live-sync/status
+    disk:
+      name: myny-sqlite-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: PORT
+        value: 3000
+      - key: DATABASE_URL
+        value: file:/data/myny.db
+      - key: LIVE_MANUS_URL
+        value: https://meyoufitness-gvnumdpq.manus.space
+      - key: REQUIRE_AUTH
+        value: "true"

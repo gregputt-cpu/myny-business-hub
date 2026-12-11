@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <clipPath id="mynyBadgeClip">
+      <rect width="512" height="512" rx="108"/>
+    </clipPath>
+    <linearGradient id="mynyShimmerGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0"/>
+      <stop offset="45%" stop-color="#ffffff" stop-opacity="0.55"/>
+      <stop offset="55%" stop-color="#0079C2" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <style>
+      @keyframes mynyFaviconPulse {
+        0%, 100% {
+          opacity: 0.96;
+          transform: scale(1);
+        }
+        50% {
+          opacity: 1;
+          transform: scale(1.018);
+        }
+      }
+      @keyframes mynyFaviconBorder {
+        0%, 100% {
+          stroke-opacity: 0.28;
+        }
+        50% {
+          stroke-opacity: 0.65;
+        }
+      }
+      @keyframes mynyFaviconShimmer {
+        0% {
+          transform: translateX(-560px);
+        }
+        55%, 100% {
+          transform: translateX(560px);
+        }
+      }
+      .myny-monogram {
+        transform-origin: 256px 256px;
+        animation: mynyFaviconPulse 3.6s ease-in-out infinite;
+      }
+      .myny-border {
+        animation: mynyFaviconBorder 3.6s ease-in-out infinite;
+      }
+      .myny-shimmer {
+        animation: mynyFaviconShimmer 4.5s ease-in-out infinite;
+      }
+    </style>
+  </defs>
+
+  <!-- Crisp white rounded-square badge -->
+  <rect width="512" height="512" rx="108" fill="#ffffff"/>
+  <rect class="myny-border" x="10" y="10" width="492" height="492" rx="98" fill="none" stroke="#cbd5e1" stroke-width="10"/>
+
+  <!-- Official 3-layer MYNY geometric monogram centered in 512x512 -->
+  <g class="myny-monogram" transform="translate(31, 101)">
+    <!-- Back Layer: Lime Green Y -->
+    <g fill="#88C440">
+      <polygon points="122,6 168,6 268,145 268,218 245,218 245,155"/>
+      <polygon points="292,6 320,6 268,95 245,95"/>
+    </g>
+
+    <!-- Middle Layer: Cerulean Blue N -->
+    <g fill="#0079C2">
+      <rect x="38" y="6" width="67" height="289"/>
+      <polygon points="56,6 122,6 340,295 274,295"/>
+      <rect x="292" y="6" width="48" height="289"/>
+    </g>
+
+    <!-- Front Layer: Bold Black M -->
+    <g fill="#090D16">
+      <rect x="12" y="6" width="26" height="289"/>
+      <polygon points="12,6 56,6 248,295 210,295"/>
+      <rect x="210" y="6" width="38" height="289"/>
+      <polygon points="210,6 254,6 442,295 400,295"/>
+    </g>
+  </g>
+
+  <!-- Gentle diagonal shimmer sweep -->
+  <g clip-path="url(#mynyBadgeClip)">
+    <polygon class="myny-shimmer" points="-200,0 -40,0 140,512 -20,512" fill="url(#mynyShimmerGrad)"/>
+  </g>
+</svg>

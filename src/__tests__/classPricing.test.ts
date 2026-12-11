@@ -1,0 +1,645 @@
+import { describe, it, expect, beforeEach } from 'vitest';
+import { createClient } from '@libsql/client';
+import { drizzle } from 'drizzle-orm/libsql';
+import { eq } from 'drizzle-orm';
+import * as schema from '../db/schema.js';
+import {
+  acceptsCashForClass,
+  computeClassAttendanceChargePence,
+  getClassCashPricePence,
+  hasCashDiscountForClass,
+  isParkinsonsClass,
+  isScheduleOnlyClass,
+  normalizeCanonicalClassTitle,
+  resolveClassPricing,
+} from '../core/classPricing.js';
+import { evaluateClassAttendanceCharge } from '../core/weeklyBundle.js';
+import {
+  createGroupClass,
+  getClassRegister,
+  getScheduleEvents,
+  syncRecurringGroupClassesForWindow,
+  updateAttendeePaymentAndAttendance,
+  updateGroupClass,
+} from '../db/scheduleQueries.js';
+import { createClientProfile, updateClientProfile } from '../db/queries.js';
+import { calculateClientLedger } from '../core/ledger.js';
+
+describe('Class Pricing Tariffs, Cash Discounts & Saturday Bootcamp Schedule', () => {
+  let sqlite: ReturnType<typeof createClient>;
+  let testDb: ReturnType<typeof drizzle<typeof schema>>;
+
+  beforeEach(async () => {
+    sqlite = createClient({ url: ':memory:' });
+    testDb = drizzle(sqlite, { schema });
+
+    await sqlite.executeMultiple(`
+      CREATE TABLE clients (
+        id TEXT PRIMARY KEY,
+        full_name TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'Active',
+        service_type TEXT NOT NULL DEFAULT 'BOTH',
+        address TEXT,
+        phone TEXT,
+        email TEXT,
+        secondary_phone TEXT,
+        secondary_email TEXT,
+        pt_rate_pence INTEGER NOT NULL DEFAULT 3000,
+        default_payment_method TEXT NOT NULL DEFAULT 'MONZO_TRANSFER',
+        drive_folder_id TEXT,
+        drive_folder_url TEXT,
+        medical_partner TEXT NOT NULL DEFAULT 'NONE',
+        rmr_fee_per_session_pence INTEGER NOT NULL DEFAULT 1000,
+        jelly_px_diary_id TEXT,
+        monzo_payee_aliases TEXT DEFAULT '[]',
+        opening_balance_pence INTEGER NOT NULL DEFAULT 0,
+        migration_live_from TEXT,
+        class_migration_live_from TEXT,
+        notes TEXT,
+        is_stay_steady_attendee INTEGER DEFAULT 0 NOT NULL,
+        is_weybridge_class_attendee INTEGER DEFAULT 0 NOT NULL,
+        emergency_contact TEXT,
+        medical_notes TEXT,
+        parq_status TEXT DEFAULT 'NOT_RECORDED' NOT NULL,
+        parq_reviewed_at TEXT,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL
+      );
+
+      CREATE TABLE recurring_pt_rules (
+        id TEXT PRIMARY KEY,
+        client_id TEXT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+        frequency TEXT NOT NULL,
+        days_of_week TEXT NOT NULL,
+        start_time TEXT NOT NULL,
+        duration_minutes INTEGER NOT NULL DEFAULT 60,
+        anchor_date TEXT NOT NULL,
+        google_recurring_event_id TEXT,
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL
+      );
+
+      CREATE TABLE pt_sessions (
+        id TEXT PRIMARY KEY,
+        client_id TEXT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+        recurring_rule_id TEXT REFERENCES recurring_pt_rules(id) ON DELETE SET NULL,
+        start_datetime TEXT NOT NULL,
+        end_datetime TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'SCHEDULED',
+        charged_rate_pence INTEGER NOT NULL,
+        location TEXT,
+        location_address TEXT,
+        medical_partner TEXT NOT NULL DEFAULT 'NONE',
+        rmr_fee_pence INTEGER NOT NULL DEFAULT 0,
+        logged_to_jelly_px INTEGER NOT NULL DEFAULT 0,
+        google_event_id TEXT UNIQUE,
+        last_synced_at TEXT,
+        notes TEXT,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL
+      );
+
+      CREATE TABLE group_classes (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        start_datetime TEXT NOT NULL,
+        end_datetime TEXT NOT NULL,
+        iso_week_key TEXT NOT NULL,
+        single_class_price_pence INTEGER NOT NULL DEFAULT 750,
+        location TEXT,
+        location_address TEXT,
+        status TEXT NOT NULL DEFAULT 'SCHEDULED',
+        google_event_id TEXT UNIQUE,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL
+      );
+
+      CREATE TABLE payments (
+        id TEXT PRIMARY KEY,
+        client_id TEXT REFERENCES clients(id) ON DELETE SET NULL,
+        amount_pence INTEGER NOT NULL,
+        method TEXT NOT NULL,
+        allocation_category TEXT NOT NULL DEFAULT 'UNASSIGNED',
+        monzo_transaction_id TEXT UNIQUE,
+        bank_transaction_id TEXT,
+        monzo_counterparty_name TEXT,
+        monzo_description TEXT,
+        paid_at TEXT NOT NULL,
+        reconciled_at TEXT,
+        notes TEXT,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL
+      );
+
+      CREATE TABLE weekly_class_bundles (
+        id TEXT PRIMARY KEY,
+        client_id TEXT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+        iso_week_key TEXT NOT NULL,
+        bundle_price_pence INTEGER NOT NULL,
+        payment_id TEXT REFERENCES payments(id) ON DELETE SET NULL,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL,
+        UNIQUE(client_id, iso_week_key)
+      );
+
+      CREATE TABLE class_attendance (
+        id TEXT PRIMARY KEY,
+        class_id TEXT NOT NULL REFERENCES group_classes(id) ON DELETE CASCADE,
+        client_id TEXT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+        attended INTEGER NOT NULL DEFAULT 1,
+        payment_mode TEXT NOT NULL,
+        charged_pence INTEGER NOT NULL,
+        weekly_bundle_id TEXT REFERENCES weekly_class_bundles(id) ON DELETE SET NULL,
+        linked_payment_id TEXT REFERENCES payments(id) ON DELETE SET NULL,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL,
+        UNIQUE(class_id, client_id)
+      );
+    `);
+  });
+
+  it('resolves canonical class prices and titles accurately', () => {
+    expect(resolveClassPricing('Virtuall HIIT and Strength')).toEqual({
+      canonicalTitle: 'Virtual HIIT & Strength',
+      standardPricePence: 400,
+      cashPricePence: 400,
+      hasCashDiscount: false,
+    });
+    expect(resolveClassPricing('MetaFit').standardPricePence).toBe(800);
+    expect(resolveClassPricing('MetaPWR').standardPricePence).toBe(800);
+    expect(resolveClassPricing('Fall Prevention & Mobility')).toEqual({
+      canonicalTitle: 'Fall Prevention & Mobility',
+      standardPricePence: 600,
+      cashPricePence: 500,
+      hasCashDiscount: true,
+    });
+    expect(resolveClassPricing('Outdoor Bootcamp')).toEqual({
+      canonicalTitle: 'Saturday Bootcamp',
+      standardPricePence: 800,
+      cashPricePence: 800,
+      hasCashDiscount: false,
+    });
+    expect(normalizeCanonicalClassTitle('Outdoor Bootcamp')).toBe('Saturday Bootcamp');
+    expect(getClassCashPricePence('Fall Prevention & Mobility', 600)).toBe(500);
+    expect(getClassCashPricePence('Saturday Bootcamp', 800)).toBe(800);
+    expect(acceptsCashForClass('MetaFit')).toBe(true);
+    expect(acceptsCashForClass('MetaPWR')).toBe(true);
+    expect(acceptsCashForClass('Saturday Bootcamp')).toBe(true);
+    expect(acceptsCashForClass('Virtual HIIT & Strength')).toBe(true);
+    expect(acceptsCashForClass('Fall Prevention & Mobility')).toBe(true);
+    expect(acceptsCashForClass('Stay Steady')).toBe(true);
+    expect(hasCashDiscountForClass('MetaFit')).toBe(false);
+    expect(hasCashDiscountForClass('MetaPWR')).toBe(false);
+    expect(hasCashDiscountForClass('Saturday Bootcamp')).toBe(false);
+    expect(hasCashDiscountForClass('Virtual HIIT & Strength')).toBe(false);
+    expect(hasCashDiscountForClass('Fall Prevention & Mobility')).toBe(true);
+    expect(hasCashDiscountForClass('Stay Steady')).toBe(true);
+  });
+
+  it('charges £6 standard and £5 cash on Fall Prevention & Mobility', async () => {
+    const [monzoClient] = await testDb
+      .insert(schema.clients)
+      .values({ fullName: 'Mary Cowland', serviceType: 'CLASSES_ONLY' })
+      .returning();
+    const [cashClient] = await testDb
+      .insert(schema.clients)
+      .values({ fullName: 'Sandra Burdett', serviceType: 'CLASSES_ONLY' })
+      .returning();
+
+    const mobilityClass = await createGroupClass(
+      {
+        title: 'Fall Prevention & Mobility',
+        startDatetime: '2026-11-11T11:00:00.000Z',
+        singleClassPricePence: 600,
+      },
+      testDb
+    );
+
+    const monzoAtt = await updateAttendeePaymentAndAttendance(
+      mobilityClass.id,
+      monzoClient.id,
+      { attended: true, paymentMode: 'SINGLE_MONZO' },
+      testDb
+    );
+    expect(monzoAtt.chargedPence).toBe(600);
+    expect(monzoAtt.linkedPaymentId).toBeNull();
+
+    const cashAtt = await updateAttendeePaymentAndAttendance(
+      mobilityClass.id,
+      cashClient.id,
+      { attended: true, paymentMode: 'SINGLE_CASH' },
+      testDb
+    );
+    expect(cashAtt.chargedPence).toBe(500);
+    expect(cashAtt.linkedPaymentId).not.toBeNull();
+
+    const [linkedPay] = await testDb
+      .select()
+      .from(schema.payments)
+      .where(eq(schema.payments.id, cashAtt.linkedPaymentId!));
+    expect(linkedPay.amountPence).toBe(500);
+    expect(linkedPay.method).toBe('CASH');
+
+    // Verify weeklyBundle evaluator also applies the £5 cash rule when title is supplied
+    const evalCash = evaluateClassAttendanceCharge({
+      classId: mobilityClass.id,
+      clientId: cashClient.id,
+      title: 'Fall Prevention & Mobility',
+      classDatetime: '2026-11-11T11:00:00.000Z',
+      singleClassPricePence: 600,
+      paymentMode: 'SINGLE_CASH',
+      hasActiveWeeklyBundleForWeek: false,
+    });
+    expect(evalCash.chargedPence).toBe(500);
+    expect(
+      computeClassAttendanceChargePence({
+        title: 'Fall Prevention & Mobility',
+        singleClassPricePence: 600,
+        paymentMode: 'ACCOUNT_CREDIT',
+      })
+    ).toBe(600);
+  });
+
+  it('recalculates backdated attendee charges & linked cash payments when updateGroupClass updates price and keeps cash discount exclusive to Fall Prevention', async () => {
+    const [c1] = await testDb
+      .insert(schema.clients)
+      .values({ fullName: 'Claire Hill', serviceType: 'CLASSES_ONLY' })
+      .returning();
+    const [c2] = await testDb
+      .insert(schema.clients)
+      .values({ fullName: 'Guy Solway', serviceType: 'CLASSES_ONLY' })
+      .returning();
+
+    const cls = await createGroupClass(
+      {
+        title: 'Outdoor Bootcamp',
+        startDatetime: '2026-10-31T08:00:00.000Z',
+        singleClassPricePence: 750,
+      },
+      testDb
+    );
+    expect(cls.title).toBe('Saturday Bootcamp');
+
+    await updateAttendeePaymentAndAttendance(
+      cls.id,
+      c1.id,
+      { attended: true, paymentMode: 'SINGLE_MONZO' },
+      testDb
+    );
+    const bootcampCashAttempt = await updateAttendeePaymentAndAttendance(
+      cls.id,
+      c2.id,
+      { attended: true, paymentMode: 'SINGLE_CASH' },
+      testDb
+    );
+    // Saturday Bootcamp allows SINGLE_CASH at standard tariff (no reduced cash rate) with linked CASH payment
+    expect(bootcampCashAttempt.paymentMode).toBe('SINGLE_CASH');
+    expect(bootcampCashAttempt.chargedPence).toBe(750);
+    expect(bootcampCashAttempt.linkedPaymentId).not.toBeNull();
+
+    const [initialBootcampCashPay] = await testDb
+      .select()
+      .from(schema.payments)
+      .where(eq(schema.payments.id, bootcampCashAttempt.linkedPaymentId!));
+    expect(initialBootcampCashPay.method).toBe('CASH');
+    expect(initialBootcampCashPay.amountPence).toBe(750);
+
+    // Backdate tariff update from £7.50 to £8.00
+    await updateGroupClass(cls.id, { singleClassPricePence: 800 }, testDb);
+
+    const updatedAttendances = await testDb
+      .select()
+      .from(schema.classAttendance)
+      .where(eq(schema.classAttendance.classId, cls.id));
+
+    for (const a of updatedAttendances) {
+      expect(a.chargedPence).toBe(800);
+    }
+
+    const [updatedBootcampCashPay] = await testDb
+      .select()
+      .from(schema.payments)
+      .where(eq(schema.payments.id, bootcampCashAttempt.linkedPaymentId!));
+    expect(updatedBootcampCashPay.amountPence).toBe(800);
+
+    // Fall Prevention & Mobility accepts SINGLE_CASH at reduced £5.00 when standard tariff is £6.00
+    const fpCls = await createGroupClass(
+      {
+        title: 'Fall Prevention & Mobility',
+        startDatetime: '2026-10-29T11:00:00.000Z',
+        singleClassPricePence: 750,
+      },
+      testDb
+    );
+    const fpCashAtt = await updateAttendeePaymentAndAttendance(
+      fpCls.id,
+      c2.id,
+      { attended: true, paymentMode: 'SINGLE_CASH' },
+      testDb
+    );
+    expect(fpCashAtt.paymentMode).toBe('SINGLE_CASH');
+    expect(fpCashAtt.chargedPence).toBe(750);
+    expect(fpCashAtt.linkedPaymentId).not.toBeNull();
+
+    await updateGroupClass(fpCls.id, { singleClassPricePence: 600 }, testDb);
+
+    const [updatedFpAtt] = await testDb
+      .select()
+      .from(schema.classAttendance)
+      .where(eq(schema.classAttendance.id, fpCashAtt.id));
+    expect(updatedFpAtt.chargedPence).toBe(500);
+
+    const [updatedPay] = await testDb
+      .select()
+      .from(schema.payments)
+      .where(eq(schema.payments.id, fpCashAtt.linkedPaymentId!));
+    expect(updatedPay.amountPence).toBe(500);
+  });
+
+  it('returns class register attendees and eligible clients in strict case-insensitive A–Z order', async () => {
+    const inserted = await testDb
+      .insert(schema.clients)
+      .values([
+        { fullName: 'Zoe Adams', serviceType: 'CLASSES_ONLY' },
+        { fullName: 'alice Baker', serviceType: 'CLASSES_ONLY' },
+        { fullName: 'Claire Hill', serviceType: 'CLASSES_ONLY' },
+        { fullName: 'bob Davies', serviceType: 'CLASSES_ONLY' },
+      ])
+      .returning();
+
+    const byName = new Map(inserted.map((c) => [c.fullName, c]));
+    const cls = await createGroupClass(
+      {
+        title: 'MetaFit',
+        startDatetime: '2026-11-10T07:30:00.000Z',
+        singleClassPricePence: 800,
+      },
+      testDb
+    );
+
+    await updateAttendeePaymentAndAttendance(
+      cls.id,
+      byName.get('Zoe Adams')!.id,
+      { attended: true, paymentMode: 'SINGLE_CASH' },
+      testDb
+    );
+    await updateAttendeePaymentAndAttendance(
+      cls.id,
+      byName.get('alice Baker')!.id,
+      { attended: true, paymentMode: 'SINGLE_MONZO' },
+      testDb
+    );
+
+    const register = await getClassRegister(cls.id, testDb);
+    expect(register).not.toBeNull();
+    expect(register!.attendees.map((a) => a.clientName)).toEqual([
+      'alice Baker',
+      'Zoe Adams',
+    ]);
+    expect(register!.eligibleClients.map((c) => c.fullName)).toEqual([
+      'bob Davies',
+      'Claire Hill',
+    ]);
+  });
+
+  it('materializes Saturday Bootcamp and weekly timetable idempotently without duplicating existing classes', async () => {
+    // Seed an existing 2026-11-05 MetaPWR and 2026-11-05 Fall Prevention so we verify deduplication
+    await createGroupClass(
+      {
+        title: 'MetaPWR',
+        startDatetime: '2026-11-05T07:30:00.000Z',
+        singleClassPricePence: 800,
+      },
+      testDb
+    );
+
+    const inserted1 = await syncRecurringGroupClassesForWindow(
+      '2026-11-01T00:00:00.000Z',
+      '2026-11-21T23:59:59.000Z',
+      testDb
+    );
+    expect(inserted1).toBeGreaterThan(10);
+
+    // Running again for the same window inserts 0 duplicates
+    const inserted2 = await syncRecurringGroupClassesForWindow(
+      '2026-11-01T00:00:00.000Z',
+      '2026-11-21T23:59:59.000Z',
+      testDb
+    );
+    expect(inserted2).toBe(0);
+
+    const events = await getScheduleEvents(
+      '2026-11-14T00:00:00.000Z',
+      '2026-11-14T23:59:59.000Z',
+      testDb
+    );
+    const saturdayBootcamp = events.find((e) => e.title === 'Saturday Bootcamp');
+    expect(saturdayBootcamp).toBeDefined();
+    expect(saturdayBootcamp?.singleClassPricePence).toBe(800);
+
+    // Ensure Nov 2026 has Saturday Bootcamp on Nov 7, Nov 14, Nov 21
+    const novEvents = await getScheduleEvents(
+      '2026-11-01T00:00:00.000Z',
+      '2026-11-30T23:59:59.000Z',
+      testDb
+    );
+    const novBootcamps = novEvents.filter((e) => e.title === 'Saturday Bootcamp');
+    expect(novBootcamps).toHaveLength(3);
+  });
+
+  it('keeps SINGLE_CLASS payments aligned with classMigrationLiveFrom in calculateClientLedger', () => {
+    const ledger = calculateClientLedger(
+      {
+        id: 'c-1',
+        fullName: 'Nathalie Scott',
+        serviceType: 'CLASSES_ONLY',
+        ptRatePence: 0,
+        openingBalancePence: 0,
+        migrationLiveFrom: '2026-09-10', // Later PT baseline
+        classMigrationLiveFrom: '2026-08-24', // Earlier class baseline
+      },
+      [
+        {
+          amountPence: 800,
+          paidAt: '2026-08-25T07:30:00.000Z',
+          allocationCategory: 'SINGLE_CLASS',
+        },
+      ],
+      [],
+      [
+        {
+          chargedPence: 800,
+          attended: true,
+          paymentMode: 'SINGLE_MONZO',
+          classStartDatetime: '2026-08-25T07:30:00.000Z',
+        },
+        {
+          chargedPence: 800,
+          attended: true,
+          paymentMode: 'ACCOUNT_CREDIT',
+          classStartDatetime: '2026-11-03T07:30:00.000Z',
+        },
+      ],
+      []
+    );
+
+    expect(ledger.totalCreditsPence).toBe(800);
+    expect(ledger.totalDebitsPence).toBe(1600);
+    expect(ledger.runningBalancePence).toBe(-800);
+    expect(ledger.balanceFormatted).toBe('-£8.00');
+  });
+
+  it('auto-enables Weybridge roster on CLASSES_ONLY update and merges active class rosters into getClassRegister A–Z', async () => {
+    const caroline = await createClientProfile(
+      {
+        fullName: 'Caroline Ridsdale',
+        serviceType: 'PT_ONLY',
+        ptRatePence: 3000,
+      },
+      testDb
+    );
+    expect(caroline.isWeybridgeClassAttendee).toBe(false);
+
+    // Switching serviceType to CLASSES_ONLY auto-enables Weybridge roster when no class tag was set
+    const updatedCaroline = await updateClientProfile(
+      caroline.id,
+      { serviceType: 'CLASSES_ONLY' },
+      testDb
+    );
+    expect(updatedCaroline?.isWeybridgeClassAttendee).toBe(true);
+    expect(updatedCaroline?.isStaySteadyAttendee).toBe(false);
+
+    // Existing Weybridge regular + Stay Steady client + Archived client
+    await createClientProfile(
+      {
+        fullName: 'Ruth Haywood',
+        serviceType: 'CLASSES_ONLY',
+        isWeybridgeClassAttendee: true,
+      },
+      testDb
+    );
+    await createClientProfile(
+      {
+        fullName: 'Angela Bushnell',
+        serviceType: 'CLASSES_ONLY',
+        isStaySteadyAttendee: true,
+      },
+      testDb
+    );
+    await createClientProfile(
+      {
+        fullName: 'Archived Class Client',
+        status: 'Archived',
+        serviceType: 'CLASSES_ONLY',
+        isWeybridgeClassAttendee: true,
+      },
+      testDb
+    );
+
+    const saturdayBootcamp = await createGroupClass(
+      {
+        title: 'Saturday Bootcamp',
+        startDatetime: '2026-11-21T08:00:00.000Z',
+        singleClassPricePence: 800,
+      },
+      testDb
+    );
+
+    const fallPrev = await createGroupClass(
+      {
+        title: 'Fall Prevention & Mobility',
+        startDatetime: '2026-11-19T10:00:00.000Z',
+        singleClassPricePence: 600,
+      },
+      testDb
+    );
+
+    // Zero pre-populated class_attendance rows: active Weybridge roster still merges in A–Z without Stay Steady or Archived leakage
+    const bootcampRegister = await getClassRegister(saturdayBootcamp.id, testDb);
+    expect(bootcampRegister).not.toBeNull();
+    expect(bootcampRegister!.attendees.map((a) => a.clientName)).toEqual([
+      'Caroline Ridsdale',
+      'Ruth Haywood',
+    ]);
+    expect(bootcampRegister!.attendees.every((a) => !a.attended)).toBe(true);
+    expect(bootcampRegister!.attendees[0].chargedPence).toBe(800);
+
+    // Fall Prevention merges ONLY Stay Steady roster, not Weybridge clients
+    const fallPrevRegister = await getClassRegister(fallPrev.id, testDb);
+    expect(fallPrevRegister!.attendees.map((a) => a.clientName)).toEqual([
+      'Angela Bushnell',
+    ]);
+    expect(fallPrevRegister!.attendees[0].paymentMode).toBe('SINGLE_CASH');
+    expect(fallPrevRegister!.attendees[0].chargedPence).toBe(500);
+
+    // Checking off the merged roster entry persists cleanly into class_attendance
+    const marked = await updateAttendeePaymentAndAttendance(
+      saturdayBootcamp.id,
+      caroline.id,
+      { attended: true, paymentMode: 'SINGLE_MONZO' },
+      testDb
+    );
+    expect(marked.attended).toBe(true);
+    expect(marked.chargedPence).toBe(800);
+
+    const refreshedBootcamp = await getClassRegister(saturdayBootcamp.id, testDb);
+    const carolineEntry = refreshedBootcamp!.attendees.find((a) => a.clientId === caroline.id);
+    expect(carolineEntry?.attended).toBe(true);
+    expect(carolineEntry?.id).not.toMatch(/^roster:/);
+  });
+
+  it("treats Parkinson's Movement Class as schedule-only with £0 tariff and materializes Thursdays 15:00-16:00 at Xcel Leisure Centre", async () => {
+    expect(isParkinsonsClass("Parkinson's Movement Class")).toBe(true);
+    expect(isScheduleOnlyClass("Parkinson's Movement Class")).toBe(true);
+    expect(acceptsCashForClass("Parkinson's Movement Class")).toBe(false);
+    expect(normalizeCanonicalClassTitle("parkinsons movement")).toBe(
+      "Parkinson's Movement Class"
+    );
+    expect(resolveClassPricing("Parkinson's Movement Class")).toEqual({
+      canonicalTitle: "Parkinson's Movement Class",
+      standardPricePence: 0,
+      cashPricePence: 0,
+      hasCashDiscount: false,
+    });
+
+    expect(isScheduleOnlyClass('MetaFit')).toBe(false);
+    expect(isScheduleOnlyClass('Fall Prevention & Mobility')).toBe(false);
+    expect(isScheduleOnlyClass('Saturday Bootcamp')).toBe(false);
+
+    const inserted1 = await syncRecurringGroupClassesForWindow(
+      '2026-11-01T00:00:00.000Z',
+      '2026-11-21T23:59:59.000Z',
+      testDb
+    );
+    expect(inserted1).toBeGreaterThan(0);
+
+    // Re-running for the same window inserts 0 duplicates
+    const inserted2 = await syncRecurringGroupClassesForWindow(
+      '2026-11-01T00:00:00.000Z',
+      '2026-11-21T23:59:59.000Z',
+      testDb
+    );
+    expect(inserted2).toBe(0);
+
+    const events = await getScheduleEvents(
+      '2026-11-01T00:00:00.000Z',
+      '2026-11-21T23:59:59.000Z',
+      testDb
+    );
+    const parkinsonsClasses = events
+      .filter((e) => e.title === "Parkinson's Movement Class")
+      .sort((a, b) => a.startDatetime.localeCompare(b.startDatetime));
+
+    expect(parkinsonsClasses.map((e) => e.startDatetime)).toEqual([
+      '2026-11-05T15:00:00.000Z',
+      '2026-11-12T15:00:00.000Z',
+      '2026-11-19T15:00:00.000Z',
+    ]);
+    for (const cls of parkinsonsClasses) {
+      expect(cls.endDatetime.endsWith('T16:00:00.000Z')).toBe(true);
+      expect(cls.singleClassPricePence).toBe(0);
+      expect(cls.location).toBe('Xcel Leisure Centre');
+      expect(cls.locationAddress).toBe('Xcel Leisure Centre');
+    }
+  });
+});

@@ -1,0 +1,16 @@
+node_modules
+dist
+myny_test.db*
+.git
+.gitignore
+.agents
+.gemini
+manus_assets
+manus_bundle.js
+manus_businesshub_export.json
+scratch
+docs
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
