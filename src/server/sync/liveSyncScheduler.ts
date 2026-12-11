@@ -6,6 +6,10 @@ import {
 } from './googleCalendarDirect.js';
 import { autoCompletePastScheduledPtSessions } from '../../db/scheduleQueries.js';
 import { setSyncStateValue } from '../../db/syncSchemaInit.js';
+import {
+  isCloudflareSyncConfigured,
+  pushCloudflareClassSnapshot,
+} from './cloudflareWebsiteSync.js';
 
 let started = false;
 let timer: ReturnType<typeof setTimeout> | null = null;
@@ -41,6 +45,9 @@ export function ensureBackgroundSyncStarted(): void {
       }
       if (await hasLiveCredentials()) {
         await runInboundLiveSync({ recentOnly: currentTick > 0 && currentTick % 10 !== 0 });
+      }
+      if (isCloudflareSyncConfigured()) {
+        await pushCloudflareClassSnapshot().catch(() => {});
       }
     } catch {
       // Errors are persisted into sync_state by runInboundLiveSync

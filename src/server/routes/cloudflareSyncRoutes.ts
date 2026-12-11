@@ -1,0 +1,64 @@
+import type { IncomingMessage, ServerResponse } from 'http';
+import { getSyncStateValue } from '../../db/syncSchemaInit.js';
+import { isPublicHostRequest, verifyAppRequestAuth } from '../sync/manusClient.js';
+import {
+  CLOUDFLARE_SYNC_KEYS,
+  isCloudflareSyncConfigured,
+  pushCloudflareClassSnapshot,
+  receiveCloudflareBooking,
+  verifyCloudflareSyncSecret,
+} from '../sync/cloudflareWebsiteSync.js';
+import { parseJsonBody, sendJson } from '../utils.js';
+
+async function isAuthorizedCloudflareOrAdmin(req: IncomingMessage): Promise<boolean> {
+  if (verifyCloudflareSyncSecret(req)) return true;
+  if (!isPublicHostRequest(req)) return true;
+  return verifyAppRequestAuth(req);
+}
+
+export async function handleCloudflareSyncRoutes(
+  req: IncomingMessage,
+  res: ServerResponse,
+  pathname: string,
+  method: string
+): Promise<boolean> {
+  if (pathname === '/api/cloudflare-sync/status' && method === 'GET') {
+    if (!(await isAuthorizedCloudflareOrAdmin(req))) {
+      return sendJson(res, 401, { error: 'Unauthorized' });
+    }
+    const [lastPushAt, lastError] = await Promise.all([
+      getSyncStateValue(CLOUDFLARE_SYNC_KEYS.LAST_PUSH_AT).catch(() => null),
+      getSyncStateValue(CLOUDFLARE_SYNC_KEYS.LAST_ERROR).catch(() => null),
+    ]);
+    return sendJson(res, 200, {
+      configured: isCloudflareSyncConfigured(),
+      lastPushAt: lastPushAt || null,
+      lastError: lastError || null,
+    });
+  }
+
+  if (pathname === '/api/cloudflare-sync/pull-now' && method === 'POST') {
+    if (!(await isAuthorizedCloudflareOrAdmin(req))) {
+      return sendJson(res, 401, { error: 'Unauthorized' });
+    }
+    const result = await pushCloudflareClassSnapshot();
+    if (result.error) {
+      return sendJson(res, 502, { ok: false, error: result.error });
+    }
+    return sendJson(res, 200, { ok: true, ...result });
+  }
+
+  if (pathname === '/api/cloudflare-sync/booking' && method === 'POST') {
+    if (!verifyCloudflareSyncSecret(req)) {
+      return sendJson(res, 401, { error: 'Invalid Cloudflare sync secret' });
+    }
+    const body = await parseJsonBody(req);
+    if (!body?.itemType || !body?.userEmail) {
+      return sendJson(res, 400, { error: 'itemType and userEmail are required' });
+    }
+    const result = await receiveCloudflareBooking(body);
+    return sendJson(res, 200, result);
+  }
+
+  return false;
+}

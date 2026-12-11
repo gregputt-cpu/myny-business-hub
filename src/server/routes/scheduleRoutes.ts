@@ -33,6 +33,7 @@ import {
   syncRecurringRuleUpdatedToManus,
   syncWeybridgeAttendanceToManus,
 } from '../sync/manusOutboundBridge.js';
+import { enqueueBackgroundCloudflarePush } from '../sync/cloudflareWebsiteSync.js';
 import {
   pushPtSessionCreatedToGoogleCalendar,
   pushPtSessionDeletedToGoogleCalendar,
@@ -212,6 +213,7 @@ export async function handleScheduleRoutes(
     const body = await parseJsonBody(req);
     const result = await addAttendeeToClass(classId, body.clientId, body.paymentMode);
     enqueueBackgroundManusSync(() => syncWeybridgeAttendanceToManus(classId, body.clientId));
+    enqueueBackgroundCloudflarePush();
     return sendJson(res, 201, result);
   }
 
@@ -222,6 +224,7 @@ export async function handleScheduleRoutes(
     const body = await parseJsonBody(req);
     const result = await updateAttendeePaymentAndAttendance(classId, clientId, body);
     enqueueBackgroundManusSync(() => syncWeybridgeAttendanceToManus(classId, clientId));
+    enqueueBackgroundCloudflarePush();
     return sendJson(res, 200, result);
   }
 

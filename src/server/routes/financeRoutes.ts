@@ -56,6 +56,7 @@ import {
   syncLongevityPayoutToManus,
   syncRmrFeeSettlementToManus,
 } from '../sync/manusOutboundBridge.js';
+import { enqueueBackgroundCloudflarePush } from '../sync/cloudflareWebsiteSync.js';
 import {
   exportDatabaseSnapshotPayload,
   listLocalBackups,
@@ -90,6 +91,7 @@ export async function handleFinanceRoutes(
       });
     }
     enqueueBackgroundManusSync(() => syncCashPaymentToManus(payment.id));
+    enqueueBackgroundCloudflarePush();
     const updatedProfile = await getClientProfile360(body.clientId);
     return sendJson(res, 201, { payment, updatedProfile });
   }
@@ -105,6 +107,7 @@ export async function handleFinanceRoutes(
       reason: body.reason ? String(body.reason) : undefined,
       allocationCategory: body.allocationCategory,
     });
+    enqueueBackgroundCloudflarePush();
     const updatedProfile = await getClientProfile360(String(body.clientId));
     return sendJson(res, 201, { payment, updatedProfile });
   }
@@ -120,6 +123,7 @@ export async function handleFinanceRoutes(
         paidAt: body?.paidAt,
         notes: body?.notes,
       });
+      enqueueBackgroundCloudflarePush();
       const updatedProfile = payment.clientId
         ? await getClientProfile360(payment.clientId)
         : null;
@@ -134,6 +138,7 @@ export async function handleFinanceRoutes(
     const paymentId = decodeURIComponent(paymentIdMatch[1]);
     try {
       const result = await deletePaymentRecord(paymentId);
+      enqueueBackgroundCloudflarePush();
       const updatedProfile = result.clientId
         ? await getClientProfile360(result.clientId)
         : null;
@@ -178,6 +183,7 @@ export async function handleFinanceRoutes(
         linkedPtSessionIds: reconciled.linkedPtSessionIds,
       })
     );
+    enqueueBackgroundCloudflarePush();
     if (body?.skipOverview === true) {
       return sendJson(res, 200, { payment: reconciled });
     }

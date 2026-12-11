@@ -1,0 +1,905 @@
+import crypto from 'node:crypto';
+import type { IncomingMessage } from 'node:http';
+import { and, eq } from 'drizzle-orm';
+import { formatInTimeZone, fromZonedTime } from 'date-fns-tz';
+import { db } from '../../db/index.js';
+import * as schema from '../../db/schema.js';
+import {
+  getSyncStateValue,
+  setSyncStateValue,
+} from '../../db/syncSchemaInit.js';
+import {
+  isParkinsonsClass,
+  isSameClassFamily,
+  isStaySteadyOrFallPreventionClass,
+  isVirtualHiitClass,
+} from '../../core/classPricing.js';
+import { formatTimeUK, getISOWeekKey, toDateKey } from '../../core/dates.js';
+import { calculateClientLedger } from '../../core/ledger.js';
+
+export const CLOUDFLARE_SYNC_KEYS = {
+  LAST_PUSH_AT: 'cloudflare_last_push_at',
+  LAST_ERROR: 'cloudflare_last_error',
+} as const;
+
+export interface CloudflareClientSnapshot {
+  id: string;
+  fullName: string;
+  email: string;
+  secondaryEmail: string;
+  phone: string;
+  outstandingClassPence: number;
+  classCreditPence: number;
+  unpaidCount: number;
+  activeBundles: Array<{
+    isoWeekKey: string;
+    bundlePricePence: number;
+    paid: boolean;
+  }>;
+}
+
+export interface CloudflareAttendanceSnapshot {
+  id: string;
+  mynyClientId: string;
+  clientEmail: string;
+  classId: string;
+  classTitle: string;
+  classDate: string;
+  classTime: string;
+  isoWeekKey: string;
+  location: string;
+  attended: boolean;
+  paymentStatus: 'paid' | 'unpaid' | 'bundle' | 'booked' | 'pre_baseline';
+  paymentLabel: string;
+  chargedPence: number;
+  owedPence: number;
+}
+
+export interface CloudflareClassSnapshotPayload {
+  syncedAt: number;
+  clients: CloudflareClientSnapshot[];
+  attendances: CloudflareAttendanceSnapshot[];
+}
+
+export interface IncomingCloudflareBookingPayload {
+  bookingId?: string;
+  paymentRef?: string;
+  monzoTxId?: string;
+  mynyClientId?: string;
+  userName?: string;
+  userEmail: string;
+  itemType: 'inperson' | 'bundle' | 'class_balance';
+  classId?: string;
+  targetAttendanceId?: string;
+  amountGbp?: number;
+  amountPence?: number;
+  paymentMethod?: string;
+}
+
+export function getCloudflareSyncConfig(): { siteUrl: string; secret: string } {
+  const siteUrl = String(process.env.CLOUDFLARE_SITE_URL || '')
+    .trim()
+    .replace(/\/+$/, '');
+  const secret = String(process.env.MYNY_SYNC_SECRET || '').trim();
+  return { siteUrl, secret };
+}
+
+export function isCloudflareSyncConfigured(): boolean {
+  const { siteUrl, secret } = getCloudflareSyncConfig();
+  return Boolean(siteUrl && secret);
+}
+
+function timingSafeMatch(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+export function verifyCloudflareSyncSecret(req: IncomingMessage): boolean {
+  const { secret } = getCloudflareSyncConfig();
+  if (!secret) return false;
+
+  const authHeader = String(req.headers.authorization || '').trim();
+  const headerSecret = String(req.headers['x-myny-sync-secret'] || '').trim();
+  const provided = authHeader.toLowerCase().startsWith('bearer ')
+    ? authHeader.slice(7).trim()
+    : headerSecret;
+
+  if (!provided) return false;
+  return timingSafeMatch(provided, secret);
+}
+
+export function isWeybridgeGroupClassTitle(title: string | null | undefined): boolean {
+  const t = String(title || '').trim();
+  if (!t) return false;
+  return (
+    !isStaySteadyOrFallPreventionClass(t) &&
+    !isVirtualHiitClass(t) &&
+    !isParkinsonsClass(t)
+  );
+}
+
+function getLondonYmd(isoOrDate: string | Date): string {
+  try {
+    return formatInTimeZone(isoOrDate, 'Europe/London', 'yyyy-MM-dd');
+  } catch {
+    return toDateKey(isoOrDate);
+  }
+}
+
+function isoWeekToApproxMondayYmd(isoWeekKey: string): string | null {
+  const match = String(isoWeekKey || '').match(/^(\d{4})-W(\d{2})$/);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const week = Number(match[2]);
+  const jan4 = new Date(Date.UTC(year, 0, 4, 12, 0, 0));
+  const day = (jan4.getUTCDay() + 6) % 7;
+  const week1Mon = new Date(jan4.getTime() - day * 86400000);
+  const targetMon = new Date(week1Mon.getTime() + (week - 1) * 7 * 86400000);
+  return targetMon.toISOString().slice(0, 10);
+}
+
+function describeLinkedPaymentLabel(payment: schema.Payment | undefined): string {
+  if (!payment) return 'Paid';
+  const notesLower = String(payment.notes || '').toLowerCase();
+  if (notesLower.includes('paypal')) return 'Paid (PayPal)';
+  if (payment.method === 'CASH') return 'Paid (Cash)';
+  if (payment.method === 'WRITE_OFF') return 'Waived / Adjusted';
+  return 'Paid (Monzo)';
+}
+
+/**
+ * Builds a deterministic snapshot of Weybridge in-person class attendance,
+ * paid/unpaid/bundle status, and outstanding class balances for Cloudflare D1.
+ * Strictly excludes Stay Steady, Virtual HIIT, Parkinson's, and PT sessions.
+ */
+export async function buildCloudflareClassSnapshot(
+  database = db
+): Promise<CloudflareClassSnapshotPayload> {
+  const [
+    allClients,
+    allGroupClasses,
+    allAttendances,
+    allBundles,
+    allPayments,
+    allPtSessions,
+  ] = await Promise.all([
+    database.select().from(schema.clients),
+    database.select().from(schema.groupClasses),
+    database.select().from(schema.classAttendance),
+    database.select().from(schema.weeklyClassBundles),
+    database.select().from(schema.payments),
+    database.select().from(schema.ptSessions),
+  ]);
+
+  const weybridgeClassMap = new Map<string, schema.GroupClass>();
+  for (const gc of allGroupClasses) {
+    if (isWeybridgeGroupClassTitle(gc.title)) {
+      weybridgeClassMap.set(gc.id, gc);
+    }
+  }
+
+  const paymentById = new Map<string, schema.Payment>();
+  const paymentsByClient = new Map<string, schema.Payment[]>();
+  for (const p of allPayments) {
+    paymentById.set(p.id, p);
+    if (p.clientId) {
+      const list = paymentsByClient.get(p.clientId) || [];
+      list.push(p);
+      paymentsByClient.set(p.clientId, list);
+    }
+  }
+
+  const ptByClient = new Map<string, schema.PtSession[]>();
+  for (const s of allPtSessions) {
+    const list = ptByClient.get(s.clientId) || [];
+    list.push(s);
+    ptByClient.set(s.clientId, list);
+  }
+
+  const allAttendanceByClient = new Map<string, schema.ClassAttendance[]>();
+  for (const a of allAttendances) {
+    const list = allAttendanceByClient.get(a.clientId) || [];
+    list.push(a);
+    allAttendanceByClient.set(a.clientId, list);
+  }
+
+  const bundlesByClient = new Map<string, schema.WeeklyClassBundle[]>();
+  for (const b of allBundles) {
+    const list = bundlesByClient.get(b.clientId) || [];
+    list.push(b);
+    bundlesByClient.set(b.clientId, list);
+  }
+
+  const currentIsoWeekKey = getISOWeekKey(new Date());
+  const clientsOut: CloudflareClientSnapshot[] = [];
+  const attendancesOut: CloudflareAttendanceSnapshot[] = [];
+
+  for (const client of allClients) {
+    if (client.status === 'Archived') continue;
+
+    const email = String(client.email || '').trim().toLowerCase();
+    const secondaryEmail = String(client.secondaryEmail || '').trim().toLowerCase();
+    const clientAllAttendances = allAttendanceByClient.get(client.id) || [];
+    const clientWeybridgeAttendances = clientAllAttendances.filter((a) =>
+      weybridgeClassMap.has(a.classId)
+    );
+    const clientBundles = bundlesByClient.get(client.id) || [];
+
+    if (
+      !email &&
+      !secondaryEmail &&
+      !client.isWeybridgeClassAttendee &&
+      clientWeybridgeAttendances.length === 0 &&
+      clientBundles.length === 0
+    ) {
+      continue;
+    }
+
+    const clientPayments = paymentsByClient.get(client.id) || [];
+    const clientPtSessions = ptByClient.get(client.id) || [];
+    const classLiveFrom = client.classMigrationLiveFrom
+      ? toDateKey(client.classMigrationLiveFrom)
+      : null;
+
+    const ledgerAttendances = clientAllAttendances.map((a) => ({
+      ...a,
+      classStartDatetime:
+        weybridgeClassMap.get(a.classId)?.startDatetime ||
+        allGroupClasses.find((g) => g.id === a.classId)?.startDatetime ||
+        null,
+    }));
+    const ledger = calculateClientLedger(
+      client,
+      clientPayments,
+      clientPtSessions,
+      ledgerAttendances,
+      clientBundles
+    );
+
+    // Compute unallocated live SINGLE_CLASS payment credit for this client
+    const liveSingleClassPayments = clientPayments.filter((p) => {
+      if (p.allocationCategory !== 'SINGLE_CLASS') return false;
+      if (classLiveFrom && p.paidAt && toDateKey(p.paidAt) < classLiveFrom) return false;
+      return true;
+    });
+    const singleClassPaymentTotalPence = liveSingleClassPayments.reduce(
+      (sum, p) => sum + Math.max(0, p.amountPence),
+      0
+    );
+    const explicitlyLinkedSingleClassPence = clientAllAttendances.reduce((sum, a) => {
+      if (!a.attended || !a.linkedPaymentId) return sum;
+      const p = paymentById.get(a.linkedPaymentId);
+      if (!p || p.allocationCategory !== 'SINGLE_CLASS') return sum;
+      if (classLiveFrom && p.paidAt && toDateKey(p.paidAt) < classLiveFrom) return sum;
+      return sum + Math.max(0, a.chargedPence);
+    }, 0);
+    let unallocatedSingleCreditPence = Math.max(
+      0,
+      singleClassPaymentTotalPence - explicitlyLinkedSingleClassPence
+    );
+
+    // Sort client Weybridge attendances chronologically (oldest first) for FIFO credit matching
+    const sortedWeybridge = [...clientWeybridgeAttendances].sort((a, b) => {
+      const gcA = weybridgeClassMap.get(a.classId);
+      const gcB = weybridgeClassMap.get(b.classId);
+      return (
+        new Date(gcA?.startDatetime || a.createdAt).getTime() -
+        new Date(gcB?.startDatetime || b.createdAt).getTime()
+      );
+    });
+
+    const clientAttRows: CloudflareAttendanceSnapshot[] = [];
+    let outstandingClassPence = 0;
+    let unpaidCount = 0;
+
+    for (const a of sortedWeybridge) {
+      const gc = weybridgeClassMap.get(a.classId);
+      if (!gc || gc.status === 'CANCELLED') continue;
+
+      const classDate = getLondonYmd(gc.startDatetime);
+      const classTime = formatTimeUK(gc.startDatetime, '12h');
+
+      if (!a.attended) {
+        const bookedLabel =
+          a.paymentMode === 'WEEKLY_BUNDLE' || a.weeklyBundleId
+            ? 'Weekly Bundle'
+            : a.linkedPaymentId
+            ? 'Booked & Paid'
+            : 'Booked';
+        clientAttRows.push({
+          id: a.id,
+          mynyClientId: client.id,
+          clientEmail: email || secondaryEmail,
+          classId: gc.id,
+          classTitle: gc.title,
+          classDate,
+          classTime,
+          isoWeekKey: gc.isoWeekKey,
+          location: gc.location || 'Weybridge',
+          attended: false,
+          paymentStatus: 'booked',
+          paymentLabel: bookedLabel,
+          chargedPence: a.chargedPence,
+          owedPence: 0,
+        });
+        continue;
+      }
+
+      const isPreBaseline = Boolean(classLiveFrom && classDate < classLiveFrom);
+      let paymentStatus: CloudflareAttendanceSnapshot['paymentStatus'] = 'unpaid';
+      let paymentLabel = 'Unpaid';
+      let owedPence = 0;
+
+      if (isPreBaseline) {
+        paymentStatus = 'pre_baseline';
+        paymentLabel = 'Historical';
+      } else if (a.paymentMode === 'WEEKLY_BUNDLE' || a.weeklyBundleId) {
+        paymentStatus = 'bundle';
+        paymentLabel = 'Weekly Bundle';
+      } else if (a.paymentMode === 'SINGLE_CASH') {
+        paymentStatus = 'paid';
+        paymentLabel = 'Paid (Cash)';
+      } else if (a.linkedPaymentId) {
+        paymentStatus = 'paid';
+        paymentLabel = describeLinkedPaymentLabel(paymentById.get(a.linkedPaymentId));
+      } else if (a.paymentMode === 'ACCOUNT_CREDIT' && ledger.runningBalancePence >= 0) {
+        paymentStatus = 'paid';
+        paymentLabel = 'Account Credit';
+      } else {
+        const fee = Math.max(0, a.chargedPence);
+        if (fee === 0) {
+          paymentStatus = 'paid';
+          paymentLabel = 'Paid';
+        } else if (unallocatedSingleCreditPence >= fee) {
+          unallocatedSingleCreditPence -= fee;
+          paymentStatus = 'paid';
+          paymentLabel = 'Paid (Class Credit)';
+        } else {
+          owedPence = fee - unallocatedSingleCreditPence;
+          unallocatedSingleCreditPence = 0;
+          paymentStatus = 'unpaid';
+          paymentLabel = 'Unpaid';
+          outstandingClassPence += owedPence;
+          unpaidCount += 1;
+        }
+      }
+
+      clientAttRows.push({
+        id: a.id,
+        mynyClientId: client.id,
+        clientEmail: email || secondaryEmail,
+        classId: gc.id,
+        classTitle: gc.title,
+        classDate,
+        classTime,
+        isoWeekKey: gc.isoWeekKey,
+        location: gc.location || 'Weybridge',
+        attended: true,
+        paymentStatus,
+        paymentLabel,
+        chargedPence: a.chargedPence,
+        owedPence,
+      });
+    }
+
+    // Check weekly bundles (paid status & active upcoming weeks)
+    const liveBundlePayments = clientPayments.filter((p) => {
+      if (p.allocationCategory !== 'WEEKLY_CLASS_BUNDLE') return false;
+      if (classLiveFrom && p.paidAt && toDateKey(p.paidAt) < classLiveFrom) return false;
+      return true;
+    });
+    const linkedBundleIds = new Set(
+      clientBundles.filter((b) => b.paymentId).map((b) => b.paymentId!)
+    );
+    let unallocatedBundleCreditPence = liveBundlePayments
+      .filter((p) => !linkedBundleIds.has(p.id))
+      .reduce((sum, p) => sum + Math.max(0, p.amountPence), 0);
+
+    const activeBundles: CloudflareClientSnapshot['activeBundles'] = [];
+    const sortedBundles = [...clientBundles].sort((a, b) =>
+      a.isoWeekKey.localeCompare(b.isoWeekKey)
+    );
+    for (const b of sortedBundles) {
+      const approxMon = isoWeekToApproxMondayYmd(b.isoWeekKey);
+      const isPreBaselineBundle = Boolean(
+        classLiveFrom && approxMon && approxMon < classLiveFrom
+      );
+      let isPaid = Boolean(b.paymentId) || isPreBaselineBundle;
+      if (!isPaid && unallocatedBundleCreditPence >= b.bundlePricePence) {
+        unallocatedBundleCreditPence -= b.bundlePricePence;
+        isPaid = true;
+      }
+      if (!isPaid && !isPreBaselineBundle) {
+        outstandingClassPence += Math.max(0, b.bundlePricePence);
+      }
+      if (b.isoWeekKey >= currentIsoWeekKey) {
+        activeBundles.push({
+          isoWeekKey: b.isoWeekKey,
+          bundlePricePence: b.bundlePricePence,
+          paid: isPaid,
+        });
+      }
+    }
+
+    clientsOut.push({
+      id: client.id,
+      fullName: client.fullName,
+      email,
+      secondaryEmail,
+      phone: client.phone || '',
+      outstandingClassPence,
+      classCreditPence: unallocatedSingleCreditPence,
+      unpaidCount,
+      activeBundles,
+    });
+
+    // Most recent first for storage/display
+    clientAttRows.reverse();
+    attendancesOut.push(...clientAttRows);
+  }
+
+  return {
+    syncedAt: Date.now(),
+    clients: clientsOut,
+    attendances: attendancesOut,
+  };
+}
+
+export async function pushCloudflareClassSnapshot(database = db): Promise<{
+  skipped?: boolean;
+  clientsSynced?: number;
+  attendancesSynced?: number;
+  error?: string;
+}> {
+  if (!isCloudflareSyncConfigured()) {
+    return { skipped: true };
+  }
+
+  const { siteUrl, secret } = getCloudflareSyncConfig();
+  const snapshot = await buildCloudflareClassSnapshot(database);
+
+  try {
+    const res = await fetch(`${siteUrl}/api/sync/myny-classes`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${secret}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(snapshot),
+    });
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => `HTTP ${res.status}`);
+      await setSyncStateValue(
+        CLOUDFLARE_SYNC_KEYS.LAST_ERROR,
+        `HTTP ${res.status}: ${errText.slice(0, 300)}`,
+        database
+      ).catch(() => {});
+      return { error: errText };
+    }
+
+    await setSyncStateValue(
+      CLOUDFLARE_SYNC_KEYS.LAST_PUSH_AT,
+      new Date().toISOString(),
+      database
+    ).catch(() => {});
+    await setSyncStateValue(CLOUDFLARE_SYNC_KEYS.LAST_ERROR, '', database).catch(() => {});
+
+    return {
+      clientsSynced: snapshot.clients.length,
+      attendancesSynced: snapshot.attendances.length,
+    };
+  } catch (err: any) {
+    const message = err?.message || 'Network error pushing to Cloudflare';
+    await setSyncStateValue(CLOUDFLARE_SYNC_KEYS.LAST_ERROR, message, database).catch(
+      () => {}
+    );
+    return { error: message };
+  }
+}
+
+let pendingPushTimer: ReturnType<typeof setTimeout> | null = null;
+
+export function enqueueBackgroundCloudflarePush(): void {
+  if (process.env.VITEST || !isCloudflareSyncConfigured()) return;
+  if (pendingPushTimer) clearTimeout(pendingPushTimer);
+  pendingPushTimer = setTimeout(() => {
+    pendingPushTimer = null;
+    pushCloudflareClassSnapshot().catch(() => {});
+  }, 1500);
+  if (typeof pendingPushTimer.unref === 'function') {
+    pendingPushTimer.unref();
+  }
+}
+
+async function resolveOrCreateClientForWebsiteBooking(
+  payload: IncomingCloudflareBookingPayload,
+  database = db
+): Promise<schema.Client> {
+  if (payload.mynyClientId) {
+    const [byId] = await database
+      .select()
+      .from(schema.clients)
+      .where(eq(schema.clients.id, payload.mynyClientId))
+      .limit(1);
+    if (byId) return byId;
+  }
+
+  const emailLower = String(payload.userEmail || '').trim().toLowerCase();
+  if (emailLower) {
+    const all = await database.select().from(schema.clients);
+    const matched = all.find(
+      (c) =>
+        c.status !== 'Archived' &&
+        (String(c.email || '').trim().toLowerCase() === emailLower ||
+          String(c.secondaryEmail || '').trim().toLowerCase() === emailLower)
+    );
+    if (matched) return matched;
+  }
+
+  const [created] = await database
+    .insert(schema.clients)
+    .values({
+      fullName: String(payload.userName || emailLower || 'Website Member').trim(),
+      email: emailLower || null,
+      serviceType: 'CLASSES_ONLY',
+      isWeybridgeClassAttendee: true,
+      status: 'Active',
+      notes: 'Created automatically from website class booking',
+    })
+    .returning();
+
+  return created;
+}
+
+const SLOT_DEFS: Record<
+  'metafit' | 'metapwr' | 'bootcamp',
+  { title: string; startTime: string; location: string; defaultPricePence: number }
+> = {
+  metafit: {
+    title: 'MetaFit',
+    startTime: '07:30',
+    location: 'Churchfields Recreation Ground, Weybridge',
+    defaultPricePence: 800,
+  },
+  metapwr: {
+    title: 'MetaPWR',
+    startTime: '07:30',
+    location: 'Weybridge area',
+    defaultPricePence: 800,
+  },
+  bootcamp: {
+    title: 'Saturday Bootcamp',
+    startTime: '09:00',
+    location: 'Churchfield Park, Weybridge',
+    defaultPricePence: 800,
+  },
+};
+
+async function ensureWeybridgeGroupClass(
+  dateKey: string,
+  slot: 'metafit' | 'metapwr' | 'bootcamp',
+  database = db
+): Promise<schema.GroupClass> {
+  const def = SLOT_DEFS[slot];
+  const existing = await database.select().from(schema.groupClasses);
+  const found = existing.find(
+    (gc) =>
+      gc.status !== 'CANCELLED' &&
+      getLondonYmd(gc.startDatetime) === dateKey &&
+      isSameClassFamily(gc.title, def.title)
+  );
+  if (found) return found;
+
+  const start = fromZonedTime(`${dateKey}T${def.startTime}:00`, 'Europe/London');
+  const end = new Date(start.getTime() + 45 * 60000);
+  const isoWeekKey = getISOWeekKey(new Date(`${dateKey}T12:00:00Z`));
+
+  const [inserted] = await database
+    .insert(schema.groupClasses)
+    .values({
+      title: def.title,
+      startDatetime: start.toISOString(),
+      endDatetime: end.toISOString(),
+      isoWeekKey,
+      singleClassPricePence: def.defaultPricePence,
+      location: def.location,
+      status: start.getTime() < Date.now() ? 'COMPLETED' : 'SCHEDULED',
+    })
+    .returning();
+
+  return inserted;
+}
+
+async function insertWebsitePaymentIfPaid(
+  {
+    clientId,
+    amountPence,
+    allocationCategory,
+    txKey,
+    notes,
+  }: {
+    clientId: string;
+    amountPence: number;
+    allocationCategory: 'SINGLE_CLASS' | 'WEEKLY_CLASS_BUNDLE';
+    txKey: string;
+    notes: string;
+  },
+  database = db
+): Promise<string | null> {
+  if (amountPence <= 0) return null;
+
+  const [existingByTx] = await database
+    .select()
+    .from(schema.payments)
+    .where(eq(schema.payments.monzoTransactionId, txKey))
+    .limit(1);
+  if (existingByTx) return existingByTx.id;
+
+  const nowIso = new Date().toISOString();
+  const [inserted] = await database
+    .insert(schema.payments)
+    .values({
+      clientId,
+      amountPence,
+      method: 'MONZO_TRANSFER',
+      allocationCategory,
+      monzoTransactionId: txKey,
+      paidAt: nowIso,
+      reconciledAt: nowIso,
+      notes,
+    })
+    .returning();
+
+  return inserted?.id || null;
+}
+
+/**
+ * Receives an incoming booking or balance settlement from the Cloudflare website
+ * and records it idempotently on the MYNY App register & payment ledger.
+ */
+export async function receiveCloudflareBooking(
+  payload: IncomingCloudflareBookingPayload,
+  database = db
+): Promise<{ ok: boolean; duplicate?: boolean; clientId?: string; itemType: string }> {
+  const uniqueKey = String(
+    payload.bookingId || payload.paymentRef || `${payload.userEmail}:${payload.classId}:${payload.itemType}`
+  ).trim();
+  const idempotencyStateKey = `cf_booking_processed_${uniqueKey}`;
+  const alreadyProcessed = await getSyncStateValue(idempotencyStateKey, database).catch(
+    () => null
+  );
+  if (alreadyProcessed) {
+    return { ok: true, duplicate: true, itemType: payload.itemType };
+  }
+
+  const client = await resolveOrCreateClientForWebsiteBooking(payload, database);
+  const amountPence = Number.isFinite(Number(payload.amountPence))
+    ? Math.max(0, Math.round(Number(payload.amountPence)))
+    : Math.max(0, Math.round(Number(payload.amountGbp || 0) * 100));
+  const txKey = String(payload.monzoTxId || `cf_${uniqueKey}`).trim();
+  const paymentMethodLabel = payload.paymentMethod || 'Website';
+
+  if (payload.itemType === 'inperson') {
+    const match = String(payload.classId || '').match(
+      /^inperson-(metafit|metapwr|bootcamp)-(\d{4}-\d{2}-\d{2})$/
+    );
+    if (!match) {
+      throw new Error(`Invalid inperson classId: ${payload.classId || ''}`);
+    }
+    const slot = match[1] as 'metafit' | 'metapwr' | 'bootcamp';
+    const dateKey = match[2];
+    const gc = await ensureWeybridgeGroupClass(dateKey, slot, database);
+
+    const paymentId = await insertWebsitePaymentIfPaid(
+      {
+        clientId: client.id,
+        amountPence,
+        allocationCategory: 'SINGLE_CLASS',
+        txKey,
+        notes: `Website Booking (${paymentMethodLabel}) — ${gc.title} ${dateKey}`,
+      },
+      database
+    );
+
+    const [existingAtt] = await database
+      .select()
+      .from(schema.classAttendance)
+      .where(
+        and(
+          eq(schema.classAttendance.classId, gc.id),
+          eq(schema.classAttendance.clientId, client.id)
+        )
+      )
+      .limit(1);
+
+    if (existingAtt) {
+      await database
+        .update(schema.classAttendance)
+        .set({
+          paymentMode: 'SINGLE_MONZO',
+          chargedPence: amountPence > 0 ? amountPence : existingAtt.chargedPence,
+          linkedPaymentId: paymentId || existingAtt.linkedPaymentId,
+          updatedAt: new Date().toISOString(),
+        })
+        .where(eq(schema.classAttendance.id, existingAtt.id));
+    } else {
+      await database.insert(schema.classAttendance).values({
+        classId: gc.id,
+        clientId: client.id,
+        attended: false,
+        paymentMode: 'SINGLE_MONZO',
+        chargedPence: amountPence > 0 ? amountPence : gc.singleClassPricePence,
+        linkedPaymentId: paymentId,
+      });
+    }
+  } else if (payload.itemType === 'bundle') {
+    const weekMatch = String(payload.classId || '').match(
+      /^bundle-week-(\d{4}-\d{2}-\d{2})$/
+    );
+    let mondayKey = weekMatch?.[1];
+    if (!mondayKey) {
+      const now = new Date();
+      const daysSinceMon = (now.getDay() + 6) % 7;
+      const mon = new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysSinceMon);
+      mondayKey = toDateKey(mon);
+    }
+    const [my, mm, md] = mondayKey.split('-').map(Number);
+    const isoWeekKey = getISOWeekKey(new Date(Date.UTC(my, mm - 1, md, 12, 0, 0)));
+
+    const paymentId = await insertWebsitePaymentIfPaid(
+      {
+        clientId: client.id,
+        amountPence,
+        allocationCategory: 'WEEKLY_CLASS_BUNDLE',
+        txKey,
+        notes: `Website Weekly Bundle (${paymentMethodLabel}) — ${isoWeekKey}`,
+      },
+      database
+    );
+
+    const [existingBundle] = await database
+      .select()
+      .from(schema.weeklyClassBundles)
+      .where(
+        and(
+          eq(schema.weeklyClassBundles.clientId, client.id),
+          eq(schema.weeklyClassBundles.isoWeekKey, isoWeekKey)
+        )
+      )
+      .limit(1);
+
+    let bundleId = existingBundle?.id;
+    if (!existingBundle) {
+      const [insertedBundle] = await database
+        .insert(schema.weeklyClassBundles)
+        .values({
+          clientId: client.id,
+          isoWeekKey,
+          bundlePricePence: amountPence > 0 ? amountPence : 2000,
+          paymentId,
+        })
+        .returning();
+      bundleId = insertedBundle.id;
+    } else if (paymentId && !existingBundle.paymentId) {
+      await database
+        .update(schema.weeklyClassBundles)
+        .set({ paymentId })
+        .where(eq(schema.weeklyClassBundles.id, existingBundle.id));
+    }
+
+    const slots: Array<{ offset: number; slot: 'metafit' | 'metapwr' | 'bootcamp' }> = [
+      { offset: 1, slot: 'metafit' },
+      { offset: 3, slot: 'metapwr' },
+      { offset: 5, slot: 'bootcamp' },
+    ];
+    for (const s of slots) {
+      const d = new Date(Date.UTC(my, mm - 1, md + s.offset, 12, 0, 0));
+      const dateKey = d.toISOString().slice(0, 10);
+      const gc = await ensureWeybridgeGroupClass(dateKey, s.slot, database);
+      const [existingAtt] = await database
+        .select()
+        .from(schema.classAttendance)
+        .where(
+          and(
+            eq(schema.classAttendance.classId, gc.id),
+            eq(schema.classAttendance.clientId, client.id)
+          )
+        )
+        .limit(1);
+      if (existingAtt) {
+        await database
+          .update(schema.classAttendance)
+          .set({
+            paymentMode: 'WEEKLY_BUNDLE',
+            chargedPence: 0,
+            weeklyBundleId: bundleId,
+            updatedAt: new Date().toISOString(),
+          })
+          .where(eq(schema.classAttendance.id, existingAtt.id));
+      } else {
+        await database.insert(schema.classAttendance).values({
+          classId: gc.id,
+          clientId: client.id,
+          attended: false,
+          paymentMode: 'WEEKLY_BUNDLE',
+          chargedPence: 0,
+          weeklyBundleId: bundleId,
+        });
+      }
+    }
+  } else if (payload.itemType === 'class_balance') {
+    const paymentId = await insertWebsitePaymentIfPaid(
+      {
+        clientId: client.id,
+        amountPence,
+        allocationCategory: 'SINGLE_CLASS',
+        txKey,
+        notes: `Website Class Balance Settlement (${paymentMethodLabel})`,
+      },
+      database
+    );
+
+    if (paymentId && amountPence > 0) {
+      const [allAtt, allGc] = await Promise.all([
+        database
+          .select()
+          .from(schema.classAttendance)
+          .where(eq(schema.classAttendance.clientId, client.id)),
+        database.select().from(schema.groupClasses),
+      ]);
+      const gcMap = new Map(allGc.map((g) => [g.id, g]));
+      const classLiveFrom = client.classMigrationLiveFrom
+        ? toDateKey(client.classMigrationLiveFrom)
+        : null;
+
+      const unpaidCandidates = allAtt
+        .filter((a) => {
+          const gc = gcMap.get(a.classId);
+          if (!gc || !isWeybridgeGroupClassTitle(gc.title)) return false;
+          if (!a.attended || a.linkedPaymentId) return false;
+          if (a.paymentMode === 'WEEKLY_BUNDLE' || a.paymentMode === 'SINGLE_CASH') {
+            return false;
+          }
+          const dateKey = getLondonYmd(gc.startDatetime);
+          if (classLiveFrom && dateKey < classLiveFrom) return false;
+          return a.chargedPence > 0;
+        })
+        .sort((a, b) => {
+          if (payload.targetAttendanceId) {
+            if (a.id === payload.targetAttendanceId) return -1;
+            if (b.id === payload.targetAttendanceId) return 1;
+          }
+          const gcA = gcMap.get(a.classId);
+          const gcB = gcMap.get(b.classId);
+          return (
+            new Date(gcA?.startDatetime || a.createdAt).getTime() -
+            new Date(gcB?.startDatetime || b.createdAt).getTime()
+          );
+        });
+
+      let remaining = amountPence;
+      for (const row of unpaidCandidates) {
+        if (remaining < row.chargedPence) break;
+        remaining -= row.chargedPence;
+        await database
+          .update(schema.classAttendance)
+          .set({
+            paymentMode: 'SINGLE_MONZO',
+            linkedPaymentId: paymentId,
+            updatedAt: new Date().toISOString(),
+          })
+          .where(eq(schema.classAttendance.id, row.id));
+      }
+    }
+  }
+
+  await setSyncStateValue(idempotencyStateKey, new Date().toISOString(), database).catch(
+    () => {}
+  );
+  enqueueBackgroundCloudflarePush();
+
+  return { ok: true, clientId: client.id, itemType: payload.itemType };
+}

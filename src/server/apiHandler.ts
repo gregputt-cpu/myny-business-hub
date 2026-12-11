@@ -8,6 +8,7 @@ import { handleStaySteadyRoutes } from './routes/staySteadyRoutes.js';
 import { handleParqRoutes } from './routes/parqRoutes.js';
 import { handleActionCentreRoutes } from './routes/actionCentreRoutes.js';
 import { handleLiveSyncRoutes } from './routes/liveSyncRoutes.js';
+import { handleCloudflareSyncRoutes } from './routes/cloudflareSyncRoutes.js';
 import { handleGoogleCalendarRoutes } from './routes/googleCalendarRoutes.js';
 import { ensureLiveSyncSchema } from '../db/syncSchemaInit.js';
 import { autoArchivePreCutoffMonzoTransactions } from '../db/financeQueries.js';
@@ -41,6 +42,12 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
     // Live sync login & status routes manage their own auth checks
     if (pathname.startsWith('/api/live-sync')) {
       const handled = await handleLiveSyncRoutes(req, res, pathname, method);
+      if (handled) return true;
+    }
+
+    // Cloudflare website sync bridge enforces its own shared secret / admin auth
+    if (pathname.startsWith('/api/cloudflare-sync')) {
+      const handled = await handleCloudflareSyncRoutes(req, res, pathname, method);
       if (handled) return true;
     }
 

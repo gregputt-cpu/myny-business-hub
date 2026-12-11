@@ -1,0 +1,389 @@
+import { describe, it, expect, beforeEach } from 'vitest';
+import { createClient } from '@libsql/client';
+import { drizzle } from 'drizzle-orm/libsql';
+import { eq } from 'drizzle-orm';
+import * as schema from '../db/schema.js';
+import { ensureLiveSyncSchema } from '../db/syncSchemaInit.js';
+import {
+  buildCloudflareClassSnapshot,
+  isWeybridgeGroupClassTitle,
+  receiveCloudflareBooking,
+} from '../server/sync/cloudflareWebsiteSync.js';
+
+describe('Cloudflare Website Two-Way Sync Engine', () => {
+  let sqlite: ReturnType<typeof createClient>;
+  let testDb: ReturnType<typeof drizzle<typeof schema>>;
+
+  beforeEach(async () => {
+    sqlite = createClient({ url: ':memory:' });
+    testDb = drizzle(sqlite, { schema });
+
+    await sqlite.executeMultiple(`
+      CREATE TABLE clients (
+        id TEXT PRIMARY KEY,
+        full_name TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'Active',
+        service_type TEXT NOT NULL DEFAULT 'BOTH',
+        address TEXT,
+        phone TEXT,
+        email TEXT,
+        secondary_phone TEXT,
+        secondary_email TEXT,
+        medical_partner TEXT NOT NULL DEFAULT 'NONE',
+        rmr_fee_per_session_pence INTEGER NOT NULL DEFAULT 1000,
+        jelly_px_diary_id TEXT,
+        pt_rate_pence INTEGER NOT NULL DEFAULT 3000,
+        default_payment_method TEXT NOT NULL DEFAULT 'MONZO_TRANSFER',
+        drive_folder_id TEXT,
+        drive_folder_url TEXT,
+        monzo_payee_aliases TEXT DEFAULT '[]',
+        opening_balance_pence INTEGER NOT NULL DEFAULT 0,
+        migration_live_from TEXT,
+        class_migration_live_from TEXT,
+        notes TEXT,
+        is_stay_steady_attendee INTEGER DEFAULT 0 NOT NULL,
+        is_weybridge_class_attendee INTEGER DEFAULT 0 NOT NULL,
+        emergency_contact TEXT,
+        medical_notes TEXT,
+        parq_status TEXT DEFAULT 'NOT_RECORDED' NOT NULL,
+        parq_reviewed_at TEXT,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL
+      );
+
+      CREATE TABLE recurring_pt_rules (
+        id TEXT PRIMARY KEY,
+        client_id TEXT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+        frequency TEXT NOT NULL,
+        days_of_week TEXT NOT NULL,
+        start_time TEXT NOT NULL,
+        duration_minutes INTEGER NOT NULL DEFAULT 60,
+        anchor_date TEXT NOT NULL,
+        google_recurring_event_id TEXT,
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL
+      );
+
+      CREATE TABLE pt_sessions (
+        id TEXT PRIMARY KEY,
+        client_id TEXT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+        recurring_rule_id TEXT REFERENCES recurring_pt_rules(id) ON DELETE SET NULL,
+        start_datetime TEXT NOT NULL,
+        end_datetime TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'SCHEDULED',
+        charged_rate_pence INTEGER NOT NULL,
+        location TEXT,
+        location_address TEXT,
+        medical_partner TEXT NOT NULL DEFAULT 'NONE',
+        rmr_fee_pence INTEGER NOT NULL DEFAULT 0,
+        logged_to_jelly_px INTEGER NOT NULL DEFAULT 0,
+        google_event_id TEXT UNIQUE,
+        last_synced_at TEXT,
+        notes TEXT,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL
+      );
+
+      CREATE TABLE group_classes (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        start_datetime TEXT NOT NULL,
+        end_datetime TEXT NOT NULL,
+        iso_week_key TEXT NOT NULL,
+        single_class_price_pence INTEGER NOT NULL DEFAULT 800,
+        location TEXT,
+        location_address TEXT,
+        status TEXT NOT NULL DEFAULT 'SCHEDULED',
+        google_event_id TEXT UNIQUE,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL
+      );
+
+      CREATE TABLE payments (
+        id TEXT PRIMARY KEY,
+        client_id TEXT REFERENCES clients(id) ON DELETE SET NULL,
+        amount_pence INTEGER NOT NULL,
+        method TEXT NOT NULL,
+        allocation_category TEXT NOT NULL DEFAULT 'UNASSIGNED',
+        monzo_transaction_id TEXT UNIQUE,
+        bank_transaction_id TEXT,
+        monzo_counterparty_name TEXT,
+        monzo_description TEXT,
+        paid_at TEXT NOT NULL,
+        reconciled_at TEXT,
+        notes TEXT,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL
+      );
+
+      CREATE TABLE weekly_class_bundles (
+        id TEXT PRIMARY KEY,
+        client_id TEXT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+        iso_week_key TEXT NOT NULL,
+        bundle_price_pence INTEGER NOT NULL,
+        payment_id TEXT REFERENCES payments(id) ON DELETE SET NULL,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL
+      );
+
+      CREATE TABLE class_attendance (
+        id TEXT PRIMARY KEY,
+        class_id TEXT NOT NULL REFERENCES group_classes(id) ON DELETE CASCADE,
+        client_id TEXT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+        attended INTEGER NOT NULL DEFAULT 1,
+        payment_mode TEXT NOT NULL,
+        charged_pence INTEGER NOT NULL,
+        weekly_bundle_id TEXT REFERENCES weekly_class_bundles(id) ON DELETE SET NULL,
+        linked_payment_id TEXT REFERENCES payments(id) ON DELETE SET NULL,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL
+      );
+      CREATE UNIQUE INDEX class_attendance_class_client_uniq ON class_attendance(class_id, client_id);
+    `);
+
+    await ensureLiveSyncSchema(sqlite);
+  });
+
+  it('filters Weybridge class titles and strictly excludes Stay Steady / Virtual / Parkinsons', () => {
+    expect(isWeybridgeGroupClassTitle('Tuesday MetaFit')).toBe(true);
+    expect(isWeybridgeGroupClassTitle('Thursday MetaPWR')).toBe(true);
+    expect(isWeybridgeGroupClassTitle('Saturday Bootcamp')).toBe(true);
+    expect(isWeybridgeGroupClassTitle('Stay Steady - Woking')).toBe(false);
+    expect(isWeybridgeGroupClassTitle('Fall Prevention Group')).toBe(false);
+    expect(isWeybridgeGroupClassTitle('Virtual HIIT 7AM')).toBe(false);
+    expect(isWeybridgeGroupClassTitle("Parkinson's Exercise Class")).toBe(false);
+  });
+
+  it('builds snapshot classifying pre_baseline, cash, bundle, and unpaid Weybridge attendances', async () => {
+    await testDb.insert(schema.clients).values({
+      id: 'c1',
+      fullName: 'Alice Walker',
+      email: 'alice@example.com',
+      classMigrationLiveFrom: '2026-11-15',
+      isWeybridgeClassAttendee: true,
+    });
+
+    await testDb.insert(schema.groupClasses).values([
+      {
+        id: 'gc-old',
+        title: 'Saturday Bootcamp',
+        startDatetime: '2026-11-14T09:00:00Z',
+        endDatetime: '2026-11-14T10:00:00Z',
+        isoWeekKey: '2026-W46',
+        singleClassPricePence: 800,
+      },
+      {
+        id: 'gc-paid-cash',
+        title: 'Tuesday MetaFit',
+        startDatetime: '2026-11-17T07:30:00Z',
+        endDatetime: '2026-11-17T08:15:00Z',
+        isoWeekKey: '2026-W47',
+        singleClassPricePence: 800,
+      },
+      {
+        id: 'gc-unpaid',
+        title: 'Saturday Bootcamp',
+        startDatetime: '2026-11-21T09:00:00Z',
+        endDatetime: '2026-11-21T10:00:00Z',
+        isoWeekKey: '2026-W47',
+        singleClassPricePence: 800,
+      },
+      {
+        id: 'gc-stay-steady',
+        title: 'Stay Steady Woking',
+        startDatetime: '2026-11-19T11:00:00Z',
+        endDatetime: '2026-11-19T12:00:00Z',
+        isoWeekKey: '2026-W47',
+        singleClassPricePence: 600,
+      },
+    ]);
+
+    await testDb.insert(schema.classAttendance).values([
+      {
+        id: 'att-old',
+        classId: 'gc-old',
+        clientId: 'c1',
+        attended: true,
+        paymentMode: 'SINGLE_MONZO',
+        chargedPence: 800,
+      },
+      {
+        id: 'att-cash',
+        classId: 'gc-paid-cash',
+        clientId: 'c1',
+        attended: true,
+        paymentMode: 'SINGLE_CASH',
+        chargedPence: 800,
+      },
+      {
+        id: 'att-unpaid',
+        classId: 'gc-unpaid',
+        clientId: 'c1',
+        attended: true,
+        paymentMode: 'SINGLE_MONZO',
+        chargedPence: 800,
+      },
+      {
+        id: 'att-stay',
+        classId: 'gc-stay-steady',
+        clientId: 'c1',
+        attended: true,
+        paymentMode: 'SINGLE_MONZO',
+        chargedPence: 600,
+      },
+    ]);
+
+    const snapshot = await buildCloudflareClassSnapshot(testDb);
+    expect(snapshot.clients).toHaveLength(1);
+    const alice = snapshot.clients[0];
+    expect(alice.outstandingClassPence).toBe(800);
+    expect(alice.unpaidCount).toBe(1);
+
+    // Stay Steady must never appear in website attendances
+    expect(snapshot.attendances.some((a) => a.classId === 'gc-stay-steady')).toBe(false);
+    expect(snapshot.attendances).toHaveLength(3);
+
+    const byId = new Map(snapshot.attendances.map((a) => [a.id, a]));
+    expect(byId.get('att-old')?.paymentStatus).toBe('pre_baseline');
+    expect(byId.get('att-cash')?.paymentStatus).toBe('paid');
+    expect(byId.get('att-unpaid')?.paymentStatus).toBe('unpaid');
+    expect(byId.get('att-unpaid')?.owedPence).toBe(800);
+  });
+
+  it('idempotently records website in-person bookings, weekly bundles, and settles outstanding balances', async () => {
+    await testDb.insert(schema.clients).values({
+      id: 'c1',
+      fullName: 'Ben Taylor',
+      email: 'ben@example.com',
+      classMigrationLiveFrom: '2026-12-01',
+      isWeybridgeClassAttendee: true,
+    });
+
+    await testDb.insert(schema.groupClasses).values({
+      id: 'gc-past',
+      title: 'Saturday Bootcamp',
+      startDatetime: '2026-12-05T09:00:00Z',
+      endDatetime: '2026-12-05T10:00:00Z',
+      isoWeekKey: '2026-W49',
+      singleClassPricePence: 800,
+    });
+
+    await testDb.insert(schema.classAttendance).values({
+      id: 'att-owed',
+      classId: 'gc-past',
+      clientId: 'c1',
+      attended: true,
+      paymentMode: 'SINGLE_MONZO',
+      chargedPence: 800,
+    });
+
+    // 1. Settle outstanding balance via website PayPal checkout
+    const settleRes = await receiveCloudflareBooking(
+      {
+        bookingId: 'bk-balance-1',
+        paymentRef: 'PP-BAL-1',
+        userEmail: 'ben@example.com',
+        userName: 'Ben Taylor',
+        itemType: 'class_balance',
+        classId: 'balance-all',
+        amountPence: 800,
+        paymentMethod: 'paypal',
+      },
+      testDb
+    );
+    expect(settleRes.ok).toBe(true);
+    expect(settleRes.clientId).toBe('c1');
+
+    const [settledRow] = await testDb
+      .select()
+      .from(schema.classAttendance)
+      .where(eq(schema.classAttendance.id, 'att-owed'));
+    expect(settledRow.linkedPaymentId).toBeTruthy();
+
+    const snapshotAfterSettle = await buildCloudflareClassSnapshot(testDb);
+    expect(snapshotAfterSettle.clients[0].outstandingClassPence).toBe(0);
+    expect(snapshotAfterSettle.attendances[0].paymentStatus).toBe('paid');
+
+    // Repeat identical settlement webhook -> idempotent, no duplicate payment
+    const repeatSettle = await receiveCloudflareBooking(
+      {
+        bookingId: 'bk-balance-1',
+        paymentRef: 'PP-BAL-1',
+        userEmail: 'ben@example.com',
+        userName: 'Ben Taylor',
+        itemType: 'class_balance',
+        classId: 'balance-all',
+        amountPence: 800,
+        paymentMethod: 'paypal',
+      },
+      testDb
+    );
+    expect(repeatSettle.ok).toBe(true);
+    expect(repeatSettle.duplicate).toBe(true);
+
+    const paymentsAfterRepeat = await testDb
+      .select()
+      .from(schema.payments)
+      .where(eq(schema.payments.clientId, 'c1'));
+    expect(paymentsAfterRepeat).toHaveLength(1);
+
+    // 2. Book a single future Tuesday MetaFit via website
+    const singleRes = await receiveCloudflareBooking(
+      {
+        bookingId: 'bk-single-1',
+        paymentRef: 'PP-SGL-1',
+        userEmail: 'ben@example.com',
+        userName: 'Ben Taylor',
+        itemType: 'inperson',
+        classId: 'inperson-metafit-2026-12-15',
+        amountPence: 800,
+        paymentMethod: 'paypal',
+      },
+      testDb
+    );
+    expect(singleRes.ok).toBe(true);
+
+    const attAfterSingle = await testDb
+      .select()
+      .from(schema.classAttendance)
+      .where(eq(schema.classAttendance.clientId, 'c1'));
+    expect(attAfterSingle).toHaveLength(2);
+    const bookedSingle = attAfterSingle.find((a) => a.id !== 'att-owed');
+    expect(bookedSingle?.attended).toBe(false);
+    expect(bookedSingle?.linkedPaymentId).toBeTruthy();
+
+    // 3. Book a £20 Weekly Bundle for next week
+    const bundleRes = await receiveCloudflareBooking(
+      {
+        bookingId: 'bk-bundle-1',
+        paymentRef: 'MONZO-BND-1',
+        userEmail: 'ben@example.com',
+        userName: 'Ben Taylor',
+        itemType: 'bundle',
+        classId: 'bundle-week-2026-12-21',
+        amountPence: 2000,
+        paymentMethod: 'monzo_direct',
+      },
+      testDb
+    );
+    expect(bundleRes.ok).toBe(true);
+
+    const bundles = await testDb
+      .select()
+      .from(schema.weeklyClassBundles)
+      .where(eq(schema.weeklyClassBundles.clientId, 'c1'));
+    expect(bundles).toHaveLength(1);
+    expect(bundles[0].bundlePricePence).toBe(2000);
+    expect(bundles[0].isoWeekKey).toBe('2026-W52');
+
+    const attAfterBundle = await testDb
+      .select()
+      .from(schema.classAttendance)
+      .where(eq(schema.classAttendance.clientId, 'c1'));
+    expect(attAfterBundle).toHaveLength(5);
+    const bundleRows = attAfterBundle.filter(
+      (a) => a.paymentMode === 'WEEKLY_BUNDLE' && a.weeklyBundleId === bundles[0].id
+    );
+    expect(bundleRows).toHaveLength(3);
+  });
+});
