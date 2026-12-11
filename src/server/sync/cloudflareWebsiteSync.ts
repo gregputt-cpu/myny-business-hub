@@ -302,12 +302,16 @@ export async function buildCloudflareClassSnapshot(
       const classTime = formatTimeUK(gc.startDatetime, '12h');
 
       if (!a.attended) {
+        const isPrepaidBooking = Boolean(
+          a.paymentMode === 'WEEKLY_BUNDLE' || a.weeklyBundleId || a.linkedPaymentId
+        );
+        if (!isPrepaidBooking) {
+          continue;
+        }
         const bookedLabel =
           a.paymentMode === 'WEEKLY_BUNDLE' || a.weeklyBundleId
             ? 'Weekly Bundle'
-            : a.linkedPaymentId
-            ? 'Booked & Paid'
-            : 'Booked';
+            : 'Booked & Paid';
         clientAttRows.push({
           id: a.id,
           mynyClientId: client.id,

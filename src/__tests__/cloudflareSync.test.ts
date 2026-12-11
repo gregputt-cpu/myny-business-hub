@@ -196,6 +196,14 @@ describe('Cloudflare Website Two-Way Sync Engine', () => {
         isoWeekKey: '2026-W47',
         singleClassPricePence: 600,
       },
+      {
+        id: 'gc-prefill',
+        title: 'Saturday Bootcamp',
+        startDatetime: '2026-12-19T09:00:00Z',
+        endDatetime: '2026-12-19T10:00:00Z',
+        isoWeekKey: '2026-W51',
+        singleClassPricePence: 800,
+      },
     ]);
 
     await testDb.insert(schema.classAttendance).values([
@@ -231,6 +239,15 @@ describe('Cloudflare Website Two-Way Sync Engine', () => {
         paymentMode: 'SINGLE_MONZO',
         chargedPence: 600,
       },
+      {
+        id: 'att-prefill',
+        classId: 'gc-prefill',
+        clientId: 'c1',
+        attended: false,
+        paymentMode: 'SINGLE_MONZO',
+        chargedPence: 800,
+        linkedPaymentId: null,
+      },
     ]);
 
     const snapshot = await buildCloudflareClassSnapshot(testDb);
@@ -239,8 +256,9 @@ describe('Cloudflare Website Two-Way Sync Engine', () => {
     expect(alice.outstandingClassPence).toBe(800);
     expect(alice.unpaidCount).toBe(1);
 
-    // Stay Steady must never appear in website attendances
+    // Stay Steady and unpaid future register pre-fills must never appear in website attendances
     expect(snapshot.attendances.some((a) => a.classId === 'gc-stay-steady')).toBe(false);
+    expect(snapshot.attendances.some((a) => a.id === 'att-prefill')).toBe(false);
     expect(snapshot.attendances).toHaveLength(3);
 
     const byId = new Map(snapshot.attendances.map((a) => [a.id, a]));
@@ -385,5 +403,11 @@ describe('Cloudflare Website Two-Way Sync Engine', () => {
       (a) => a.paymentMode === 'WEEKLY_BUNDLE' && a.weeklyBundleId === bundles[0].id
     );
     expect(bundleRows).toHaveLength(3);
+
+    const postBookingSnapshot = await buildCloudflareClassSnapshot(testDb);
+    const upcomingBooked = postBookingSnapshot.attendances.filter((a) => !a.attended);
+    expect(upcomingBooked).toHaveLength(4);
+    expect(upcomingBooked.some((a) => a.paymentLabel === 'Booked & Paid')).toBe(true);
+    expect(upcomingBooked.filter((a) => a.paymentLabel === 'Weekly Bundle')).toHaveLength(3);
   });
 });
