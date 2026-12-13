@@ -947,3 +947,89 @@ export async function receiveCloudflareBooking(
 
   return { ok: true, clientId: client.id, itemType: payload.itemType };
 }
+
+export interface IncomingCloudflareClientEmailPayload {
+  mynyClientId: string;
+  email: string;
+}
+
+export async function receiveCloudflareClientEmailUpdate(
+  payload: IncomingCloudflareClientEmailPayload,
+  database = db
+): Promise<{
+  ok: boolean;
+  updated?: boolean;
+  field?: 'email' | 'secondaryEmail' | 'existing' | 'both_populated';
+  clientId?: string;
+  fullName?: string;
+  error?: string;
+}> {
+  const mynyClientId = String(payload?.mynyClientId || '').trim();
+  const email = String(payload?.email || '').trim().toLowerCase();
+
+  if (!mynyClientId || !email || !email.includes('@')) {
+    return { ok: false, error: 'Valid mynyClientId and email are required' };
+  }
+
+  const rows = await database
+    .select()
+    .from(schema.clients)
+    .where(eq(schema.clients.id, mynyClientId))
+    .limit(1);
+  const client = rows[0];
+
+  if (!client) {
+    return { ok: false, error: 'Client not found' };
+  }
+
+  const existingPrimary = String(client.email || '').trim().toLowerCase();
+  const existingSecondary = String(client.secondaryEmail || '').trim().toLowerCase();
+
+  if (existingPrimary === email || existingSecondary === email) {
+    return {
+      ok: true,
+      updated: false,
+      field: 'existing',
+      clientId: client.id,
+      fullName: client.fullName,
+    };
+  }
+
+  if (!existingPrimary) {
+    await database
+      .update(schema.clients)
+      .set({ email, updatedAt: new Date().toISOString() })
+      .where(eq(schema.clients.id, client.id));
+    enqueueBackgroundCloudflarePush();
+    return {
+      ok: true,
+      updated: true,
+      field: 'email',
+      clientId: client.id,
+      fullName: client.fullName,
+    };
+  }
+
+  if (!existingSecondary) {
+    await database
+      .update(schema.clients)
+      .set({ secondaryEmail: email, updatedAt: new Date().toISOString() })
+      .where(eq(schema.clients.id, client.id));
+    enqueueBackgroundCloudflarePush();
+    return {
+      ok: true,
+      updated: true,
+      field: 'secondaryEmail',
+      clientId: client.id,
+      fullName: client.fullName,
+    };
+  }
+
+  return {
+    ok: true,
+    updated: false,
+    field: 'both_populated',
+    clientId: client.id,
+    fullName: client.fullName,
+  };
+}

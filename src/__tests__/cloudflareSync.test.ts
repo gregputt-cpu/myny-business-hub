@@ -9,6 +9,7 @@ import {
   isWeybridgeGroupClassTitle,
   pushCloudflareClassSnapshot,
   receiveCloudflareBooking,
+  receiveCloudflareClientEmailUpdate,
 } from '../server/sync/cloudflareWebsiteSync.js';
 
 describe('Cloudflare Website Two-Way Sync Engine', () => {
@@ -457,5 +458,57 @@ describe('Cloudflare Website Two-Way Sync Engine', () => {
       if (prevSecret === undefined) delete process.env.MYNY_SYNC_SECRET;
       else process.env.MYNY_SYNC_SECRET = prevSecret;
     }
+  });
+
+  it('writes website client email back safely into blank primary or secondary email', async () => {
+    await testDb.insert(schema.clients).values([
+      {
+        id: 'c-blank',
+        fullName: 'Natalie Scott',
+        email: null,
+        secondaryEmail: null,
+        isWeybridgeClassAttendee: true,
+      },
+      {
+        id: 'c-existing',
+        fullName: 'Rachel & Partner',
+        email: 'rachel@example.com',
+        secondaryEmail: null,
+        isWeybridgeClassAttendee: true,
+      },
+    ]);
+
+    const first = await receiveCloudflareClientEmailUpdate(
+      { mynyClientId: 'c-blank', email: 'Natalie@Example.com' },
+      testDb
+    );
+    expect(first).toMatchObject({ ok: true, updated: true, field: 'email' });
+
+    const [natalie] = await testDb
+      .select()
+      .from(schema.clients)
+      .where(eq(schema.clients.id, 'c-blank'));
+    expect(natalie.email).toBe('natalie@example.com');
+
+    // Idempotent repeat does nothing
+    const repeat = await receiveCloudflareClientEmailUpdate(
+      { mynyClientId: 'c-blank', email: 'natalie@example.com' },
+      testDb
+    );
+    expect(repeat).toMatchObject({ ok: true, updated: false, field: 'existing' });
+
+    // Never clobbers an existing primary email; stores in secondaryEmail instead
+    const second = await receiveCloudflareClientEmailUpdate(
+      { mynyClientId: 'c-existing', email: 'partner@example.com' },
+      testDb
+    );
+    expect(second).toMatchObject({ ok: true, updated: true, field: 'secondaryEmail' });
+
+    const [rachel] = await testDb
+      .select()
+      .from(schema.clients)
+      .where(eq(schema.clients.id, 'c-existing'));
+    expect(rachel.email).toBe('rachel@example.com');
+    expect(rachel.secondaryEmail).toBe('partner@example.com');
   });
 });

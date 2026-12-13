@@ -6,6 +6,7 @@ import {
   isCloudflareSyncConfigured,
   pushCloudflareClassSnapshot,
   receiveCloudflareBooking,
+  receiveCloudflareClientEmailUpdate,
   verifyCloudflareSyncSecret,
 } from '../sync/cloudflareWebsiteSync.js';
 import { parseJsonBody, sendJson } from '../utils.js';
@@ -57,6 +58,25 @@ export async function handleCloudflareSyncRoutes(
       return sendJson(res, 400, { error: 'itemType and userEmail are required' });
     }
     const result = await receiveCloudflareBooking(body);
+    return sendJson(res, 200, result);
+  }
+
+  if (pathname === '/api/cloudflare-sync/client-email' && method === 'POST') {
+    if (!verifyCloudflareSyncSecret(req)) {
+      return sendJson(res, 401, { error: 'Invalid Cloudflare sync secret' });
+    }
+    const body = await parseJsonBody(req);
+    if (!body?.mynyClientId || !body?.email) {
+      return sendJson(res, 400, { error: 'mynyClientId and email are required' });
+    }
+    const result = await receiveCloudflareClientEmailUpdate({
+      mynyClientId: String(body.mynyClientId),
+      email: String(body.email),
+    });
+    if (!result.ok) {
+      const status = result.error === 'Client not found' ? 404 : 400;
+      return sendJson(res, status, result);
+    }
     return sendJson(res, 200, result);
   }
 
