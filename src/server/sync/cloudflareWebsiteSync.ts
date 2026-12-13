@@ -348,6 +348,7 @@ export async function buildCloudflareClassSnapshot(
     const clientAttRows: CloudflareAttendanceSnapshot[] = [];
     let outstandingClassPence = 0;
     let unpaidCount = 0;
+    const todayLondonYmd = getLondonYmd(new Date());
 
     for (const a of sortedWebsiteAttendances) {
       const gc = websiteClassMap.get(a.classId);
@@ -362,13 +363,18 @@ export async function buildCloudflareClassSnapshot(
         const isPrepaidBooking = Boolean(
           a.paymentMode === 'WEEKLY_BUNDLE' || a.weeklyBundleId || a.linkedPaymentId
         );
-        if (!isPrepaidBooking) {
+        const isUpcomingVirtualRoster = Boolean(
+          isVirtualHiitClass(gc.title) && classDate >= todayLondonYmd
+        );
+        if (!isPrepaidBooking && !isUpcomingVirtualRoster) {
           continue;
         }
         const bookedLabel =
           a.paymentMode === 'WEEKLY_BUNDLE' || a.weeklyBundleId
             ? 'Weekly Bundle'
-            : 'Booked & Paid';
+            : a.linkedPaymentId
+            ? 'Booked & Paid'
+            : 'Booked in MYNY';
         clientAttRows.push({
           id: a.id,
           mynyClientId: client.id,
@@ -1247,6 +1253,7 @@ export async function receiveCloudflareBooking(
 export interface IncomingCloudflareClientEmailPayload {
   mynyClientId: string;
   email: string;
+  replacePrimary?: boolean;
 }
 
 export async function receiveCloudflareClientEmailUpdate(
@@ -1280,6 +1287,25 @@ export async function receiveCloudflareClientEmailUpdate(
 
   const existingPrimary = String(client.email || '').trim().toLowerCase();
   const existingSecondary = String(client.secondaryEmail || '').trim().toLowerCase();
+
+  if (payload?.replacePrimary && existingPrimary !== email) {
+    await database
+      .update(schema.clients)
+      .set({
+        email,
+        ...(existingSecondary === email ? { secondaryEmail: '' } : {}),
+        updatedAt: new Date().toISOString(),
+      })
+      .where(eq(schema.clients.id, client.id));
+    enqueueBackgroundCloudflarePush();
+    return {
+      ok: true,
+      updated: true,
+      field: 'email',
+      clientId: client.id,
+      fullName: client.fullName,
+    };
+  }
 
   if (existingPrimary === email || existingSecondary === email) {
     return {

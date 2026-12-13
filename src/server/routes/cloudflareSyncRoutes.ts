@@ -77,6 +77,7 @@ export async function handleCloudflareSyncRoutes(
     const result = await receiveCloudflareClientEmailUpdate({
       mynyClientId: String(body.mynyClientId),
       email: String(body.email),
+      replacePrimary: Boolean(body.replacePrimary),
     });
     if (!result.ok) {
       const status = result.error === 'Client not found' ? 404 : 400;

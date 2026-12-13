@@ -910,14 +910,24 @@ describe('Cloudflare Website Two-Way Sync Engine', () => {
     expect(alistair.outstandingClassPence).toBe(400);
     expect(alistair.unpaidCount).toBe(1);
 
-    // Unpaid prefill is skipped, attended Virtual class is synced with Virtual / Online location
-    expect(snapshot.attendances).toHaveLength(1);
-    expect(snapshot.attendances[0]).toMatchObject({
+    // Attended Virtual class + upcoming Virtual HIIT roster entry are both synced
+    expect(snapshot.attendances).toHaveLength(2);
+    const vUnpaid = snapshot.attendances.find((a) => a.id === 'att-v-unpaid');
+    const vPrefill = snapshot.attendances.find((a) => a.id === 'att-v-prefill');
+    expect(vUnpaid).toMatchObject({
       id: 'att-v-unpaid',
       classTitle: 'Virtual HIIT & Strength',
       location: 'Virtual / Online',
       paymentStatus: 'unpaid',
       owedPence: 400,
+    });
+    expect(vPrefill).toMatchObject({
+      id: 'att-v-prefill',
+      classTitle: 'Virtual HIIT & Strength',
+      attended: false,
+      paymentStatus: 'booked',
+      paymentLabel: 'Booked in MYNY',
+      owedPence: 0,
     });
 
     // Settling Virtual class balance via website marks Virtual attendance paid
@@ -937,6 +947,87 @@ describe('Cloudflare Website Two-Way Sync Engine', () => {
 
     const postSnapshot = await buildCloudflareClassSnapshot(testDb);
     expect(postSnapshot.clients[0].outstandingClassPence).toBe(0);
-    expect(postSnapshot.attendances[0].paymentStatus).toBe('paid');
+    expect(postSnapshot.attendances.find((a) => a.id === 'att-v-unpaid')?.paymentStatus).toBe('paid');
+  });
+
+  it('includes upcoming unattended Virtual HIIT roster entries as booked and supports replacePrimary email updates', async () => {
+    const tomorrowYmd = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+    await testDb.insert(schema.clients).values({
+      id: 'c-sarah-email',
+      fullName: 'Sarah Crabb',
+      email: 'sarahjanecrabb@sky.con',
+      serviceType: 'CLASSES_ONLY',
+      isWeybridgeClassAttendee: true,
+    });
+    await testDb.insert(schema.groupClasses).values([
+      {
+        id: 'gc-future-virt',
+        title: 'Monday - Virtual HIIT',
+        startDatetime: `${tomorrowYmd}T07:00:00Z`,
+        endDatetime: `${tomorrowYmd}T07:30:00Z`,
+        isoWeekKey: '2026-W51',
+        singleClassPricePence: 400,
+        location: 'Virtual / Online',
+      },
+      {
+        id: 'gc-future-park',
+        title: 'Tuesday MetaFit',
+        startDatetime: `${tomorrowYmd}T07:30:00Z`,
+        endDatetime: `${tomorrowYmd}T08:15:00Z`,
+        isoWeekKey: '2026-W51',
+        singleClassPricePence: 800,
+        location: 'Weybridge Park',
+      },
+    ]);
+    await testDb.insert(schema.classAttendance).values([
+      {
+        id: 'att-future-virt',
+        classId: 'gc-future-virt',
+        clientId: 'c-sarah-email',
+        attended: false,
+        paymentMode: 'SINGLE_MONZO',
+        chargedPence: 400,
+      },
+      {
+        id: 'att-future-park',
+        classId: 'gc-future-park',
+        clientId: 'c-sarah-email',
+        attended: false,
+        paymentMode: 'SINGLE_MONZO',
+        chargedPence: 800,
+      },
+    ]);
+
+    const snapshot = await buildCloudflareClassSnapshot(testDb);
+    // Only the future Virtual HIIT entry is synced (unpaid unattended Park prefill remains skipped)
+    expect(snapshot.attendances).toHaveLength(1);
+    expect(snapshot.attendances[0]).toMatchObject({
+      id: 'att-future-virt',
+      classDate: tomorrowYmd,
+      paymentStatus: 'booked',
+      paymentLabel: 'Booked in MYNY',
+    });
+
+    const emailRes = await receiveCloudflareClientEmailUpdate(
+      {
+        mynyClientId: 'c-sarah-email',
+        email: 'sarahjanecrabb@sky.com',
+        replacePrimary: true,
+      },
+      testDb
+    );
+    expect(emailRes).toMatchObject({
+      ok: true,
+      updated: true,
+      field: 'email',
+      clientId: 'c-sarah-email',
+    });
+
+    const updatedClient = await testDb
+      .select()
+      .from(schema.clients)
+      .where(eq(schema.clients.id, 'c-sarah-email'))
+      .limit(1);
+    expect(updatedClient[0]?.email).toBe('sarahjanecrabb@sky.com');
   });
 });
