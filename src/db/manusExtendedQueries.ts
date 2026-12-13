@@ -9,7 +9,10 @@ import {
   recordWriteOffAdjustment,
 } from './queries.js';
 import { autoReconcileKeywordCharityTransactions } from './charityQueries.js';
-import { buildMatcherClientsWithHistoricalAliases } from './financeQueries.js';
+import {
+  buildMatcherClientsWithHistoricalAliases,
+  recordMonzoTxOverride,
+} from './financeQueries.js';
 import { matchPayeeAndSuggestAllocation } from '../integrations/monzo.js';
 import { isFacilityContractTransaction } from '../core/classPricing.js';
 
@@ -1227,6 +1230,22 @@ export async function reconcileBankTransactionToClient(
       })
       .where(eq(schema.clients.id, input.clientId));
   }
+
+  await recordMonzoTxOverride(
+    {
+      monzoTransactionId: rawTx.transactionId,
+      bankTransactionId: rawTx.id,
+      override: {
+        action: 'REASSIGNED',
+        clientId: input.clientId,
+        paymentId: actualPaymentId,
+        allocationCategory: effectiveCategory,
+        notes: finalPaymentNotes,
+        updatedAt: nowIso,
+      },
+    },
+    database
+  );
 
   return {
     success: true,

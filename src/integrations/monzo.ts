@@ -154,13 +154,13 @@ export function matchPayeeAndSuggestAllocation(
 
   // 1. Check exact match in monzo_payee_aliases (counterparty first, then unique description match)
   if (normalizedCounterparty) {
-    for (const client of clients) {
+    const counterpartyAliasMatches = clients.filter((client) => {
       const aliases = (client.monzoPayeeAliases || []).map(normalizePayeeName).filter(Boolean);
-      if (aliases.includes(normalizedCounterparty)) {
-        matchedClient = client;
-        confidence = 'EXACT_ALIAS';
-        break;
-      }
+      return aliases.includes(normalizedCounterparty);
+    });
+    if (counterpartyAliasMatches.length === 1) {
+      matchedClient = counterpartyAliasMatches[0];
+      confidence = 'EXACT_ALIAS';
     }
   }
 

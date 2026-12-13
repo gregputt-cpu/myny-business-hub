@@ -75,6 +75,7 @@ export type ClassPaymentLinkInput = {
 
 interface EditingPaymentState {
   id: string;
+  clientId: string;
   amountPounds: string;
   paidAt: string;
   method: 'CASH' | 'MONZO_TRANSFER' | 'WRITE_OFF' | 'PARTNER_COMPANY';
@@ -192,6 +193,8 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
   const [editingPayment, setEditingPayment] = useState<EditingPaymentState | null>(null);
   const [isSavingPayment, setIsSavingPayment] = useState<boolean>(false);
   const [deletingPaymentId, setDeletingPaymentId] = useState<string | null>(null);
+  const [reassignClientOptions, setReassignClientOptions] = useState<Array<{ id: string; fullName: string }>>([]);
+  const [loadingClientOptions, setLoadingClientOptions] = useState<boolean>(false);
 
   const handleOpenEditPayment = (tx: LedgerTransaction) => {
     let initialMethod: 'CASH' | 'MONZO_TRANSFER' | 'WRITE_OFF' | 'PARTNER_COMPANY' = 'MONZO_TRANSFER';
@@ -207,11 +210,32 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
 
     setEditingPayment({
       id: tx.id,
+      clientId: clientId || client?.id || '',
       amountPounds: ((tx.creditPence || 0) / 100).toFixed(2),
       paidAt: (tx.date || '').slice(0, 10) || new Date().toISOString().slice(0, 10),
       method: initialMethod,
       notes: tx.notes || '',
     });
+
+    if (reassignClientOptions.length === 0 && !loadingClientOptions) {
+      setLoadingClientOptions(true);
+      apiFetch('/api/clients/lookup')
+        .then((res) => (res.ok ? res.json() : []))
+        .then((rows: Array<{ id: string; fullName: string }>) => {
+          if (Array.isArray(rows)) {
+            const sorted = rows
+              .map((c) => ({ id: c.id, fullName: c.fullName }))
+              .sort((a, b) => (a.fullName || '').localeCompare(b.fullName || ''));
+            setReassignClientOptions(sorted);
+          }
+        })
+        .catch(() => {
+          // Ignore lookup errors gracefully
+        })
+        .finally(() => {
+          setLoadingClientOptions(false);
+        });
+    }
   };
 
   const handleSaveEditPayment = async (e: React.FormEvent) => {
@@ -227,12 +251,18 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
       return;
     }
 
+    const isReassigned = Boolean(editingPayment.clientId && editingPayment.clientId !== clientId);
+    const targetName = isReassigned
+      ? reassignClientOptions.find((c) => c.id === editingPayment.clientId)?.fullName
+      : undefined;
+
     setIsSavingPayment(true);
     try {
       const res = await apiFetch(`/api/payments/${encodeURIComponent(editingPayment.id)}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          clientId: editingPayment.clientId || undefined,
           amountPence: Math.round(parsedAmount * 100),
           paidAt: editingPayment.paidAt,
           method: editingPayment.method,
@@ -246,14 +276,20 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
       }
 
       const data = await res.json().catch(() => ({}));
-      if (data.updatedProfile) {
+      if (data.updatedProfile && data.updatedProfile.client?.id === clientId) {
         setProfile(data.updatedProfile);
+      } else if (data.previousClientProfile && data.previousClientProfile.client?.id === clientId) {
+        setProfile(data.previousClientProfile);
       } else {
         await fetchProfile();
       }
       setEditingPayment(null);
       onRefreshList?.();
-      const feedbackMsg = `✓ Payment successfully updated`;
+      const feedbackMsg = isReassigned
+        ? targetName
+          ? `✓ Payment reassigned to ${targetName}`
+          : '✓ Payment reassigned to another client'
+        : '✓ Payment successfully updated';
       setAllocationFeedback(feedbackMsg);
       setTimeout(() => setAllocationFeedback((prev) => (prev === feedbackMsg ? null : prev)), 4000);
     } catch (err: any) {
@@ -3745,7 +3781,7 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <div>
                 <h3 className="font-bold text-white text-base">Edit Payment</h3>
-                <p className="text-xs text-slate-400 mt-0.5">Update payment amount, date, method, or notes.</p>
+                <p className="text-xs text-slate-400 mt-0.5">Update client assignment, amount, date, method, or notes.</p>
               </div>
               <button
                 type="button"
@@ -3757,6 +3793,44 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
             </div>
 
             <form onSubmit={handleSaveEditPayment} className="space-y-3.5">
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+                  Assigned Client
+                </label>
+                <select
+                  value={editingPayment.clientId}
+                  onChange={(e) =>
+                    setEditingPayment({ ...editingPayment, clientId: e.target.value })
+                  }
+                  className="w-full bg-slate-900 border border-slate-700/80 rounded-xl px-3 py-2 text-sm text-slate-100 focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                >
+                  {reassignClientOptions.length > 0 ? (
+                    <>
+                      {(client?.id || clientId) &&
+                        !reassignClientOptions.some((c) => c.id === (client?.id || clientId)) && (
+                          <option value={client?.id || clientId || ''}>
+                            {client?.fullName || 'Current Client'}
+                          </option>
+                        )}
+                      {reassignClientOptions.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.fullName}
+                        </option>
+                      ))}
+                    </>
+                  ) : (
+                    <option value={editingPayment.clientId || client?.id || clientId || ''}>
+                      {client?.fullName || 'Current Client'}
+                    </option>
+                  )}
+                </select>
+                {editingPayment.clientId && clientId && editingPayment.clientId !== clientId && (
+                  <p className="text-[11px] text-amber-400/90 mt-1.5 leading-snug">
+                    Moving this payment will unlink any session/class allocations on the current client and permanently persist across Monzo/Manus syncs.
+                  </p>
+                )}
+              </div>
+
               <div>
                 <label className="block text-[11px] font-semibold text-slate-300 mb-1">
                   Amount (£)

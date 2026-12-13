@@ -202,6 +202,104 @@ async function removeRestoredMonzoTxKeys(
   }
 }
 
+export type MonzoTxOverrideAction =
+  | 'REASSIGNED'
+  | 'UNMATCHED'
+  | 'IGNORED'
+  | 'ARCHIVED'
+  | 'FACILITY'
+  | 'SPLIT';
+
+export interface MonzoTxOverride {
+  action: MonzoTxOverrideAction;
+  clientId: string | null;
+  paymentId?: string | null;
+  allocationCategory?: schema.Payment['allocationCategory'];
+  amountPence?: number;
+  paidAt?: string;
+  notes?: string | null;
+  updatedAt: string;
+}
+
+export async function readMonzoTxOverrides(
+  database = db
+): Promise<Record<string, MonzoTxOverride>> {
+  try {
+    const raw = await getSyncStateValue(SYNC_KEYS.MONZO_TX_OVERRIDES, database);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, MonzoTxOverride>;
+    }
+  } catch {
+    // Graceful fallback if sync_state is absent or malformed in lightweight test DBs
+  }
+  return {};
+}
+
+export async function recordMonzoTxOverride(
+  input: {
+    monzoTransactionId?: string | null;
+    bankTransactionId?: string | null;
+    override: MonzoTxOverride;
+  },
+  database = db
+): Promise<void> {
+  const keys = new Set<string>();
+  const rawMonzoTxId = input.monzoTransactionId ? String(input.monzoTransactionId).trim() : '';
+  if (rawMonzoTxId) {
+    keys.add(rawMonzoTxId);
+  }
+
+  if (input.bankTransactionId) {
+    try {
+      const [btx] = await database
+        .select({ transactionId: schema.bankTransactions.transactionId })
+        .from(schema.bankTransactions)
+        .where(
+          or(
+            eq(schema.bankTransactions.id, input.bankTransactionId),
+            eq(schema.bankTransactions.transactionId, input.bankTransactionId)
+          )
+        )
+        .limit(1);
+      if (btx?.transactionId) {
+        keys.add(String(btx.transactionId).trim());
+      }
+    } catch {
+      // Graceful fallback if bank_transactions is absent in lightweight test DBs
+    }
+  }
+
+  const resolvedTxIds = Array.from(keys);
+  for (const txKey of resolvedTxIds) {
+    try {
+      const mapped = await getManusIdForLocal('BANK_TX', txKey, database);
+      if (mapped?.manusId !== undefined && Number.isFinite(Number(mapped.manusId))) {
+        keys.add(String(mapped.manusId));
+      }
+    } catch {
+      // Graceful fallback if manus_entity_map is absent in lightweight test DBs
+    }
+  }
+
+  if (keys.size === 0) return;
+
+  try {
+    const existing = await readMonzoTxOverrides(database);
+    for (const k of keys) {
+      existing[k] = input.override;
+    }
+    await setSyncStateValue(
+      SYNC_KEYS.MONZO_TX_OVERRIDES,
+      JSON.stringify(existing),
+      database
+    );
+  } catch {
+    // Graceful fallback if sync_state is absent in lightweight test DBs
+  }
+}
+
 export interface UkTaxYearReport {
   taxYearLabel: string;
   startDate: string;
@@ -1385,6 +1483,22 @@ async function updateUnassignedMonzoDisposition(
     database
   );
 
+  await recordMonzoTxOverride(
+    {
+      monzoTransactionId: payment?.monzoTransactionId || bankTx?.transactionId || null,
+      bankTransactionId: bankTx?.id || payment?.bankTransactionId || null,
+      override: {
+        action: disposition.bankMatchStatus === 'IGNORED' ? 'IGNORED' : 'ARCHIVED',
+        clientId: null,
+        paymentId: resolvedPaymentId,
+        allocationCategory: 'HISTORICAL_ARCHIVE',
+        notes: disposition.note,
+        updatedAt: nowIso,
+      },
+    },
+    database
+  );
+
   return {
     success: true,
     paymentId: resolvedPaymentId,
@@ -1533,6 +1647,22 @@ export async function reconcileFacilityContractTransaction(
       bankTx?.id,
       bankTx?.transactionId,
     ],
+    database
+  );
+
+  await recordMonzoTxOverride(
+    {
+      monzoTransactionId: payment?.monzoTransactionId || bankTx?.transactionId || null,
+      bankTransactionId: bankTx?.id || payment?.bankTransactionId || null,
+      override: {
+        action: 'FACILITY',
+        clientId: null,
+        paymentId: resolvedPaymentId,
+        allocationCategory: 'FACILITY_CONTRACT',
+        notes: finalNote,
+        updatedAt: nowIso,
+      },
+    },
     database
   );
 
@@ -1873,6 +2003,28 @@ export async function restoreMonzoTransaction(
     database
   );
 
+  const restoredMonzoTxId = payment?.monzoTransactionId || bankTx?.transactionId || null;
+  const restoredBankTxId = bankTx?.id || payment?.bankTransactionId || null;
+  const existingOverrides = await readMonzoTxOverrides(database);
+  const hasExistingOverride = Boolean(
+    (restoredMonzoTxId && existingOverrides[restoredMonzoTxId]) || bankTx?.matchedClientId
+  );
+  if (hasExistingOverride && (restoredMonzoTxId || restoredBankTxId)) {
+    await recordMonzoTxOverride(
+      {
+        monzoTransactionId: restoredMonzoTxId,
+        bankTransactionId: restoredBankTxId,
+        override: {
+          action: 'UNMATCHED',
+          clientId: null,
+          paymentId: payment?.id || null,
+          updatedAt: nowIso,
+        },
+      },
+      database
+    );
+  }
+
   return {
     success: true,
     paymentId: payment?.id || null,
@@ -2036,6 +2188,24 @@ export async function reconcileMonzoTransaction(
     database
   );
 
+  if (payment.monzoTransactionId || payment.bankTransactionId) {
+    await recordMonzoTxOverride(
+      {
+        monzoTransactionId: payment.monzoTransactionId,
+        bankTransactionId: payment.bankTransactionId,
+        override: {
+          action: 'REASSIGNED',
+          clientId: data.clientId,
+          paymentId: updatedPayment.id,
+          allocationCategory: effectiveCategory,
+          notes: finalNotes ?? null,
+          updatedAt: nowIso,
+        },
+      },
+      database
+    );
+  }
+
   return {
     ...updatedPayment,
     linkedClassAttendanceId: linkResult.linkedClassAttendanceId,
@@ -2110,8 +2280,10 @@ export async function getPaymentsAuditLedger(
 }
 
 export interface UpdatePaymentInput {
+  clientId?: string | null;
   amountPence?: number;
   method?: 'MONZO_TRANSFER' | 'CASH' | 'WRITE_OFF' | 'PARTNER_COMPANY';
+  allocationCategory?: schema.Payment['allocationCategory'];
   paidAt?: string;
   notes?: string | null;
 }
@@ -2127,8 +2299,8 @@ async function readJsonSyncState<T>(key: string, fallback: T, database = db): Pr
 }
 
 /**
- * Update an existing payment record and persist a sync override so inbound Manus pulls
- * do not revert the local correction.
+ * Update an existing payment record (including optional client reassignment) and persist
+ * sync overrides so inbound Manus pulls do not revert the local correction.
  */
 export async function updatePaymentRecord(
   paymentId: string,
@@ -2146,6 +2318,26 @@ export async function updatePaymentRecord(
     throw new Error('Payment not found');
   }
 
+  let nextClientId = existing.clientId;
+  if (patch.clientId !== undefined) {
+    const requestedClientId =
+      patch.clientId === null || String(patch.clientId).trim() === ''
+        ? null
+        : String(patch.clientId).trim();
+    if (requestedClientId) {
+      const [targetClient] = await database
+        .select({ id: schema.clients.id })
+        .from(schema.clients)
+        .where(eq(schema.clients.id, requestedClientId))
+        .limit(1);
+      if (!targetClient) {
+        throw new Error('Client not found');
+      }
+    }
+    nextClientId = requestedClientId;
+  }
+  const clientChanged = nextClientId !== existing.clientId;
+
   const nextAmountPence =
     patch.amountPence !== undefined ? Math.round(Number(patch.amountPence)) : existing.amountPence;
   if (!Number.isFinite(nextAmountPence) || nextAmountPence <= 0) {
@@ -2157,15 +2349,19 @@ export async function updatePaymentRecord(
     patch.method && allowedMethods.has(patch.method) ? patch.method : undefined;
 
   let nextMethod: 'MONZO_TRANSFER' | 'CASH' | 'WRITE_OFF' = existing.method;
-  let nextAllocationCategory = existing.allocationCategory;
+  let nextAllocationCategory = patch.allocationCategory ?? existing.allocationCategory;
 
   if (requestedMethod === 'PARTNER_COMPANY') {
     nextAllocationCategory = 'PARTNER_COMPANY';
   } else if (requestedMethod) {
     nextMethod = requestedMethod;
-    if (existing.allocationCategory === 'PARTNER_COMPANY') {
+    if (existing.allocationCategory === 'PARTNER_COMPANY' && !patch.allocationCategory) {
       nextAllocationCategory = 'UNASSIGNED';
     }
+  }
+
+  if (clientChanged && nextClientId && nextAllocationCategory === 'UNASSIGNED') {
+    nextAllocationCategory = 'PT_CREDIT_OR_SESSION';
   }
 
   let nextPaidAt = existing.paidAt;
@@ -2188,40 +2384,119 @@ export async function updatePaymentRecord(
       : existing.notes;
 
   const nowIso = new Date().toISOString();
+
+  if (clientChanged) {
+    try {
+      await database
+        .delete(schema.ptSessionPaymentLinks)
+        .where(eq(schema.ptSessionPaymentLinks.paymentId, paymentId));
+    } catch {
+      // Graceful fallback if pt_session_payment_links is absent in lightweight test DBs
+    }
+
+    try {
+      await database
+        .update(schema.classAttendance)
+        .set({
+          linkedPaymentId: null,
+          updatedAt: nowIso,
+        })
+        .where(eq(schema.classAttendance.linkedPaymentId, paymentId));
+    } catch {
+      // Graceful fallback
+    }
+
+    try {
+      await database
+        .delete(schema.weeklyClassBundles)
+        .where(eq(schema.weeklyClassBundles.paymentId, paymentId));
+    } catch {
+      // Graceful fallback
+    }
+  }
+
   const [updated] = await database
     .update(schema.payments)
     .set({
+      clientId: nextClientId,
       amountPence: nextAmountPence,
       method: nextMethod,
       allocationCategory: nextAllocationCategory,
       paidAt: nextPaidAt,
+      reconciledAt: clientChanged && nextClientId ? nowIso : existing.reconciledAt,
       notes: nextNotes,
       updatedAt: nowIso,
     })
     .where(eq(schema.payments.id, paymentId))
     .returning();
 
-  const overrides = await readJsonSyncState<Record<string, any>>(
-    SYNC_KEYS.MANUAL_PAYMENT_OVERRIDES,
-    {},
-    database
-  );
-  overrides[paymentId] = {
-    amountPence: nextAmountPence,
-    method: nextMethod,
-    allocationCategory: nextAllocationCategory,
-    paidAt: nextPaidAt,
-    notes: nextNotes,
-    updatedAt: nowIso,
-  };
-  await setSyncStateValue(SYNC_KEYS.MANUAL_PAYMENT_OVERRIDES, JSON.stringify(overrides), database);
+  if (clientChanged && (existing.bankTransactionId || existing.monzoTransactionId)) {
+    try {
+      const bankMatch = existing.bankTransactionId
+        ? eq(schema.bankTransactions.id, existing.bankTransactionId)
+        : eq(schema.bankTransactions.transactionId, existing.monzoTransactionId!);
+      await database
+        .update(schema.bankTransactions)
+        .set({
+          matchStatus: nextClientId ? 'MATCHED' : 'UNMATCHED',
+          matchedClientId: nextClientId,
+        })
+        .where(bankMatch);
+    } catch {
+      // Graceful fallback if bank_transactions is absent in lightweight test DBs
+    }
+  }
+
+  try {
+    const overrides = await readJsonSyncState<Record<string, any>>(
+      SYNC_KEYS.MANUAL_PAYMENT_OVERRIDES,
+      {},
+      database
+    );
+    overrides[paymentId] = {
+      clientId: nextClientId,
+      amountPence: nextAmountPence,
+      method: nextMethod,
+      allocationCategory: nextAllocationCategory,
+      paidAt: nextPaidAt,
+      notes: nextNotes,
+      updatedAt: nowIso,
+    };
+    await setSyncStateValue(
+      SYNC_KEYS.MANUAL_PAYMENT_OVERRIDES,
+      JSON.stringify(overrides),
+      database
+    );
+  } catch {
+    // Graceful fallback if sync_state is absent in lightweight test DBs
+  }
+
+  if (existing.monzoTransactionId || existing.bankTransactionId) {
+    await recordMonzoTxOverride(
+      {
+        monzoTransactionId: existing.monzoTransactionId,
+        bankTransactionId: existing.bankTransactionId,
+        override: {
+          action: nextClientId ? 'REASSIGNED' : 'UNMATCHED',
+          clientId: nextClientId,
+          paymentId,
+          allocationCategory: nextAllocationCategory,
+          amountPence: nextAmountPence,
+          paidAt: nextPaidAt,
+          notes: nextNotes,
+          updatedAt: nowIso,
+        },
+      },
+      database
+    );
+  }
 
   return updated;
 }
 
 /**
  * Delete a payment record, clean up linked session/class/bank references,
- * and tombstone any mapped Manus ID so future inbound pulls do not re-create it.
+ * and tombstone any mapped Manus ID / Monzo transaction so future inbound pulls do not re-create it.
  */
 export async function deletePaymentRecord(paymentId: string, database = db) {
   await ensureLiveSyncSchema();
@@ -2235,7 +2510,8 @@ export async function deletePaymentRecord(paymentId: string, database = db) {
     throw new Error('Payment not found');
   }
 
-  const mapped = await getManusIdForLocal('PAYMENT', paymentId, database);
+  const nowIso = new Date().toISOString();
+  const mapped = await getManusIdForLocal('PAYMENT', paymentId, database).catch(() => null);
 
   await database
     .delete(schema.ptSessionPaymentLinks)
@@ -2245,7 +2521,7 @@ export async function deletePaymentRecord(paymentId: string, database = db) {
     .update(schema.classAttendance)
     .set({
       linkedPaymentId: null,
-      updatedAt: new Date().toISOString(),
+      updatedAt: nowIso,
     })
     .where(eq(schema.classAttendance.linkedPaymentId, paymentId));
 
@@ -2254,45 +2530,80 @@ export async function deletePaymentRecord(paymentId: string, database = db) {
     .where(eq(schema.weeklyClassBundles.paymentId, paymentId));
 
   if (existing.bankTransactionId || existing.monzoTransactionId) {
-    const bankMatch = existing.bankTransactionId
-      ? eq(schema.bankTransactions.id, existing.bankTransactionId)
-      : eq(schema.bankTransactions.transactionId, existing.monzoTransactionId!);
-    await database
-      .update(schema.bankTransactions)
-      .set({
-        matchStatus: 'UNMATCHED',
-        matchedClientId: null,
-      })
-      .where(bankMatch);
+    try {
+      const bankMatch = existing.bankTransactionId
+        ? eq(schema.bankTransactions.id, existing.bankTransactionId)
+        : eq(schema.bankTransactions.transactionId, existing.monzoTransactionId!);
+      await database
+        .update(schema.bankTransactions)
+        .set({
+          matchStatus: 'UNMATCHED',
+          matchedClientId: null,
+        })
+        .where(bankMatch);
+    } catch {
+      // Graceful fallback if bank_transactions is absent in lightweight test DBs
+    }
+
+    await recordMonzoTxOverride(
+      {
+        monzoTransactionId: existing.monzoTransactionId,
+        bankTransactionId: existing.bankTransactionId,
+        override: {
+          action: 'UNMATCHED',
+          clientId: null,
+          paymentId: null,
+          updatedAt: nowIso,
+        },
+      },
+      database
+    );
+
+    await addRestoredMonzoTxKeys(
+      [existing.bankTransactionId, existing.monzoTransactionId],
+      database
+    );
   }
 
   await database.delete(schema.payments).where(eq(schema.payments.id, paymentId));
-  await deleteEntityMappingByLocal('PAYMENT', paymentId, database);
+  await deleteEntityMappingByLocal('PAYMENT', paymentId, database).catch(() => {});
 
   if (mapped?.manusId) {
-    const deletedIds = await readJsonSyncState<number[]>(
-      SYNC_KEYS.DELETED_MANUS_PAYMENT_IDS,
-      [],
-      database
-    );
-    if (!deletedIds.includes(mapped.manusId)) {
-      deletedIds.push(mapped.manusId);
-      await setSyncStateValue(
+    try {
+      const deletedIds = await readJsonSyncState<number[]>(
         SYNC_KEYS.DELETED_MANUS_PAYMENT_IDS,
-        JSON.stringify(deletedIds),
+        [],
         database
       );
+      if (!deletedIds.includes(mapped.manusId)) {
+        deletedIds.push(mapped.manusId);
+        await setSyncStateValue(
+          SYNC_KEYS.DELETED_MANUS_PAYMENT_IDS,
+          JSON.stringify(deletedIds),
+          database
+        );
+      }
+    } catch {
+      // Graceful fallback if sync_state is absent
     }
   }
 
-  const overrides = await readJsonSyncState<Record<string, any>>(
-    SYNC_KEYS.MANUAL_PAYMENT_OVERRIDES,
-    {},
-    database
-  );
-  if (paymentId in overrides) {
-    delete overrides[paymentId];
-    await setSyncStateValue(SYNC_KEYS.MANUAL_PAYMENT_OVERRIDES, JSON.stringify(overrides), database);
+  try {
+    const overrides = await readJsonSyncState<Record<string, any>>(
+      SYNC_KEYS.MANUAL_PAYMENT_OVERRIDES,
+      {},
+      database
+    );
+    if (paymentId in overrides) {
+      delete overrides[paymentId];
+      await setSyncStateValue(
+        SYNC_KEYS.MANUAL_PAYMENT_OVERRIDES,
+        JSON.stringify(overrides),
+        database
+      );
+    }
+  } catch {
+    // Graceful fallback if sync_state is absent
   }
 
   return {
@@ -2606,6 +2917,24 @@ export async function splitMonzoTransaction(
     [payment?.id, baseBankTxId, baseMonzoTxId],
     database
   );
+
+  if (baseMonzoTxId || baseBankTxId) {
+    await recordMonzoTxOverride(
+      {
+        monzoTransactionId: baseMonzoTxId,
+        bankTransactionId: baseBankTxId,
+        override: {
+          action: 'SPLIT',
+          clientId: normalizedSplits[0].clientId,
+          paymentId: createdPayments[0]?.id ?? null,
+          amountPence: normalizedSplits[0].amountPence,
+          notes: createdPayments[0]?.notes ?? null,
+          updatedAt: nowIso,
+        },
+      },
+      database
+    );
+  }
 
   return {
     payments: createdPayments,

@@ -28,6 +28,7 @@ export const SYNC_KEYS = {
   RECENT_CALENDAR_CANCELLATIONS: 'recent_calendar_cancellations',
   MONZO_RECONCILIATION_CUTOFF_DATE: 'monzo_reconciliation_cutoff_date',
   MONZO_RESTORED_TX_IDS: 'monzo_restored_tx_ids',
+  MONZO_TX_OVERRIDES: 'monzo_tx_overrides',
 } as const;
 
 export class ManusApiError extends Error {

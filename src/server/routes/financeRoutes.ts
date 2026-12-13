@@ -117,9 +117,23 @@ export async function handleFinanceRoutes(
     const paymentId = decodeURIComponent(paymentIdMatch[1]);
     const body = await parseJsonBody(req);
     try {
+      const [existingBefore] = await db
+        .select({ clientId: schema.payments.clientId })
+        .from(schema.payments)
+        .where(eq(schema.payments.id, paymentId))
+        .limit(1);
+      const previousClientId = existingBefore?.clientId ?? null;
+
       const payment = await updatePaymentRecord(paymentId, {
+        clientId:
+          body?.clientId !== undefined
+            ? body.clientId === null || String(body.clientId).trim() === ''
+              ? null
+              : String(body.clientId).trim()
+            : undefined,
         amountPence: body?.amountPence !== undefined ? Number(body.amountPence) : undefined,
         method: body?.method,
+        allocationCategory: body?.allocationCategory,
         paidAt: body?.paidAt,
         notes: body?.notes,
       });
@@ -127,9 +141,19 @@ export async function handleFinanceRoutes(
       const updatedProfile = payment.clientId
         ? await getClientProfile360(payment.clientId)
         : null;
-      return sendJson(res, 200, { payment, updatedProfile });
+      const previousClientProfile =
+        previousClientId && previousClientId !== payment.clientId
+          ? await getClientProfile360(previousClientId)
+          : null;
+      return sendJson(res, 200, {
+        payment,
+        previousClientId,
+        updatedProfile,
+        previousClientProfile,
+      });
     } catch (err: any) {
-      const status = err?.message === 'Payment not found' ? 404 : 400;
+      const status =
+        err?.message === 'Payment not found' || err?.message === 'Client not found' ? 404 : 400;
       return sendJson(res, status, { error: err?.message || 'Failed to update payment' });
     }
   }

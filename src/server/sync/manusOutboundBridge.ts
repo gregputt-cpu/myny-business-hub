@@ -185,11 +185,14 @@ export async function dispatchOrQueueMutation<T = any>(
     return { skipped: false, queued: false, result };
   } catch (err: any) {
     const message = err?.message || `Live push failed for ${procedure}`;
-    await setSyncStateValue(SYNC_KEYS.LAST_SYNC_ERROR, message).catch(() => {});
+    const isTerminalBusinessErr = isTerminalManusBusinessError(message);
+    if (!isTerminalBusinessErr) {
+      await setSyncStateValue(SYNC_KEYS.LAST_SYNC_ERROR, message).catch(() => {});
+    }
 
     // Queue only transient network/timeout/5xx errors; never poison the outbox with business rejections
     const isClientValidationErr =
-      isTerminalManusBusinessError(message) ||
+      isTerminalBusinessErr ||
       (err instanceof ManusApiError && err.statusCode >= 400 && err.statusCode < 500);
     if (!isClientValidationErr) {
       await queueOutboundMutation(entityType, localId, procedure, payload, message);

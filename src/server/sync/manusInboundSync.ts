@@ -16,7 +16,11 @@ import {
   reconcileClientServiceTypes,
 } from '../../db/queries.js';
 import { autoReconcileKeywordCharityTransactions } from '../../db/charityQueries.js';
-import { autoArchivePreCutoffMonzoTransactions } from '../../db/financeQueries.js';
+import {
+  autoArchivePreCutoffMonzoTransactions,
+  readMonzoTxOverrides,
+  type MonzoTxOverride,
+} from '../../db/financeQueries.js';
 import { getISOWeekKey, toDateKey } from '../../core/dates.js';
 import {
   computeClassAttendanceChargePence,
@@ -813,6 +817,53 @@ export async function applyInboundManusPayloads(
   // 4. MONZO BANK TRANSACTIONS
   // -------------------------------------------------------------------------
   await yieldEventLoop();
+
+  const monzoTxOverrides = await readMonzoTxOverrides(database);
+  let deletedManusPaymentIds = new Set<number>();
+  let manualPaymentOverrides: Record<
+    string,
+    {
+      clientId?: string | null;
+      amountPence?: number;
+      method?: string;
+      allocationCategory?: string;
+      paidAt?: string;
+      notes?: string | null;
+    }
+  > = {};
+  try {
+    const [rawDeleted, rawOverrides] = await Promise.all([
+      getSyncStateValue(SYNC_KEYS.DELETED_MANUS_PAYMENT_IDS, database),
+      getSyncStateValue(SYNC_KEYS.MANUAL_PAYMENT_OVERRIDES, database),
+    ]);
+    if (rawDeleted) {
+      const parsed = JSON.parse(rawDeleted);
+      if (Array.isArray(parsed)) {
+        deletedManusPaymentIds = new Set(parsed.map((id) => Number(id)).filter(Number.isFinite));
+      }
+    }
+    if (rawOverrides) {
+      const parsed = JSON.parse(rawOverrides);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        manualPaymentOverrides = parsed;
+      }
+    }
+  } catch {
+    // Ignore malformed sync_state JSON
+  }
+
+  const findMonzoTxOverride = (
+    txKey?: string | null,
+    remoteManusId?: number | string | null
+  ): MonzoTxOverride | undefined => {
+    if (txKey && monzoTxOverrides[txKey]) return monzoTxOverrides[txKey];
+    if (remoteManusId !== undefined && remoteManusId !== null) {
+      const key = String(remoteManusId);
+      if (monzoTxOverrides[key]) return monzoTxOverrides[key];
+    }
+    return undefined;
+  };
+
   const mqByManusId = new Map<number, string>();
   if (Array.isArray(payloads.monzoTransactions)) {
     for (const tx of payloads.monzoTransactions) {
@@ -834,6 +885,7 @@ export async function applyInboundManusPayloads(
       const matchedClientId = tx.matchedClientId
         ? resolveLocalClientId(Number(tx.matchedClientId), null)
         : null;
+      const monzoOverride = findMonzoTxOverride(txIdStr, tx.id);
 
       try {
         const [existingTx] = await database
@@ -844,7 +896,8 @@ export async function applyInboundManusPayloads(
 
         if (existingTx) {
           const isPreservedCharity = existingTx.category === 'Charity';
-          const isPreservedFacility = existingTx.category === 'Facility Contract';
+          const isPreservedFacility =
+            existingTx.category === 'Facility Contract' || monzoOverride?.action === 'FACILITY';
           const isPreservedHistoricalArchive =
             existingTx.matchStatus === 'MATCHED' &&
             !existingTx.matchedClientId &&
@@ -853,17 +906,23 @@ export async function applyInboundManusPayloads(
             existingTx.matchStatus === 'IGNORED' &&
             Boolean(existingTx.notes?.startsWith('Ignored Personal / Non-Trading'));
           const preserveLocalMeta =
+            Boolean(monzoOverride) ||
             isPreservedCharity ||
             isPreservedFacility ||
             (isPreservedHistoricalArchive && !matchedClientId) ||
             (isPreservedIgnored && !matchedClientId);
-          const safeMatchStatus =
-            isPreservedCharity || isPreservedFacility
-              ? 'MATCHED'
-              : matchStatus === 'UNMATCHED' &&
-                (existingTx.matchStatus === 'MATCHED' || existingTx.matchStatus === 'IGNORED')
-              ? existingTx.matchStatus
-              : matchStatus;
+          const safeMatchStatus: 'MATCHED' | 'IGNORED' | 'UNMATCHED' = monzoOverride
+            ? monzoOverride.action === 'UNMATCHED'
+              ? 'UNMATCHED'
+              : monzoOverride.action === 'IGNORED'
+              ? 'IGNORED'
+              : 'MATCHED'
+            : isPreservedCharity || isPreservedFacility
+            ? 'MATCHED'
+            : matchStatus === 'UNMATCHED' &&
+              (existingTx.matchStatus === 'MATCHED' || existingTx.matchStatus === 'IGNORED')
+            ? existingTx.matchStatus
+            : matchStatus;
           const safeCategory =
             existingTx.category === 'Partner Company'
               ? 'Partner Company'
@@ -871,11 +930,22 @@ export async function applyInboundManusPayloads(
               ? 'Charity'
               : isPreservedFacility
               ? 'Facility Contract'
+              : monzoOverride?.action === 'IGNORED'
+              ? 'Personal'
+              : monzoOverride?.action === 'ARCHIVED'
+              ? 'Income'
               : isPreservedHistoricalArchive && !matchedClientId
               ? 'Income'
               : isPreservedIgnored && !matchedClientId
               ? 'Personal'
               : tx.category || existingTx.category;
+          const safeMatchedClientId = monzoOverride
+            ? monzoOverride.action === 'REASSIGNED' || monzoOverride.action === 'SPLIT'
+              ? monzoOverride.clientId ?? existingTx.matchedClientId
+              : null
+            : isPreservedCharity || isPreservedFacility
+            ? null
+            : matchedClientId ?? existingTx.matchedClientId;
           await database
             .update(schema.bankTransactions)
             .set({
@@ -886,14 +956,31 @@ export async function applyInboundManusPayloads(
               description: tx.description ?? existingTx.description,
               category: safeCategory,
               matchStatus: safeMatchStatus,
-              matchedClientId:
-                isPreservedCharity || isPreservedFacility
-                  ? null
-                  : matchedClientId ?? existingTx.matchedClientId,
-              notes: preserveLocalMeta ? existingTx.notes : tx.notes ?? existingTx.notes,
+              matchedClientId: safeMatchedClientId,
+              notes: preserveLocalMeta
+                ? existingTx.notes ?? monzoOverride?.notes ?? null
+                : tx.notes ?? existingTx.notes,
             })
             .where(eq(schema.bankTransactions.id, existingTx.id));
         } else {
+          const insertMatchStatus: 'MATCHED' | 'IGNORED' | 'UNMATCHED' = monzoOverride
+            ? monzoOverride.action === 'UNMATCHED'
+              ? 'UNMATCHED'
+              : monzoOverride.action === 'IGNORED'
+              ? 'IGNORED'
+              : 'MATCHED'
+            : matchStatus;
+          const insertMatchedClientId = monzoOverride
+            ? monzoOverride.action === 'REASSIGNED' || monzoOverride.action === 'SPLIT'
+              ? monzoOverride.clientId
+              : null
+            : matchedClientId;
+          const insertCategory =
+            monzoOverride?.action === 'IGNORED'
+              ? 'Personal'
+              : monzoOverride?.action === 'FACILITY'
+              ? 'Facility Contract'
+              : tx.category || 'Income';
           await database.insert(schema.bankTransactions).values({
             transactionId: txIdStr,
             transactionDate: txDate,
@@ -902,10 +989,10 @@ export async function applyInboundManusPayloads(
             amountPence,
             currency: tx.currency || 'GBP',
             description: tx.description || null,
-            category: tx.category || 'Income',
-            matchStatus,
-            matchedClientId,
-            notes: tx.notes || null,
+            category: insertCategory,
+            matchStatus: insertMatchStatus,
+            matchedClientId: insertMatchedClientId,
+            notes: monzoOverride?.notes ?? tx.notes ?? null,
           });
         }
       } catch {
@@ -929,39 +1016,6 @@ export async function applyInboundManusPayloads(
     const paymentById = new Map(localPayments.map((p) => [p.id, p]));
     const paymentByMonzoId = new Map<string, typeof schema.payments.$inferSelect>();
 
-    let deletedManusPaymentIds = new Set<number>();
-    let manualPaymentOverrides: Record<
-      string,
-      {
-        clientId?: string | null;
-        amountPence?: number;
-        method?: string;
-        allocationCategory?: string;
-        paidAt?: string;
-        notes?: string | null;
-      }
-    > = {};
-    try {
-      const [rawDeleted, rawOverrides] = await Promise.all([
-        getSyncStateValue(SYNC_KEYS.DELETED_MANUS_PAYMENT_IDS, database),
-        getSyncStateValue(SYNC_KEYS.MANUAL_PAYMENT_OVERRIDES, database),
-      ]);
-      if (rawDeleted) {
-        const parsed = JSON.parse(rawDeleted);
-        if (Array.isArray(parsed)) {
-          deletedManusPaymentIds = new Set(parsed.map((id) => Number(id)).filter(Number.isFinite));
-        }
-      }
-      if (rawOverrides) {
-        const parsed = JSON.parse(rawOverrides);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          manualPaymentOverrides = parsed;
-        }
-      }
-    } catch {
-      // Ignore malformed sync_state JSON
-    }
-
     for (const lp of localPayments) {
       if (lp.monzoTransactionId) paymentByMonzoId.set(lp.monzoTransactionId, lp);
     }
@@ -976,13 +1030,29 @@ export async function applyInboundManusPayloads(
         continue;
       }
 
+      const txId = mp.monzoTransactionId ? String(mp.monzoTransactionId) : null;
+      const monzoOverride = findMonzoTxOverride(txId, null);
+      if (
+        monzoOverride &&
+        (monzoOverride.action === 'UNMATCHED' ||
+          monzoOverride.action === 'IGNORED' ||
+          monzoOverride.action === 'ARCHIVED' ||
+          monzoOverride.action === 'FACILITY')
+      ) {
+        continue;
+      }
+
       const matchedClientId = resolveLocalClientId(mp.clientId, null);
+      const effectiveClientId =
+        (monzoOverride?.action === 'REASSIGNED' || monzoOverride?.action === 'SPLIT') &&
+        monzoOverride.clientId
+          ? monzoOverride.clientId
+          : matchedClientId;
       const amountPence = Math.round(parseFloat(mp.amount || '0') * 100);
       if (amountPence <= 0) continue;
 
       const method: 'CASH' | 'MONZO_TRANSFER' =
         mp.paymentMethod === 'cash' ? 'CASH' : 'MONZO_TRANSFER';
-      const txId = mp.monzoTransactionId ? String(mp.monzoTransactionId) : null;
       const paidDate = mp.paymentDate ? normalizeDateYmd(mp.paymentDate) : null;
       const paidAtIso = paidDate
         ? `${paidDate}T12:00:00Z`
@@ -992,9 +1062,12 @@ export async function applyInboundManusPayloads(
       if (!localPaymentId && txId) {
         localPaymentId = paymentByMonzoId.get(txId)?.id;
       }
-      if (!localPaymentId && matchedClientId) {
+      if (!localPaymentId && monzoOverride?.paymentId && paymentById.has(monzoOverride.paymentId)) {
+        localPaymentId = monzoOverride.paymentId;
+      }
+      if (!localPaymentId && effectiveClientId) {
         const fuzzy = localPayments.find((lp) => {
-          if (lp.clientId !== matchedClientId || lp.amountPence !== amountPence) return false;
+          if (lp.clientId !== effectiveClientId || lp.amountPence !== amountPence) return false;
           if (paidDate && lp.paidAt.slice(0, 10) === paidDate) return true;
           if (mp.notes && lp.notes && (lp.notes.includes(mp.notes) || mp.notes.includes(lp.notes))) {
             return true;
@@ -1016,7 +1089,7 @@ export async function applyInboundManusPayloads(
             clientId:
               override && 'clientId' in override
                 ? (override.clientId ?? existing.clientId)
-                : (matchedClientId ?? existing.clientId),
+                : (effectiveClientId ?? existing.clientId),
             amountPence:
               typeof override?.amountPence === 'number' && override.amountPence > 0
                 ? override.amountPence
@@ -1024,6 +1097,7 @@ export async function applyInboundManusPayloads(
             method: (override?.method as 'CASH' | 'MONZO_TRANSFER' | undefined) ?? method,
             allocationCategory:
               (override?.allocationCategory as typeof existing.allocationCategory | undefined) ??
+              monzoOverride?.allocationCategory ??
               existing.allocationCategory,
             monzoTransactionId: txId ?? existing.monzoTransactionId,
             paidAt: override?.paidAt
@@ -1042,10 +1116,11 @@ export async function applyInboundManusPayloads(
         localPaymentId = crypto.randomUUID();
         const newPay = {
           id: localPaymentId,
-          clientId: matchedClientId,
+          clientId: effectiveClientId,
           amountPence,
           method,
-          allocationCategory: 'PT_CREDIT_OR_SESSION' as const,
+          allocationCategory: (monzoOverride?.allocationCategory ??
+            'PT_CREDIT_OR_SESSION') as typeof schema.payments.$inferInsert['allocationCategory'],
           monzoTransactionId: txId,
           paidAt: paidAtIso,
           notes: mp.notes || (mp.creditNumber ? `Credit #${mp.creditNumber}` : 'Live Synced Payment'),
@@ -1080,6 +1155,7 @@ export async function applyInboundManusPayloads(
   if (Array.isArray(payloads.unifiedPaymentLedger)) {
     const paymentMap = await getEntityMapByType('PAYMENT', database);
     const localPayments = await database.select().from(schema.payments);
+    const paymentById = new Map(localPayments.map((p) => [p.id, p]));
     const paymentByMonzoId = new Map<string, typeof schema.payments.$inferSelect>();
     const syntheticClassDatesByClient = new Map<string, number[]>();
     for (const lp of localPayments) {
@@ -1155,11 +1231,15 @@ export async function applyInboundManusPayloads(
         bankTxRow = bankTxByTxId.get(remoteMonzoKey);
       }
 
+      const canonicalMonzoTxId = bankTxRow?.transactionId || mappedTxId || remoteMonzoKey;
+      const monzoOverride = findMonzoTxOverride(canonicalMonzoTxId, remoteMonzoId);
+
       if (hasBankTxTable) {
         try {
           if (bankTxRow) {
             const isPreservedCharity = bankTxRow.category === 'Charity';
-            const isPreservedFacility = bankTxRow.category === 'Facility Contract';
+            const isPreservedFacility =
+              bankTxRow.category === 'Facility Contract' || monzoOverride?.action === 'FACILITY';
             const isPreservedHistoricalArchive =
               bankTxRow.matchStatus === 'MATCHED' &&
               !bankTxRow.matchedClientId &&
@@ -1167,13 +1247,18 @@ export async function applyInboundManusPayloads(
             const isPreservedIgnored =
               bankTxRow.matchStatus === 'IGNORED' &&
               Boolean(bankTxRow.notes?.startsWith('Ignored Personal / Non-Trading'));
-            const safeMatchStatus =
-              isPreservedCharity || isPreservedFacility
-                ? 'MATCHED'
-                : matchStatus === 'UNMATCHED' &&
-                  (bankTxRow.matchStatus === 'MATCHED' || bankTxRow.matchStatus === 'IGNORED')
-                ? bankTxRow.matchStatus
-                : matchStatus;
+            const safeMatchStatus: 'MATCHED' | 'IGNORED' | 'UNMATCHED' = monzoOverride
+              ? monzoOverride.action === 'UNMATCHED'
+                ? 'UNMATCHED'
+                : monzoOverride.action === 'IGNORED'
+                ? 'IGNORED'
+                : 'MATCHED'
+              : isPreservedCharity || isPreservedFacility
+              ? 'MATCHED'
+              : matchStatus === 'UNMATCHED' &&
+                (bankTxRow.matchStatus === 'MATCHED' || bankTxRow.matchStatus === 'IGNORED')
+              ? bankTxRow.matchStatus
+              : matchStatus;
             const safeCategory =
               bankTxRow.category === 'Partner Company'
                 ? 'Partner Company'
@@ -1181,33 +1266,63 @@ export async function applyInboundManusPayloads(
                 ? 'Charity'
                 : isPreservedFacility
                 ? 'Facility Contract'
+                : monzoOverride?.action === 'IGNORED'
+                ? 'Personal'
+                : monzoOverride?.action === 'ARCHIVED'
+                ? 'Income'
                 : isPreservedHistoricalArchive && !matchedClientId
                 ? 'Income'
                 : isPreservedIgnored && !matchedClientId
                 ? 'Personal'
                 : bankTxRow.category;
+            const safeMatchedClientId = monzoOverride
+              ? monzoOverride.action === 'REASSIGNED' || monzoOverride.action === 'SPLIT'
+                ? monzoOverride.clientId ?? bankTxRow.matchedClientId
+                : null
+              : isPreservedCharity || isPreservedFacility
+              ? null
+              : matchedClientId ?? bankTxRow.matchedClientId;
+            const safePayerName = monzoOverride
+              ? bankTxRow.payerName
+              : payerName !== 'Unknown'
+              ? payerName
+              : bankTxRow.payerName;
             await database
               .update(schema.bankTransactions)
               .set({
                 transactionDate: txDate,
                 transactionTime: txTime || bankTxRow.transactionTime,
-                payerName: payerName !== 'Unknown' ? payerName : bankTxRow.payerName,
+                payerName: safePayerName,
                 amountPence: amountPence > 0 ? amountPence : bankTxRow.amountPence,
                 description: u.reference ?? bankTxRow.description,
                 category: safeCategory,
                 matchStatus: safeMatchStatus,
-                matchedClientId:
-                  isPreservedCharity || isPreservedFacility
-                    ? null
-                    : matchedClientId ?? bankTxRow.matchedClientId,
+                matchedClientId: safeMatchedClientId,
               })
               .where(eq(schema.bankTransactions.id, bankTxRow.id));
-            if (matchedClientId && !isPreservedCharity && !isPreservedFacility) {
-              bankTxRow.matchedClientId = matchedClientId;
-            }
+            bankTxRow.matchedClientId = safeMatchedClientId;
             bankTxRow.matchStatus = safeMatchStatus;
+            bankTxRow.payerName = safePayerName;
           } else if (!mqByManusId.has(remoteMonzoId)) {
             const newBankTxId = crypto.randomUUID();
+            const insertMatchStatus: 'MATCHED' | 'IGNORED' | 'UNMATCHED' = monzoOverride
+              ? monzoOverride.action === 'UNMATCHED'
+                ? 'UNMATCHED'
+                : monzoOverride.action === 'IGNORED'
+                ? 'IGNORED'
+                : 'MATCHED'
+              : matchStatus;
+            const insertMatchedClientId = monzoOverride
+              ? monzoOverride.action === 'REASSIGNED' || monzoOverride.action === 'SPLIT'
+                ? monzoOverride.clientId
+                : null
+              : matchedClientId;
+            const insertCategory =
+              monzoOverride?.action === 'IGNORED'
+                ? 'Personal'
+                : monzoOverride?.action === 'FACILITY'
+                ? 'Facility Contract'
+                : 'Income';
             const insertedBankTx = {
               id: newBankTxId,
               transactionId: remoteMonzoKey,
@@ -1217,10 +1332,10 @@ export async function applyInboundManusPayloads(
               amountPence,
               currency: 'GBP',
               description: u.reference || null,
-              category: 'Income',
-              matchStatus,
-              matchedClientId,
-              notes: u.creditNumber ? `Credit #${u.creditNumber}` : null,
+              category: insertCategory,
+              matchStatus: insertMatchStatus,
+              matchedClientId: insertMatchedClientId,
+              notes: monzoOverride?.notes ?? (u.creditNumber ? `Credit #${u.creditNumber}` : null),
               createdAt: nowIso,
             };
             await database.insert(schema.bankTransactions).values(insertedBankTx);
@@ -1233,15 +1348,33 @@ export async function applyInboundManusPayloads(
         }
       }
 
-      if (matchedClientId && amountPence > 0) {
+      if (
+        monzoOverride &&
+        (monzoOverride.action === 'UNMATCHED' ||
+          monzoOverride.action === 'IGNORED' ||
+          monzoOverride.action === 'ARCHIVED' ||
+          monzoOverride.action === 'FACILITY' ||
+          monzoOverride.action === 'SPLIT')
+      ) {
+        continue;
+      }
+
+      const effectiveClientId =
+        monzoOverride?.action === 'REASSIGNED' && monzoOverride.clientId
+          ? monzoOverride.clientId
+          : matchedClientId;
+
+      if (effectiveClientId && amountPence > 0) {
         const label = purposeLabels[String(u.paymentPurpose || '')] || 'Monzo Transfer';
         const ref = u.reference ? String(u.reference).trim() : '';
         const noteText = ref ? `${label} · ${ref}` : label;
         const paidAtIso = `${txDate}T${txTime || '12:00:00'}Z`;
-        const canonicalMonzoTxId = bankTxRow?.transactionId || remoteMonzoKey;
 
         const existingPay =
-          paymentByMonzoId.get(canonicalMonzoTxId) || paymentByMonzoId.get(remoteMonzoKey);
+          paymentByMonzoId.get(canonicalMonzoTxId) ||
+          paymentByMonzoId.get(remoteMonzoKey) ||
+          (monzoOverride?.paymentId ? paymentById.get(monzoOverride.paymentId) : undefined);
+        const payOverride = existingPay ? manualPaymentOverrides[existingPay.id] : undefined;
 
         const explicitHistorical =
           u.paymentPurpose === 'historical_pt' ||
@@ -1258,23 +1391,63 @@ export async function applyInboundManusPayloads(
           u.paymentPurpose === 'in_person_class' ||
           u.paymentPurpose === 'virtual_class';
 
-        const allocationCategory: typeof schema.payments.$inferInsert['allocationCategory'] =
+        const computedCategory: typeof schema.payments.$inferInsert['allocationCategory'] =
           u.paymentPurpose === 'pt'
             ? 'PT_CREDIT_OR_SESSION'
             : explicitHistorical
             ? 'HISTORICAL_ARCHIVE'
             : locallyAllocatedCategory
             ? locallyAllocatedCategory
-            : isLiveClassPurpose && !hasNearbySyntheticClassSettlement(matchedClientId, txDate)
+            : isLiveClassPurpose && !hasNearbySyntheticClassSettlement(effectiveClientId, txDate)
             ? amountPence === 1500
               ? 'WEEKLY_CLASS_BUNDLE'
               : 'SINGLE_CLASS'
             : 'HISTORICAL_ARCHIVE';
 
+        const finalClientId =
+          payOverride && 'clientId' in payOverride
+            ? (payOverride.clientId ?? effectiveClientId)
+            : effectiveClientId;
+        const finalAmountPence =
+          typeof payOverride?.amountPence === 'number' && payOverride.amountPence > 0
+            ? payOverride.amountPence
+            : typeof monzoOverride?.amountPence === 'number' && monzoOverride.amountPence > 0
+            ? monzoOverride.amountPence
+            : amountPence;
+        const finalMethod: 'MONZO_TRANSFER' | 'CASH' | 'WRITE_OFF' =
+          (payOverride?.method as 'MONZO_TRANSFER' | 'CASH' | 'WRITE_OFF' | undefined) ??
+          existingPay?.method ??
+          'MONZO_TRANSFER';
+        const finalAllocationCategory =
+          (payOverride?.allocationCategory as
+            | typeof schema.payments.$inferInsert['allocationCategory']
+            | undefined) ??
+          monzoOverride?.allocationCategory ??
+          computedCategory;
+        const finalPaidAt =
+          payOverride?.paidAt ??
+          monzoOverride?.paidAt ??
+          (monzoOverride ? existingPay?.paidAt : undefined) ??
+          paidAtIso;
+
         const shouldPreserveExistingNotes =
           Boolean(locallyAllocatedCategory) &&
           (u.paymentPurpose === 'unclassified' || u.paymentPurpose === 'client_transfer') &&
           Boolean(existingPay?.notes);
+        const finalNotes =
+          payOverride && 'notes' in payOverride
+            ? (payOverride.notes ?? null)
+            : monzoOverride
+            ? existingPay?.notes ?? monzoOverride.notes ?? noteText
+            : shouldPreserveExistingNotes
+            ? existingPay?.notes ?? noteText
+            : noteText;
+        const finalCounterpartyName = monzoOverride
+          ? existingPay?.monzoCounterpartyName ??
+            (bankTxRow?.payerName && bankTxRow.payerName !== 'Unknown' ? bankTxRow.payerName : null)
+          : payerName !== 'Unknown'
+          ? payerName
+          : existingPay?.monzoCounterpartyName ?? null;
 
         if (existingPay) {
           if (
@@ -1288,15 +1461,15 @@ export async function applyInboundManusPayloads(
             await database
               .update(schema.payments)
               .set({
-                clientId: matchedClientId,
-                amountPence,
-                method: 'MONZO_TRANSFER',
-                allocationCategory,
+                clientId: finalClientId,
+                amountPence: finalAmountPence,
+                method: finalMethod,
+                allocationCategory: finalAllocationCategory,
                 bankTransactionId: bankTxRow?.id ?? existingPay.bankTransactionId,
-                monzoCounterpartyName: payerName !== 'Unknown' ? payerName : existingPay.monzoCounterpartyName,
+                monzoCounterpartyName: finalCounterpartyName,
                 monzoDescription: ref || existingPay.monzoDescription,
-                paidAt: paidAtIso,
-                notes: shouldPreserveExistingNotes ? existingPay.notes : noteText,
+                paidAt: finalPaidAt,
+                notes: finalNotes,
                 updatedAt: nowIso,
               })
               .where(eq(schema.payments.id, existingPay.id));
@@ -1306,25 +1479,25 @@ export async function applyInboundManusPayloads(
           const newPayId = crypto.randomUUID();
           const newPay = {
             id: newPayId,
-            clientId: matchedClientId,
-            amountPence,
-            method: 'MONZO_TRANSFER' as const,
-            allocationCategory,
+            clientId: finalClientId,
+            amountPence: finalAmountPence,
+            method: finalMethod,
+            allocationCategory: finalAllocationCategory,
             monzoTransactionId: canonicalMonzoTxId,
             bankTransactionId: bankTxRow?.id || null,
-            monzoCounterpartyName: payerName !== 'Unknown' ? payerName : null,
+            monzoCounterpartyName: finalCounterpartyName,
             monzoDescription: ref || null,
-            paidAt: paidAtIso,
-            notes: noteText,
+            paidAt: finalPaidAt,
+            notes: finalNotes,
             createdAt: nowIso,
             updatedAt: nowIso,
           };
           await database.insert(schema.payments).values(newPay);
           paymentByMonzoId.set(canonicalMonzoTxId, newPay as any);
+          paymentById.set(newPayId, newPay as any);
           summary.paymentsSynced++;
         }
       } else if (bankTxRow?.matchStatus === 'IGNORED' || matchStatus === 'IGNORED') {
-        const canonicalMonzoTxId = bankTxRow?.transactionId || remoteMonzoKey;
         const existingIgnoredPay =
           paymentByMonzoId.get(canonicalMonzoTxId) || paymentByMonzoId.get(remoteMonzoKey);
         if (

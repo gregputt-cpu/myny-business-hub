@@ -13,9 +13,15 @@ import { isPublicHostRequest, SYNC_KEYS } from '../server/sync/manusClient.js';
 import { getPendingOutboxCount, queueOutboundMutation } from '../server/sync/manusOutboundBridge.js';
 import { handleApiRequest } from '../server/apiHandler.js';
 import { seedDatabase } from '../db/seed.js';
-import { sql } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { db } from '../db/index.js';
 import { getActionCentreSummary } from '../db/manusExtendedQueries.js';
+import {
+  deletePaymentRecord,
+  getUnassignedMonzoQueue,
+  reconcileMonzoTransaction,
+} from '../db/financeQueries.js';
+import { matchPayeeAndSuggestAllocation } from '../integrations/monzo.js';
 import { allocateClientPaymentAndCredits, getClientProfile360 } from '../db/queries.js';
 
 class MockRequest extends EventEmitter {
@@ -884,5 +890,326 @@ describe('Action Centre & Full History Regression Guards', () => {
     expect(debtItem?.situationDetails?.unpaidSessionsCount).toBe(2);
     expect(debtItem?.situationDetails?.overduePence).toBe(6000);
     expect(debtItem?.situationDetails?.reminderMessage).toContain('£60.00');
+  });
+
+  it('persists deleted and reconciled UPL Monzo transactions across subsequent Manus inbound syncs (Will Dyer -> Jo Meridith GP-26)', async () => {
+    await seedDatabase();
+    await ensureLiveSyncSchema();
+    await db.run(sql`DELETE FROM sync_state`);
+    await db.run(sql`DELETE FROM manus_entity_map`);
+    await db.delete(schema.ptSessionPaymentLinks);
+    await db.delete(schema.bankTransactions);
+    await db.delete(schema.payments);
+    await db.delete(schema.ptSessions);
+    await db.delete(schema.clients);
+
+    const willId = 'client_will_dyer_test';
+    const joId = 'client_jo_meridith_test';
+    await db.insert(schema.clients).values([
+      {
+        id: willId,
+        fullName: 'William Dyer',
+        status: 'Active',
+        serviceType: 'PT_ONLY',
+        ptRatePence: 8000,
+        defaultPaymentMethod: 'MONZO_TRANSFER',
+        migrationLiveFrom: '2026-09-16',
+        openingBalancePence: 0,
+        monzoPayeeAliases: ['wrigleys sol llp'],
+      },
+      {
+        id: joId,
+        fullName: 'Jo Meridith',
+        status: 'Active',
+        serviceType: 'PT_ONLY',
+        ptRatePence: 8000,
+        defaultPaymentMethod: 'MONZO_TRANSFER',
+        migrationLiveFrom: '2026-09-16',
+        openingBalancePence: 0,
+        monzoPayeeAliases: ['wrigleys sol llp'],
+      },
+    ]);
+
+    await db.run(sql`
+      INSERT INTO manus_entity_map (id, entity_type, local_id, manus_id)
+      VALUES
+        ('map_will', 'CLIENT', ${willId}, 810001),
+        ('map_jo', 'CLIENT', ${joId}, 600001)
+    `);
+
+    const staleManusPayload = {
+      monzoTransactions: [
+        {
+          id: 1710008,
+          transactionId: 'tx_0000BC9rgKSJUixLHzWuRk',
+          transactionDate: '06/11/2026',
+          transactionTime: '02:52:10',
+          payerName: 'WRIGLEYS SOL LLP',
+          amount: '240.00',
+          description: 'GP-26',
+          matchStatus: 'matched',
+          matchedClientId: 810001,
+        },
+      ],
+      unifiedPaymentLedger: [
+        {
+          id: 'monzo-1710008',
+          source: 'monzo',
+          monzoTransactionId: 1710008,
+          date: '2026-11-06',
+          time: '02:52:10',
+          personName: 'William Dyer',
+          clientId: 810001,
+          amount: 240,
+          paymentPurpose: 'pt',
+          matchStatus: 'matched',
+          reference: 'GP-26',
+        },
+      ],
+    };
+
+    // 1. Initial pull assigns GP-26 to William Dyer
+    await applyInboundManusPayloads(staleManusPayload, db);
+
+    const [initialPay] = await db
+      .select()
+      .from(schema.payments)
+      .where(eq(schema.payments.monzoTransactionId, 'tx_0000BC9rgKSJUixLHzWuRk'));
+    expect(initialPay).toBeDefined();
+    expect(initialPay.clientId).toBe(willId);
+
+    // 2. Delete GP-26 from William Dyer
+    await deletePaymentRecord(initialPay.id, db);
+
+    // 3. Reload / subsequent Manus pull MUST NOT resurrect GP-26 onto William Dyer
+    await applyInboundManusPayloads(staleManusPayload, db);
+
+    const paymentsAfterDelete = await db
+      .select()
+      .from(schema.payments)
+      .where(eq(schema.payments.monzoTransactionId, 'tx_0000BC9rgKSJUixLHzWuRk'));
+    expect(paymentsAfterDelete).toHaveLength(0);
+
+    const [bankAfterDelete] = await db
+      .select()
+      .from(schema.bankTransactions)
+      .where(eq(schema.bankTransactions.transactionId, 'tx_0000BC9rgKSJUixLHzWuRk'));
+    expect(bankAfterDelete.matchStatus).toBe('UNMATCHED');
+    expect(bankAfterDelete.matchedClientId).toBeNull();
+    expect(bankAfterDelete.payerName).toBe('WRIGLEYS SOL LLP');
+
+    // 4. GP-26 appears in the Monzo Workbench queue; reconcile it to Jo Meridith
+    const queue = await getUnassignedMonzoQueue(db);
+    const queuedGp26 = queue.find(
+      (q) => q.payment.monzoTransactionId === 'tx_0000BC9rgKSJUixLHzWuRk'
+    );
+    expect(queuedGp26).toBeDefined();
+
+    await reconcileMonzoTransaction(
+      {
+        paymentId: queuedGp26!.payment.id,
+        clientId: joId,
+        allocationCategory: 'PT_CREDIT_OR_SESSION',
+        notes: 'Monzo PT Transfer · GP-26',
+      },
+      db
+    );
+
+    // 5. Reload / subsequent Manus pull still reporting Will Dyer MUST keep GP-26 on Jo Meridith
+    await applyInboundManusPayloads(staleManusPayload, db);
+
+    const [payAfterReconcile] = await db
+      .select()
+      .from(schema.payments)
+      .where(eq(schema.payments.monzoTransactionId, 'tx_0000BC9rgKSJUixLHzWuRk'));
+    expect(payAfterReconcile.clientId).toBe(joId);
+    expect(payAfterReconcile.amountPence).toBe(24000);
+
+    const [bankAfterReconcile] = await db
+      .select()
+      .from(schema.bankTransactions)
+      .where(eq(schema.bankTransactions.transactionId, 'tx_0000BC9rgKSJUixLHzWuRk'));
+    expect(bankAfterReconcile.matchStatus).toBe('MATCHED');
+    expect(bankAfterReconcile.matchedClientId).toBe(joId);
+    expect(bankAfterReconcile.payerName).toBe('WRIGLEYS SOL LLP');
+
+    const willProfile = await getClientProfile360(willId, db);
+    const joProfile = await getClientProfile360(joId, db);
+    expect(willProfile!.ledger.runningBalancePence).toBe(0);
+    expect(joProfile!.ledger.runningBalancePence).toBe(24000);
+
+    // Shared corporate payer alias (WRIGLEYS SOL LLP on both clients) must not blindly guess one client
+    const sharedSuggestion = matchPayeeAndSuggestAllocation(
+      'WRIGLEYS SOL LLP',
+      'GP-27',
+      24000,
+      [
+        {
+          id: willId,
+          fullName: 'William Dyer',
+          ptRatePence: 8000,
+          serviceType: 'PT_ONLY',
+          monzoPayeeAliases: ['wrigleys sol llp'],
+        },
+        {
+          id: joId,
+          fullName: 'Jo Meridith',
+          ptRatePence: 8000,
+          serviceType: 'PT_ONLY',
+          monzoPayeeAliases: ['wrigleys sol llp'],
+        },
+      ]
+    );
+    expect(sharedSuggestion).toBeNull();
+  });
+
+  it('supports direct client reassignment via PATCH /api/payments/:id, clears old links, and survives Manus sync', async () => {
+    await seedDatabase();
+    await ensureLiveSyncSchema();
+    await db.run(sql`DELETE FROM sync_state`);
+    await db.run(sql`DELETE FROM manus_entity_map`);
+    await db.delete(schema.ptSessionPaymentLinks);
+    await db.delete(schema.bankTransactions);
+    await db.delete(schema.payments);
+    await db.delete(schema.ptSessions);
+    await db.delete(schema.clients);
+
+    const willId = 'client_will_reassign';
+    const joId = 'client_jo_reassign';
+    await db.insert(schema.clients).values([
+      {
+        id: willId,
+        fullName: 'William Dyer',
+        status: 'Active',
+        serviceType: 'PT_ONLY',
+        ptRatePence: 8000,
+        defaultPaymentMethod: 'MONZO_TRANSFER',
+        migrationLiveFrom: '2026-09-16',
+        openingBalancePence: 0,
+      },
+      {
+        id: joId,
+        fullName: 'Jo Meridith',
+        status: 'Active',
+        serviceType: 'PT_ONLY',
+        ptRatePence: 8000,
+        defaultPaymentMethod: 'MONZO_TRANSFER',
+        migrationLiveFrom: '2026-09-16',
+        openingBalancePence: 0,
+      },
+    ]);
+
+    await db.run(sql`
+      INSERT INTO manus_entity_map (id, entity_type, local_id, manus_id)
+      VALUES
+        ('map_will_r', 'CLIENT', ${willId}, 810001),
+        ('map_jo_r', 'CLIENT', ${joId}, 600001)
+    `);
+
+    const staleManusPayload = {
+      monzoTransactions: [
+        {
+          id: 1710008,
+          transactionId: 'tx_0000BC9rgKSJUixLHzWuRk',
+          transactionDate: '06/11/2026',
+          transactionTime: '02:52:10',
+          payerName: 'WRIGLEYS SOL LLP',
+          amount: '240.00',
+          description: 'GP-26',
+          matchStatus: 'matched',
+          matchedClientId: 810001,
+        },
+      ],
+      unifiedPaymentLedger: [
+        {
+          id: 'monzo-1710008',
+          source: 'monzo',
+          monzoTransactionId: 1710008,
+          date: '2026-11-06',
+          time: '02:52:10',
+          personName: 'William Dyer',
+          clientId: 810001,
+          amount: 240,
+          paymentPurpose: 'pt',
+          matchStatus: 'matched',
+          reference: 'GP-26',
+        },
+      ],
+    };
+
+    await applyInboundManusPayloads(staleManusPayload, db);
+    const [payBefore] = await db
+      .select()
+      .from(schema.payments)
+      .where(eq(schema.payments.monzoTransactionId, 'tx_0000BC9rgKSJUixLHzWuRk'));
+    expect(payBefore.clientId).toBe(willId);
+
+    // Attach a session link on William Dyer to ensure reassignment cleans it up
+    await db.insert(schema.ptSessions).values({
+      id: 'sess_will_linked',
+      clientId: willId,
+      startDatetime: '2026-11-06T10:00:00.000Z',
+      endDatetime: '2026-11-06T11:00:00.000Z',
+      status: 'COMPLETED',
+      chargedRatePence: 8000,
+    });
+    await db.insert(schema.ptSessionPaymentLinks).values({
+      id: 'link_will_1',
+      clientId: willId,
+      paymentId: payBefore.id,
+      sessionId: 'sess_will_linked',
+      allocatedPence: 8000,
+    });
+
+    // Reassign directly via PATCH /api/payments/:id
+    const req = new MockRequest(`/api/payments/${encodeURIComponent(payBefore.id)}`, 'PATCH', {
+      host: 'localhost:3000',
+      'content-type': 'application/json',
+    });
+    const res = new MockResponse();
+    const handlerPromise = handleApiRequest(req as any, res as any);
+    req.emit(
+      'data',
+      Buffer.from(
+        JSON.stringify({
+          clientId: joId,
+          amountPence: 24000,
+          paidAt: '2026-11-06',
+          method: 'MONZO_TRANSFER',
+          notes: 'Monzo PT Transfer · GP-26',
+        })
+      )
+    );
+    req.emit('end');
+    await handlerPromise;
+
+    expect(res.statusCode).toBe(200);
+    const json = JSON.parse(res.body);
+    expect(json.previousClientId).toBe(willId);
+    expect(json.payment.clientId).toBe(joId);
+    expect(json.updatedProfile.client.id).toBe(joId);
+    expect(json.previousClientProfile.client.id).toBe(willId);
+
+    const remainingLinks = await db
+      .select()
+      .from(schema.ptSessionPaymentLinks)
+      .where(eq(schema.ptSessionPaymentLinks.paymentId, payBefore.id));
+    expect(remainingLinks).toHaveLength(0);
+
+    // Subsequent Manus sync must NOT revert GP-26 back to William Dyer
+    await applyInboundManusPayloads(staleManusPayload, db);
+
+    const [payAfter] = await db
+      .select()
+      .from(schema.payments)
+      .where(eq(schema.payments.id, payBefore.id));
+    expect(payAfter.clientId).toBe(joId);
+
+    const [bankAfter] = await db
+      .select()
+      .from(schema.bankTransactions)
+      .where(eq(schema.bankTransactions.transactionId, 'tx_0000BC9rgKSJUixLHzWuRk'));
+    expect(bankAfter.matchedClientId).toBe(joId);
+    expect(bankAfter.matchStatus).toBe('MATCHED');
   });
 });
