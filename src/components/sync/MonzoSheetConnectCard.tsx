@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  ExternalLink,
   FileSpreadsheet,
   Pencil,
   RefreshCw,
@@ -97,6 +98,7 @@ export const MonzoSheetConnectCard: React.FC<MonzoSheetConnectCardProps> = ({
   const [isSaving, setIsSaving] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
   const [isDisconnecting, setIsDisconnecting] = useState(false);
+  const [isGrantingAccess, setIsGrantingAccess] = useState(false);
   const [syncFeedback, setSyncFeedback] = useState<{
     type: 'success' | 'error';
     text: string;
@@ -205,6 +207,36 @@ export const MonzoSheetConnectCard: React.FC<MonzoSheetConnectCardProps> = ({
       });
     } finally {
       setIsSaving(false);
+    }
+  };
+
+  const handleGrantGoogleSheetsAccess = async () => {
+    setIsGrantingAccess(true);
+    setSyncFeedback(null);
+    try {
+      const res = await fetch('/api/google-calendar/auth-url', {
+        method: 'POST',
+        headers: buildAuthHeaders(true),
+        body: JSON.stringify({}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.authUrl) {
+        setSyncFeedback({
+          type: 'error',
+          text: data?.error || 'Failed to start Google authorization for Sheets access',
+        });
+        return;
+      }
+      if (typeof window !== 'undefined') {
+        window.location.href = data.authUrl;
+      }
+    } catch (err) {
+      setSyncFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Network error starting Google authorization',
+      });
+    } finally {
+      setIsGrantingAccess(false);
     }
   };
 
@@ -390,7 +422,7 @@ export const MonzoSheetConnectCard: React.FC<MonzoSheetConnectCardProps> = ({
 
           {status?.needsSheetsScope && !status?.lastSyncError && (
             <p className="text-[11px] text-amber-200/90 bg-amber-500/10 border border-amber-500/25 rounded-lg px-2.5 py-2 leading-relaxed">
-              Click &quot;Reconnect Google Calendar&quot; above to grant read-only Google Sheets access so MYNY can poll your Monzo sheet directly.
+              Click &quot;Grant Google Sheets Access&quot; below to approve read-only Google Sheets access so MYNY can poll your Monzo sheet directly.
             </p>
           )}
 
@@ -416,6 +448,18 @@ export const MonzoSheetConnectCard: React.FC<MonzoSheetConnectCardProps> = ({
           {/* Action Buttons */}
           <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
             <div className="flex flex-wrap items-center gap-2">
+              {needsGoogleReconnect && (
+                <button
+                  type="button"
+                  onClick={handleGrantGoogleSheetsAccess}
+                  disabled={isGrantingAccess}
+                  className="aurora-cta-amber text-slate-950 font-semibold text-xs px-3.5 py-2 rounded-xl shadow-lg transition-all duration-150 flex items-center gap-2 hover:brightness-105 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  <ExternalLink className="w-3.5 h-3.5 text-slate-950" />
+                  <span>{isGrantingAccess ? 'Redirecting...' : 'Grant Google Sheets Access'}</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={handleSync}
