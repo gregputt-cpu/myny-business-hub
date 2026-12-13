@@ -23,12 +23,31 @@ export const CLOUDFLARE_SYNC_KEYS = {
   LAST_HASH: 'cloudflare_last_snapshot_hash',
 } as const;
 
+export interface CloudflarePtSessionSnapshot {
+  id: string;
+  startDatetime: string;
+  date: string;
+  time: string;
+  status: 'SCHEDULED' | 'COMPLETED' | 'CANCELLED_CHARGED';
+  statusLabel: string;
+  chargedRatePence: number;
+  location: string;
+  isUpcoming: boolean;
+}
+
 export interface CloudflareClientSnapshot {
   id: string;
   fullName: string;
   email: string;
   secondaryEmail: string;
   phone: string;
+  serviceType: 'PT_ONLY' | 'CLASSES_ONLY' | 'BOTH';
+  ptEnabled: boolean;
+  ptRatePence: number;
+  ptBalancePence: number;
+  ptStatusTone: 'CREDIT' | 'SETTLED' | 'ARREARS';
+  ptMetricText: string;
+  ptSessions: CloudflarePtSessionSnapshot[];
   outstandingClassPence: number;
   classCreditPence: number;
   unpaidCount: number;
@@ -69,7 +88,7 @@ export interface IncomingCloudflareBookingPayload {
   mynyClientId?: string;
   userName?: string;
   userEmail: string;
-  itemType: 'inperson' | 'bundle' | 'class_balance';
+  itemType: 'inperson' | 'bundle' | 'class_balance' | 'pt_topup';
   classId?: string;
   targetAttendanceId?: string;
   amountGbp?: number;
@@ -227,19 +246,22 @@ export async function buildCloudflareClassSnapshot(
       weybridgeClassMap.has(a.classId)
     );
     const clientBundles = bundlesByClient.get(client.id) || [];
+    const clientPtSessions = ptByClient.get(client.id) || [];
 
-    if (
-      !email &&
-      !secondaryEmail &&
-      !client.isWeybridgeClassAttendee &&
-      clientWeybridgeAttendances.length === 0 &&
-      clientBundles.length === 0
-    ) {
+    const isDirectPtClient =
+      (client.serviceType === 'PT_ONLY' || client.serviceType === 'BOTH') &&
+      client.medicalPartner !== 'LONGEVITY';
+    const hasWeybridgeClasses = Boolean(
+      client.isWeybridgeClassAttendee ||
+        clientWeybridgeAttendances.length > 0 ||
+        clientBundles.length > 0
+    );
+
+    if (!hasWeybridgeClasses && !isDirectPtClient) {
       continue;
     }
 
     const clientPayments = paymentsByClient.get(client.id) || [];
-    const clientPtSessions = ptByClient.get(client.id) || [];
     const classLiveFrom = client.classMigrationLiveFrom
       ? toDateKey(client.classMigrationLiveFrom)
       : null;
@@ -428,12 +450,78 @@ export async function buildCloudflareClassSnapshot(
       }
     }
 
+    const ptLiveFrom = client.migrationLiveFrom
+      ? toDateKey(client.migrationLiveFrom)
+      : null;
+    const ptSessionsOut: CloudflarePtSessionSnapshot[] = [];
+    if (isDirectPtClient) {
+      const eligiblePt = clientPtSessions.filter((s) => {
+        if (s.medicalPartner === 'LONGEVITY') return false;
+        if (s.status === 'CANCELLED_WAIVED') return false;
+        if (ptLiveFrom && s.startDatetime && toDateKey(s.startDatetime) < ptLiveFrom) {
+          return false;
+        }
+        return (
+          s.status === 'SCHEDULED' ||
+          s.status === 'COMPLETED' ||
+          s.status === 'CANCELLED_CHARGED'
+        );
+      });
+
+      const upcomingPt = eligiblePt
+        .filter(
+          (s) =>
+            s.status === 'SCHEDULED' &&
+            new Date(s.startDatetime).getTime() >= Date.now() - 2 * 3600000
+        )
+        .sort(
+          (a, b) =>
+            new Date(a.startDatetime).getTime() - new Date(b.startDatetime).getTime()
+        )
+        .slice(0, 10);
+
+      const recentPt = eligiblePt
+        .filter((s) => s.status === 'COMPLETED' || s.status === 'CANCELLED_CHARGED')
+        .sort(
+          (a, b) =>
+            new Date(b.startDatetime).getTime() - new Date(a.startDatetime).getTime()
+        )
+        .slice(0, 15);
+
+      for (const s of [...upcomingPt, ...recentPt]) {
+        const status = s.status as 'SCHEDULED' | 'COMPLETED' | 'CANCELLED_CHARGED';
+        ptSessionsOut.push({
+          id: s.id,
+          startDatetime: s.startDatetime,
+          date: getLondonYmd(s.startDatetime),
+          time: formatTimeUK(s.startDatetime, '12h'),
+          status,
+          statusLabel:
+            status === 'SCHEDULED'
+              ? 'Upcoming'
+              : status === 'CANCELLED_CHARGED'
+              ? 'Late Cancellation (Charged)'
+              : 'Completed',
+          chargedRatePence: s.chargedRatePence,
+          location: s.location || '',
+          isUpcoming: status === 'SCHEDULED',
+        });
+      }
+    }
+
     clientsOut.push({
       id: client.id,
       fullName: client.fullName,
       email,
       secondaryEmail,
       phone: client.phone || '',
+      serviceType: client.serviceType,
+      ptEnabled: isDirectPtClient,
+      ptRatePence: isDirectPtClient ? Number(client.ptRatePence || 0) : 0,
+      ptBalancePence: isDirectPtClient ? ledger.runningBalancePence : 0,
+      ptStatusTone: isDirectPtClient ? ledger.statusTone : 'SETTLED',
+      ptMetricText: isDirectPtClient ? ledger.derivedMetricText : '',
+      ptSessions: ptSessionsOut,
       outstandingClassPence,
       classCreditPence: unallocatedSingleCreditPence,
       unpaidCount,
@@ -667,7 +755,10 @@ async function insertWebsitePaymentIfPaid(
   }: {
     clientId: string;
     amountPence: number;
-    allocationCategory: 'SINGLE_CLASS' | 'WEEKLY_CLASS_BUNDLE';
+    allocationCategory:
+      | 'SINGLE_CLASS'
+      | 'WEEKLY_CLASS_BUNDLE'
+      | 'PT_CREDIT_OR_SESSION';
     txKey: string;
     notes: string;
   },
@@ -938,6 +1029,17 @@ export async function receiveCloudflareBooking(
           .where(eq(schema.classAttendance.id, row.id));
       }
     }
+  } else if (payload.itemType === 'pt_topup') {
+    await insertWebsitePaymentIfPaid(
+      {
+        clientId: client.id,
+        amountPence,
+        allocationCategory: 'PT_CREDIT_OR_SESSION',
+        txKey,
+        notes: `Website PT Account Top-Up (${paymentMethodLabel})`,
+      },
+      database
+    );
   }
 
   await setSyncStateValue(idempotencyStateKey, new Date().toISOString(), database).catch(

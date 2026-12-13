@@ -511,4 +511,94 @@ describe('Cloudflare Website Two-Way Sync Engine', () => {
     expect(rachel.email).toBe('rachel@example.com');
     expect(rachel.secondaryEmail).toBe('partner@example.com');
   });
+
+  it('syncs direct PT clients and excludes partner-billed Longevity PT clients, plus records PT top-ups', async () => {
+    const futureIso = new Date(Date.now() + 3 * 86400000).toISOString();
+    const pastIso = new Date(Date.now() - 3 * 86400000).toISOString();
+
+    await testDb.insert(schema.clients).values([
+      {
+        id: 'pt-direct',
+        fullName: 'Ben Direct PT',
+        email: 'ben@example.com',
+        serviceType: 'PT_ONLY',
+        medicalPartner: 'NONE',
+        ptRatePence: 4000,
+        openingBalancePence: 12000, // +£120 credit
+        isWeybridgeClassAttendee: false,
+      },
+      {
+        id: 'pt-longevity',
+        fullName: 'Longevity Partner Client',
+        email: 'longevity@example.com',
+        serviceType: 'PT_ONLY',
+        medicalPartner: 'LONGEVITY',
+        ptRatePence: 3500,
+        isWeybridgeClassAttendee: false,
+      },
+    ]);
+
+    await testDb.insert(schema.ptSessions).values([
+      {
+        id: 'pts-past',
+        clientId: 'pt-direct',
+        startDatetime: pastIso,
+        endDatetime: pastIso,
+        status: 'COMPLETED',
+        chargedRatePence: 4000,
+        location: "Ben's Home",
+      },
+      {
+        id: 'pts-upcoming',
+        clientId: 'pt-direct',
+        startDatetime: futureIso,
+        endDatetime: futureIso,
+        status: 'SCHEDULED',
+        chargedRatePence: 4000,
+        location: 'Weybridge Park',
+      },
+      {
+        id: 'pts-longevity',
+        clientId: 'pt-longevity',
+        startDatetime: pastIso,
+        endDatetime: pastIso,
+        status: 'COMPLETED',
+        chargedRatePence: 3500,
+        medicalPartner: 'LONGEVITY',
+      },
+    ]);
+
+    const snapshot = await buildCloudflareClassSnapshot(testDb);
+    expect(snapshot.clients.map((c) => c.id)).toEqual(['pt-direct']);
+
+    const ben = snapshot.clients[0];
+    expect(ben.ptEnabled).toBe(true);
+    expect(ben.ptRatePence).toBe(4000);
+    expect(ben.ptBalancePence).toBe(8000); // £120 credit - £40 completed session = +£80
+    expect(ben.ptStatusTone).toBe('CREDIT');
+    expect(ben.ptMetricText).toBe('2 PT sessions remaining');
+    expect(ben.ptSessions).toHaveLength(2);
+    expect(ben.ptSessions[0]).toMatchObject({ id: 'pts-upcoming', isUpcoming: true });
+    expect(ben.ptSessions[1]).toMatchObject({ id: 'pts-past', isUpcoming: false });
+
+    // Record a £40 PT top-up via website
+    const topupRes = await receiveCloudflareBooking(
+      {
+        bookingId: 'pt-topup-1',
+        monzoTxId: 'monzo-pt-1',
+        mynyClientId: 'pt-direct',
+        userEmail: 'ben@example.com',
+        itemType: 'pt_topup',
+        classId: 'pt-topup',
+        amountPence: 4000,
+        paymentMethod: 'Monzo Direct',
+      },
+      testDb
+    );
+    expect(topupRes).toMatchObject({ ok: true, clientId: 'pt-direct', itemType: 'pt_topup' });
+
+    const postSnapshot = await buildCloudflareClassSnapshot(testDb);
+    expect(postSnapshot.clients[0].ptBalancePence).toBe(12000);
+    expect(postSnapshot.clients[0].ptMetricText).toBe('3 PT sessions remaining');
+  });
 });
