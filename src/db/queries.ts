@@ -6,10 +6,20 @@ import { formatDateUK, toDateKey } from '../core/dates.js';
 import { suggestClassAttendanceIdsForAmount } from '../core/cardFeeHelper.js';
 import { getSyncStateValue, setSyncStateValue } from './syncSchemaInit.js';
 
+export interface ClientLongevityBillingSummary {
+  unpaidSessionsCount: number;
+  unpaidTotalPence: number;
+  paidSessionsCount: number;
+  paidTotalPence: number;
+  unpaidSessionIds: string[];
+  paidSessionIds: string[];
+}
+
 export interface ClientWithLedger extends schema.Client {
   ledger: ClientLedgerSummary;
   recurringRules: schema.RecurringPtRule[];
   nextUpcomingSession?: schema.PtSession | null;
+  longevityBilling?: ClientLongevityBillingSummary | null;
 }
 
 export interface ClientLookupItem {
@@ -55,6 +65,7 @@ export interface LedgerTransaction {
   classTitle?: string;
   classPaymentMode?: schema.ClassAttendance['paymentMode'];
   linkedPaymentId?: string | null;
+  longevityPayoutStatus?: 'PAID' | 'AWAITING_PAYOUT' | null;
 }
 
 export interface PtSessionAllocationInfo {
@@ -149,6 +160,82 @@ async function safeSelectPtSessionPaymentLinks(
   }
 }
 
+async function fetchLongevityPayoutAllocations(
+  clientId?: string,
+  database = db
+): Promise<schema.PartnerPayoutAllocation[]> {
+  try {
+    if (clientId) {
+      return await database
+        .select()
+        .from(schema.partnerPayoutAllocations)
+        .where(
+          and(
+            eq(schema.partnerPayoutAllocations.partner, 'LONGEVITY'),
+            eq(schema.partnerPayoutAllocations.clientId, clientId)
+          )
+        );
+    }
+    return await database
+      .select()
+      .from(schema.partnerPayoutAllocations)
+      .where(eq(schema.partnerPayoutAllocations.partner, 'LONGEVITY'));
+  } catch {
+    return [];
+  }
+}
+
+function computeLongevityBillingSummary(
+  client: Pick<schema.Client, 'medicalPartner'>,
+  ptSessions: schema.PtSession[],
+  allocations: schema.PartnerPayoutAllocation[]
+): ClientLongevityBillingSummary | null {
+  const todayYmd = toDateKey(new Date());
+  const billable = ptSessions.filter((s) => {
+    if (s.status === 'CANCELLED_WAIVED') return false;
+    const isLongevity =
+      s.medicalPartner === 'LONGEVITY' || client.medicalPartner === 'LONGEVITY';
+    if (!isLongevity) return false;
+    const isFutureScheduled =
+      s.status === 'SCHEDULED' && toDateKey(s.startDatetime) > todayYmd;
+    return !isFutureScheduled;
+  });
+
+  if (client.medicalPartner !== 'LONGEVITY' && billable.length === 0) {
+    return null;
+  }
+
+  const allocatedIds = new Set(allocations.map((a) => a.sessionId));
+  let unpaidSessionsCount = 0;
+  let unpaidTotalPence = 0;
+  let paidSessionsCount = 0;
+  let paidTotalPence = 0;
+  const unpaidSessionIds: string[] = [];
+  const paidSessionIds: string[] = [];
+
+  for (const s of billable) {
+    const rate = Math.max(0, s.chargedRatePence);
+    if (allocatedIds.has(s.id)) {
+      paidSessionsCount += 1;
+      paidTotalPence += rate;
+      paidSessionIds.push(s.id);
+    } else {
+      unpaidSessionsCount += 1;
+      unpaidTotalPence += rate;
+      unpaidSessionIds.push(s.id);
+    }
+  }
+
+  return {
+    unpaidSessionsCount,
+    unpaidTotalPence,
+    paidSessionsCount,
+    paidTotalPence,
+    unpaidSessionIds,
+    paidSessionIds,
+  };
+}
+
 export interface ClientProfile360 {
   client: schema.Client;
   ledger: ClientLedgerSummary;
@@ -161,6 +248,7 @@ export interface ClientProfile360 {
     attendance: schema.ClassAttendance;
     groupClass: schema.GroupClass;
   }>;
+  longevityBilling?: ClientLongevityBillingSummary | null;
 }
 
 /**
@@ -193,6 +281,7 @@ export interface BulkClientLedgerData {
   weeklyBundles: schema.WeeklyClassBundle[];
   recurringRules: schema.RecurringPtRule[];
   nextUpcomingSession?: schema.PtSession | null;
+  longevityBilling?: ClientLongevityBillingSummary | null;
 }
 
 /**
@@ -203,7 +292,15 @@ export async function getBulkClientLedgersMap(
   database = db
 ): Promise<Map<string, BulkClientLedgerData>> {
   // Bulk fetch related tables in parallel
-  const [allClients, allPayments, allPtSessions, allAttendance, allBundles, allRules] = await Promise.all([
+  const [
+    allClients,
+    allPayments,
+    allPtSessions,
+    allAttendance,
+    allBundles,
+    allRules,
+    allLongevityAllocations,
+  ] = await Promise.all([
     clientIds && clientIds.length > 0
       ? database.select().from(schema.clients).where(inArray(schema.clients.id, clientIds))
       : database.select().from(schema.clients),
@@ -227,6 +324,7 @@ export async function getBulkClientLedgersMap(
       .leftJoin(schema.groupClasses, eq(schema.classAttendance.classId, schema.groupClasses.id)),
     database.select().from(schema.weeklyClassBundles),
     database.select().from(schema.recurringPtRules),
+    fetchLongevityPayoutAllocations(undefined, database),
   ]);
 
   // Group by clientId in memory
@@ -271,6 +369,13 @@ export async function getBulkClientLedgersMap(
     rulesByClient.set(r.clientId, list);
   }
 
+  const longevityAllocByClient = new Map<string, schema.PartnerPayoutAllocation[]>();
+  for (const alloc of allLongevityAllocations) {
+    const list = longevityAllocByClient.get(alloc.clientId) || [];
+    list.push(alloc);
+    longevityAllocByClient.set(alloc.clientId, list);
+  }
+
   const now = Date.now();
   const resultMap = new Map<string, BulkClientLedgerData>();
 
@@ -280,6 +385,12 @@ export async function getBulkClientLedgersMap(
     const classAttendances = attendanceByClient.get(client.id) || [];
     const weeklyBundles = bundlesByClient.get(client.id) || [];
     const recurringRules = rulesByClient.get(client.id) || [];
+    const clientLongevityAllocs = longevityAllocByClient.get(client.id) || [];
+    const longevityBilling = computeLongevityBillingSummary(
+      client,
+      ptSessions,
+      clientLongevityAllocs
+    );
 
     const enrichedPtSessions = ptSessions.map((s) => ({
       ...s,
@@ -314,6 +425,7 @@ export async function getBulkClientLedgersMap(
       weeklyBundles,
       recurringRules,
       nextUpcomingSession: upcomingSessions[0] || null,
+      longevityBilling,
     });
   }
 
@@ -337,6 +449,7 @@ export async function getAllClientsWithLedgers(database = db): Promise<ClientWit
       ledger: data?.ledger || calculateClientLedger(client, [], [], [], []),
       recurringRules: data?.recurringRules || [],
       nextUpcomingSession: data?.nextUpcomingSession || null,
+      longevityBilling: data?.longevityBilling || null,
     };
   });
 }
@@ -393,10 +506,17 @@ export async function getClientProfile360(clientId: string, database = db): Prom
     .from(schema.recurringPtRules)
     .where(eq(schema.recurringPtRules.clientId, client.id));
 
-  const [ptSessionMetaByLocalId, explicitPtLinks] = await Promise.all([
+  const [ptSessionMetaByLocalId, explicitPtLinks, longevityAllocations] = await Promise.all([
     loadPtSessionPartnerMeta(database),
     safeSelectPtSessionPaymentLinks(client.id, database),
+    fetchLongevityPayoutAllocations(client.id, database),
   ]);
+  const longevityAllocatedIds = new Set(longevityAllocations.map((a) => a.sessionId));
+  const longevityBilling = computeLongevityBillingSummary(
+    client,
+    ptSessions,
+    longevityAllocations
+  );
   const enrichedPtSessions = ptSessions.map((s) => ({
     ...s,
     isPartnerPending: false,
@@ -826,6 +946,11 @@ export async function getClientProfile360(clientId: string, database = db): Prom
           categoryBadge,
           sessionAllocationStatus: allocInfo?.coverageStatus,
           manusSessionPaymentStatus: allocInfo?.manusPaymentStatus ?? null,
+          longevityPayoutStatus: isPartnerCovered
+            ? longevityAllocatedIds.has(s.id)
+              ? 'PAID'
+              : 'AWAITING_PAYOUT'
+            : null,
         },
       });
     }
@@ -955,6 +1080,7 @@ export async function getClientProfile360(clientId: string, database = db): Prom
     upcomingSessions,
     pastSessions: pastSessions.reverse(),
     pastClasses,
+    longevityBilling,
   };
 }
 

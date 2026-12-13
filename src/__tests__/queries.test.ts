@@ -142,6 +142,21 @@ describe('Database Queries & Client 360 Service', () => {
         updated_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL,
         UNIQUE(class_id, client_id)
       );
+
+      CREATE TABLE partner_payout_allocations (
+        id TEXT PRIMARY KEY,
+        partner TEXT NOT NULL DEFAULT 'LONGEVITY',
+        payment_id TEXT,
+        bank_transaction_id TEXT,
+        manus_company_payment_id INTEGER,
+        payout_date TEXT NOT NULL,
+        payout_amount_pence INTEGER NOT NULL,
+        payout_reference TEXT,
+        session_id TEXT NOT NULL,
+        client_id TEXT NOT NULL,
+        allocated_pence INTEGER NOT NULL,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL
+      );
     `);
   });
 
@@ -311,5 +326,95 @@ describe('Database Queries & Client 360 Service', () => {
       'future-scheduled',
     ]);
     expect(profile.pastSessions.map((s) => s.id)).toEqual(['past-waived']);
+  });
+
+  it('computes Longevity partner billing summary and ledger payout statuses accurately', async () => {
+    const client = await createClientProfile(
+      {
+        fullName: 'Penny Castiglione',
+        ptRatePence: 3500,
+        medicalPartner: 'LONGEVITY',
+        serviceType: 'PT_ONLY',
+      },
+      testDb
+    );
+
+    const past1 = new Date(Date.now() - 14 * 86400000).toISOString();
+    const past2 = new Date(Date.now() - 7 * 86400000).toISOString();
+    const past3 = new Date(Date.now() - 3 * 86400000).toISOString();
+    const future = new Date(Date.now() + 5 * 86400000).toISOString();
+
+    await testDb.insert(schema.ptSessions).values([
+      {
+        id: 'lon-s1',
+        clientId: client.id,
+        startDatetime: past1,
+        endDatetime: past1,
+        status: 'COMPLETED',
+        chargedRatePence: 3500,
+        medicalPartner: 'LONGEVITY',
+      },
+      {
+        id: 'lon-s2',
+        clientId: client.id,
+        startDatetime: past2,
+        endDatetime: past2,
+        status: 'COMPLETED',
+        chargedRatePence: 3500,
+        medicalPartner: 'LONGEVITY',
+      },
+      {
+        id: 'lon-s3',
+        clientId: client.id,
+        startDatetime: past3,
+        endDatetime: past3,
+        status: 'COMPLETED',
+        chargedRatePence: 3500,
+        medicalPartner: 'LONGEVITY',
+      },
+      {
+        id: 'lon-s-future',
+        clientId: client.id,
+        startDatetime: future,
+        endDatetime: future,
+        status: 'SCHEDULED',
+        chargedRatePence: 3500,
+        medicalPartner: 'LONGEVITY',
+      },
+    ]);
+
+    await testDb.insert(schema.partnerPayoutAllocations).values({
+      id: 'alloc-1',
+      partner: 'LONGEVITY',
+      payoutDate: past1,
+      payoutAmountPence: 3500,
+      sessionId: 'lon-s1',
+      clientId: client.id,
+      allocatedPence: 3500,
+    });
+
+    const profile = await getClientProfile360(client.id, testDb);
+    expect(profile).not.toBeNull();
+    expect(profile?.ledger.runningBalancePence).toBe(0);
+    expect(profile?.longevityBilling).toEqual({
+      unpaidSessionsCount: 2,
+      unpaidTotalPence: 7000,
+      paidSessionsCount: 1,
+      paidTotalPence: 3500,
+      unpaidSessionIds: ['lon-s2', 'lon-s3'],
+      paidSessionIds: ['lon-s1'],
+    });
+
+    const byId = new Map(
+      (profile?.chronologicalLedger || []).map((tx) => [tx.id, tx])
+    );
+    expect(byId.get('lon-s1')?.longevityPayoutStatus).toBe('PAID');
+    expect(byId.get('lon-s2')?.longevityPayoutStatus).toBe('AWAITING_PAYOUT');
+    expect(byId.get('lon-s3')?.longevityPayoutStatus).toBe('AWAITING_PAYOUT');
+
+    const list = await getAllClientsWithLedgers(testDb);
+    const penny = list.find((c) => c.id === client.id);
+    expect(penny?.longevityBilling?.unpaidSessionsCount).toBe(2);
+    expect(penny?.longevityBilling?.unpaidTotalPence).toBe(7000);
   });
 });

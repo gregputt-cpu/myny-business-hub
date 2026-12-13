@@ -92,6 +92,7 @@ interface ClientDetailDrawerProps {
   refreshTrigger?: number;
   triageSituation?: ActionItem | null;
   onDismissSituation?: () => void;
+  onOpenPartnersWorkspace?: () => void;
 }
 
 export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
@@ -103,6 +104,7 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
   refreshTrigger,
   triageSituation,
   onDismissSituation,
+  onOpenPartnersWorkspace,
 }) => {
   const [activeTab, setActiveTab] = useState<'FINANCES' | 'SESSIONS' | 'SOAP_NOTES' | 'PARQ' | 'DRIVE'>(initialTab);
   const [profile, setProfile] = useState<ClientProfile360 | null>(null);
@@ -2538,66 +2540,182 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
           {/* TAB 1: FINANCES */}
           {activeTab === 'FINANCES' && ledger && (
             <div className="space-y-6">
-              {/* Prominent Balance Banner */}
-              <div className={`p-5 rounded-2xl border flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 ${
-                ledger.statusTone === 'CREDIT'
-                  ? 'bg-emerald-950/40 border-emerald-800/80'
-                  : ledger.statusTone === 'ARREARS'
-                  ? 'bg-red-950/40 border-red-800/80'
-                  : 'bg-slate-800/50 border-slate-700'
-              }`}>
-                <div>
-                  <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                    Running Client Balance
-                  </div>
-                  <div className={`text-3xl font-extrabold mt-0.5 tracking-tight ${
-                    ledger.statusTone === 'CREDIT'
-                      ? 'text-emerald-400'
-                      : ledger.statusTone === 'ARREARS'
-                      ? 'text-red-400'
-                      : 'text-slate-200'
-                  }`}>
-                    {ledger.balanceFormatted}
-                  </div>
-                  <div className={`text-sm font-semibold mt-1 ${
-                    ledger.statusTone === 'CREDIT'
-                      ? 'text-emerald-300'
-                      : ledger.statusTone === 'ARREARS'
-                      ? 'text-red-300'
-                      : 'text-slate-400'
-                  }`}>
-                    {ledger.derivedMetricText}
-                  </div>
-                </div>
-
-                <div className="flex items-center space-x-2">
-                  <button
-                    onClick={() => setIsCashModalOpen(true)}
-                    className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs rounded-xl shadow-lg shadow-emerald-950/60 flex items-center space-x-1.5 transition"
-                  >
-                    <Plus className="w-4 h-4" />
-                    <span>Record Cash Payment</span>
-                  </button>
-
-                  {ledger.runningBalancePence < 0 && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIsWriteOffOpen(!isWriteOffOpen);
-                        if (!isWriteOffOpen) {
-                          const abs = Math.abs(ledger.runningBalancePence);
-                          const odd = abs % 100 || abs;
-                          setWriteOffAmount((odd / 100).toFixed(2));
-                        }
-                      }}
-                      className="px-4 py-2.5 bg-violet-950/80 hover:bg-violet-900/80 text-violet-300 border border-violet-700/80 font-semibold text-xs rounded-xl shadow-lg flex items-center space-x-1.5 transition"
+              {/* Prominent Balance Banner (or Longevity Partner Billing Headline when personal balance is £0) */}
+              {(() => {
+                const longevity = profile?.longevityBilling || null;
+                if (longevity && ledger.runningBalancePence === 0) {
+                  const hasUnpaidLongevity = longevity.unpaidTotalPence > 0;
+                  return (
+                    <div
+                      className={`p-5 rounded-2xl border flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 ${
+                        hasUnpaidLongevity
+                          ? 'bg-amber-950/35 border-amber-700/80'
+                          : 'bg-emerald-950/30 border-emerald-800/70'
+                      }`}
                     >
-                      <SlidersHorizontal className="w-4 h-4" />
-                      <span>Write Off / Fee Adj.</span>
-                    </button>
-                  )}
-                </div>
-              </div>
+                      <div>
+                        <div className="text-xs font-semibold uppercase tracking-wider text-blue-300">
+                          Longevity Partner Billing
+                        </div>
+                        <div
+                          className={`text-3xl font-extrabold mt-0.5 tracking-tight ${
+                            hasUnpaidLongevity ? 'text-amber-400' : 'text-emerald-400'
+                          }`}
+                        >
+                          {hasUnpaidLongevity
+                            ? `-${formatPence(longevity.unpaidTotalPence)}`
+                            : '£0.00'}
+                        </div>
+                        <div
+                          className={`text-sm font-semibold mt-1 ${
+                            hasUnpaidLongevity ? 'text-amber-200' : 'text-emerald-300'
+                          }`}
+                        >
+                          {hasUnpaidLongevity
+                            ? `${longevity.unpaidSessionsCount} session${
+                                longevity.unpaidSessionsCount === 1 ? '' : 's'
+                              } awaiting Longevity payout · ${longevity.paidSessionsCount} paid (${formatPence(
+                                longevity.paidTotalPence
+                              )})`
+                            : `All Longevity sessions paid (${longevity.paidSessionsCount} paid · ${formatPence(
+                                longevity.paidTotalPence
+                              )})`}
+                        </div>
+                        <div className="text-[11px] text-slate-400 mt-1">
+                          Client personal balance: £0.00 (billed directly to Longevity Health)
+                        </div>
+                      </div>
+
+                      <div className="flex items-center flex-wrap gap-2">
+                        {onOpenPartnersWorkspace && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onClose();
+                              onOpenPartnersWorkspace();
+                            }}
+                            className="px-4 py-2.5 bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs rounded-xl shadow-lg shadow-blue-950/50 flex items-center space-x-1.5 transition"
+                          >
+                            <ExternalLink className="w-4 h-4" />
+                            <span>Open Longevity Payouts →</span>
+                          </button>
+                        )}
+                        <button
+                          onClick={() => setIsCashModalOpen(true)}
+                          className="px-3.5 py-2.5 bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-slate-700 font-semibold text-xs rounded-xl flex items-center space-x-1.5 transition"
+                        >
+                          <Plus className="w-4 h-4" />
+                          <span>Record Personal Cash</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                }
+
+                return (
+                  <>
+                    <div
+                      className={`p-5 rounded-2xl border flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 ${
+                        ledger.statusTone === 'CREDIT'
+                          ? 'bg-emerald-950/40 border-emerald-800/80'
+                          : ledger.statusTone === 'ARREARS'
+                          ? 'bg-red-950/40 border-red-800/80'
+                          : 'bg-slate-800/50 border-slate-700'
+                      }`}
+                    >
+                      <div>
+                        <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                          Running Client Balance
+                        </div>
+                        <div
+                          className={`text-3xl font-extrabold mt-0.5 tracking-tight ${
+                            ledger.statusTone === 'CREDIT'
+                              ? 'text-emerald-400'
+                              : ledger.statusTone === 'ARREARS'
+                              ? 'text-red-400'
+                              : 'text-slate-200'
+                          }`}
+                        >
+                          {ledger.balanceFormatted}
+                        </div>
+                        <div
+                          className={`text-sm font-semibold mt-1 ${
+                            ledger.statusTone === 'CREDIT'
+                              ? 'text-emerald-300'
+                              : ledger.statusTone === 'ARREARS'
+                              ? 'text-red-300'
+                              : 'text-slate-400'
+                          }`}
+                        >
+                          {ledger.derivedMetricText}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center space-x-2">
+                        <button
+                          onClick={() => setIsCashModalOpen(true)}
+                          className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs rounded-xl shadow-lg shadow-emerald-950/60 flex items-center space-x-1.5 transition"
+                        >
+                          <Plus className="w-4 h-4" />
+                          <span>Record Cash Payment</span>
+                        </button>
+
+                        {ledger.runningBalancePence < 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setIsWriteOffOpen(!isWriteOffOpen);
+                              if (!isWriteOffOpen) {
+                                const abs = Math.abs(ledger.runningBalancePence);
+                                const odd = abs % 100 || abs;
+                                setWriteOffAmount((odd / 100).toFixed(2));
+                              }
+                            }}
+                            className="px-4 py-2.5 bg-violet-950/80 hover:bg-violet-900/80 text-violet-300 border border-violet-700/80 font-semibold text-xs rounded-xl shadow-lg flex items-center space-x-1.5 transition"
+                          >
+                            <SlidersHorizontal className="w-4 h-4" />
+                            <span>Write Off / Fee Adj.</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {longevity && (
+                      <div className="p-4 rounded-2xl border border-blue-800/60 bg-blue-950/25 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div>
+                          <div className="text-[11px] font-bold uppercase tracking-wider text-blue-300">
+                            Longevity Partner Billing
+                          </div>
+                          <div className="text-xs text-slate-200 font-semibold mt-0.5">
+                            {longevity.unpaidSessionsCount > 0
+                              ? `${longevity.unpaidSessionsCount} awaiting Longevity payout (${formatPence(
+                                  longevity.unpaidTotalPence
+                                )}) · ${longevity.paidSessionsCount} paid (${formatPence(
+                                  longevity.paidTotalPence
+                                )})`
+                              : `All Longevity sessions paid (${longevity.paidSessionsCount} paid · ${formatPence(
+                                  longevity.paidTotalPence
+                                )})`}
+                          </div>
+                        </div>
+                        {onOpenPartnersWorkspace && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onClose();
+                              onOpenPartnersWorkspace();
+                            }}
+                            className="px-3.5 py-2 bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs rounded-xl flex items-center space-x-1.5 transition shrink-0"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                            <span>Open Longevity Payouts →</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
 
               {/* Inline Write-Off Panel in FINANCES tab */}
               {isWriteOffOpen && ledger.runningBalancePence < 0 && (
@@ -3331,7 +3449,17 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
                                       ? 'text-red-400 font-bold'
                                       : 'text-slate-300 font-bold'
                                   }`}>
-                                    {isHistorical ? (
+                                    {tx.categoryBadge === 'Longevity Partner' ? (
+                                      tx.longevityPayoutStatus === 'PAID' ? (
+                                        <span className="text-emerald-400 text-[11px] font-sans font-semibold">
+                                          Paid by Longevity ✓
+                                        </span>
+                                      ) : (
+                                        <span className="text-amber-400 text-[11px] font-sans font-semibold">
+                                          Awaiting Longevity
+                                        </span>
+                                      )
+                                    ) : isHistorical ? (
                                       <span className="text-slate-500 text-[11px] font-sans font-normal">
                                         Excluded (Pre-Live)
                                       </span>

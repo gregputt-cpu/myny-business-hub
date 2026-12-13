@@ -65,12 +65,14 @@ type KpiBubbleKey = 'ALL' | 'CREDIT' | 'SETTLED' | 'ARREARS';
 interface ClientsScreenProps {
   initialSubView?: 'DIRECTORY' | 'PARQ';
   onOpenClient360?: (clientId: string, tab?: 'FINANCES' | 'SESSIONS' | 'SOAP_NOTES' | 'PARQ' | 'DRIVE') => void;
+  onOpenPartnersWorkspace?: () => void;
   refreshTrigger?: number;
 }
 
 export const ClientsScreen: React.FC<ClientsScreenProps> = ({
   initialSubView = 'DIRECTORY',
   onOpenClient360,
+  onOpenPartnersWorkspace,
   refreshTrigger,
 }) => {
   const [clients, setClients] = useState<ClientWithLedger[]>([]);
@@ -753,37 +755,77 @@ export const ClientsScreen: React.FC<ClientsScreenProps> = ({
                     </div>
 
                     {/* Card Middle: Prominent Balance Pill */}
-                    <div className={`p-3 rounded-xl border flex items-center justify-between ${
-                      ledger.statusTone === 'CREDIT'
-                        ? 'bg-emerald-950/30 border-emerald-800/60'
-                        : ledger.statusTone === 'ARREARS'
-                        ? 'bg-red-950/30 border-red-800/60'
-                        : 'bg-slate-950 border-slate-800'
-                    }`}>
-                      <div>
-                        <div className="text-[10px] uppercase font-bold tracking-wider text-slate-400">
-                          Ledger Balance
+                    {client.longevityBilling && ledger.runningBalancePence === 0 ? (
+                      <div
+                        className={`p-3 rounded-xl border flex items-center justify-between gap-2 ${
+                          client.longevityBilling.unpaidTotalPence > 0
+                            ? 'bg-amber-950/30 border-amber-800/60'
+                            : 'bg-slate-950 border-slate-800'
+                        }`}
+                      >
+                        <div>
+                          <div className="text-[10px] uppercase font-bold tracking-wider text-blue-300">
+                            Longevity Billing
+                          </div>
+                          <div
+                            className={`text-xl font-extrabold tracking-tight ${
+                              client.longevityBilling.unpaidTotalPence > 0
+                                ? 'text-amber-400'
+                                : 'text-emerald-400'
+                            }`}
+                          >
+                            {client.longevityBilling.unpaidTotalPence > 0
+                              ? `-${formatPence(client.longevityBilling.unpaidTotalPence)}`
+                              : '£0.00'}
+                          </div>
                         </div>
-                        <div className={`text-xl font-extrabold tracking-tight ${
-                          ledger.statusTone === 'CREDIT'
-                            ? 'text-emerald-400'
-                            : ledger.statusTone === 'ARREARS'
-                            ? 'text-red-400'
-                            : 'text-slate-200'
-                        }`}>
-                          {ledger.balanceFormatted}
+                        <div
+                          className={`text-xs font-semibold text-right ${
+                            client.longevityBilling.unpaidTotalPence > 0
+                              ? 'text-amber-300'
+                              : 'text-emerald-300'
+                          }`}
+                        >
+                          {client.longevityBilling.unpaidTotalPence > 0
+                            ? `${client.longevityBilling.unpaidSessionsCount} session${
+                                client.longevityBilling.unpaidSessionsCount === 1 ? '' : 's'
+                              } awaiting Longevity`
+                            : `Longevity Settled (${client.longevityBilling.paidSessionsCount} paid)`}
                         </div>
                       </div>
-                      <div className={`text-xs font-semibold text-right ${
+                    ) : (
+                      <div className={`p-3 rounded-xl border flex items-center justify-between ${
                         ledger.statusTone === 'CREDIT'
-                          ? 'text-emerald-300'
+                          ? 'bg-emerald-950/30 border-emerald-800/60'
                           : ledger.statusTone === 'ARREARS'
-                          ? 'text-red-300'
-                          : 'text-slate-400'
+                          ? 'bg-red-950/30 border-red-800/60'
+                          : 'bg-slate-950 border-slate-800'
                       }`}>
-                        {ledger.derivedMetricText}
+                        <div>
+                          <div className="text-[10px] uppercase font-bold tracking-wider text-slate-400">
+                            Ledger Balance
+                          </div>
+                          <div className={`text-xl font-extrabold tracking-tight ${
+                            ledger.statusTone === 'CREDIT'
+                              ? 'text-emerald-400'
+                              : ledger.statusTone === 'ARREARS'
+                              ? 'text-red-400'
+                              : 'text-slate-200'
+                          }`}>
+                            {ledger.balanceFormatted}
+                          </div>
+                        </div>
+                        <div className={`text-xs font-semibold text-right ${
+                          ledger.statusTone === 'CREDIT'
+                            ? 'text-emerald-300'
+                            : ledger.statusTone === 'ARREARS'
+                            ? 'text-red-300'
+                            : 'text-slate-400'
+                        }`}>
+                          {ledger.derivedMetricText}
+                        </div>
                       </div>
-                    </div>
+                    )}
 
                     {/* Card Bottom: Action Buttons */}
                     <div className="pt-1 border-t border-slate-800/80 flex items-center justify-between text-xs">
@@ -833,6 +875,7 @@ export const ClientsScreen: React.FC<ClientsScreenProps> = ({
         }}
         refreshTrigger={refreshTrigger}
         onRefreshList={fetchClients}
+        onOpenPartnersWorkspace={onOpenPartnersWorkspace}
       />
 
       {/* Create New Client Modal */}

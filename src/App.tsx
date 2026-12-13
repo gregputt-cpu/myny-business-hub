@@ -1277,6 +1277,11 @@ export function App() {
             <ClientsScreen
               initialSubView={clientsSubView}
               onOpenClient360={openClient360}
+              onOpenPartnersWorkspace={() => {
+                setGlobalDrawerClientId(null);
+                setActiveScreen('FINANCES');
+                setMoneySubTab('PARTNERS');
+              }}
               refreshTrigger={clientsRefreshTrigger}
             />
           )}
@@ -2184,6 +2189,11 @@ export function App() {
           onRefreshList={() => {
             loadTodayData();
             setClientsRefreshTrigger((prev) => prev + 1);
+          }}
+          onOpenPartnersWorkspace={() => {
+            setGlobalDrawerClientId(null);
+            setActiveScreen('FINANCES');
+            setMoneySubTab('PARTNERS');
           }}
         />
       </Suspense>
