@@ -12,6 +12,7 @@ import { handleCloudflareSyncRoutes } from './routes/cloudflareSyncRoutes.js';
 import { handleGoogleCalendarRoutes } from './routes/googleCalendarRoutes.js';
 import { ensureLiveSyncSchema } from '../db/syncSchemaInit.js';
 import { autoArchivePreCutoffMonzoTransactions } from '../db/financeQueries.js';
+import { cleanupDuplicateUnmatchedMonzoSheetRows } from './sync/monzoSheetDirect.js';
 import { ensureBackgroundSyncStarted } from './sync/liveSyncScheduler.js';
 import { isPublicHostRequest, verifyAppRequestAuth } from './sync/manusClient.js';
 import { primeJsonBody, sendJson } from './utils.js';
@@ -36,6 +37,7 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
     if (!initialAutoArchiveRan && !process.env.VITEST) {
       initialAutoArchiveRan = true;
       await autoArchivePreCutoffMonzoTransactions().catch(() => {});
+      await cleanupDuplicateUnmatchedMonzoSheetRows().catch(() => {});
     }
     ensureBackgroundSyncStarted();
 

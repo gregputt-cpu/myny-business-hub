@@ -18,7 +18,7 @@ import {
   getValidGoogleAccessToken,
   isDirectGoogleCalendarConnected,
 } from './googleCalendarDirect.js';
-import { inArray } from 'drizzle-orm';
+import { and, eq, inArray, isNull, or } from 'drizzle-orm';
 
 export const MONZO_SHEET_KEYS = {
   SPREADSHEET_ID: 'monzo_sheet_spreadsheet_id',
@@ -46,6 +46,7 @@ export interface DirectMonzoSheetSummary {
   skippedPreCutoffCount: number;
   skippedNonIncomingCount: number;
   charityAutoMatchedCount: number;
+  cleanedDuplicatesCount?: number;
 }
 
 export interface DirectMonzoSheetStatus {
@@ -385,6 +386,555 @@ export function parseMonzoSheetRows(values: unknown[][]): {
   return { transactions, totalRowsScanned, skippedNonIncomingCount };
 }
 
+interface LegacyPaymentCandidate {
+  id: string;
+  clientId: string | null;
+  clientFullName: string;
+  clientAliases: string[];
+  amountPence: number;
+  monzoTransactionId: string | null;
+  bankTransactionId: string | null;
+  ymd: string;
+  hms: string | null;
+  notes: string | null;
+  isNumericLegacy: boolean;
+  isSyntheticHistorical: boolean;
+}
+
+interface ReconciledLookupIndex {
+  existingTxIds: Set<string>;
+  matchedBankByExactTs: Map<string, Array<{ id: string; transactionId: string; amountPence: number; matchedClientId: string | null }>>;
+  matchedBankByDateAmt: Map<string, Array<{ id: string; transactionId: string; transactionTime: string | null; amountPence: number; matchedClientId: string | null }>>;
+  reconciledPayByExactTs: Map<string, LegacyPaymentCandidate[]>;
+  legacyPayByDateAmt: Map<string, LegacyPaymentCandidate[]>;
+  legacySumUpByDate: Map<string, LegacyPaymentCandidate[]>;
+  partnerPayoutsByDateAmt: Map<string, number>;
+  consumedPaymentIds: Set<string>;
+}
+
+type AlreadyReconciledMatch =
+  | { kind: 'DUPLICATE_OF_BANK_TX'; existingBankTxId: string }
+  | { kind: 'ALREADY_IN_PAYMENTS'; paymentId: string | null; clientId: string | null; note: string };
+
+function extractIsoHms(isoOrDate: string | null | undefined): string | null {
+  if (!isoOrDate) return null;
+  const m = String(isoOrDate).match(/T(\d{2}:\d{2}:\d{2})/);
+  if (!m?.[1]) return null;
+  if (m[1] === '12:00:00' || m[1] === '00:00:00') return null;
+  return m[1];
+}
+
+function normalizeTokenText(s: string | null | undefined): string {
+  return String(s || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9 ]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function clientMatchesBankText(
+  clientFullName: string,
+  clientAliases: string[],
+  payerName: string,
+  description: string | null
+): boolean {
+  const haystack = `${normalizeTokenText(payerName)} ${normalizeTokenText(description)}`.trim();
+  if (!haystack) return false;
+
+  for (const alias of clientAliases) {
+    const normAlias = normalizeTokenText(alias);
+    if (normAlias.length >= 3 && haystack.includes(normAlias)) {
+      return true;
+    }
+  }
+
+  const nameTokens = normalizeTokenText(clientFullName)
+    .split(' ')
+    .filter((t) => t.length >= 3);
+  if (nameTokens.length === 0) return false;
+
+  const surname = nameTokens[nameTokens.length - 1];
+  if (surname.length >= 4 && haystack.includes(surname)) {
+    return true;
+  }
+  return nameTokens.some((tok) => tok.length >= 4 && haystack.includes(tok));
+}
+
+function secondsDiffBetweenHms(a: string | null, b: string | null): number | null {
+  if (!a || !b) return null;
+  const pa = a.split(':').map(Number);
+  const pb = b.split(':').map(Number);
+  if (pa.length < 2 || pb.length < 2 || pa.some(Number.isNaN) || pb.some(Number.isNaN)) {
+    return null;
+  }
+  const secA = pa[0] * 3600 + pa[1] * 60 + (pa[2] || 0);
+  const secB = pb[0] * 3600 + pb[1] * 60 + (pb[2] || 0);
+  return Math.abs(secA - secB);
+}
+
+async function buildReconciledLookupIndex(
+  database: typeof db,
+  excludeBankTxIds?: Set<string>
+): Promise<ReconciledLookupIndex> {
+  const [bankRows, payRows, clientRows] = await Promise.all([
+    database.select().from(schema.bankTransactions),
+    database.select().from(schema.payments),
+    database
+      .select({
+        id: schema.clients.id,
+        fullName: schema.clients.fullName,
+        monzoPayeeAliases: schema.clients.monzoPayeeAliases,
+      })
+      .from(schema.clients),
+  ]);
+
+  let partnerRows: Array<{ payoutDate: string; payoutAmountPence: number }> = [];
+  try {
+    partnerRows = await database
+      .select({
+        payoutDate: schema.partnerPayoutAllocations.payoutDate,
+        payoutAmountPence: schema.partnerPayoutAllocations.payoutAmountPence,
+      })
+      .from(schema.partnerPayoutAllocations);
+  } catch {
+    // Graceful fallback if partner_payout_allocations is absent in lightweight DBs
+  }
+
+  const clientMetaById = new Map<string, { fullName: string; aliases: string[] }>();
+  for (const c of clientRows) {
+    clientMetaById.set(c.id, {
+      fullName: c.fullName || '',
+      aliases: Array.isArray(c.monzoPayeeAliases) ? c.monzoPayeeAliases : [],
+    });
+  }
+
+  const existingTxIds = new Set<string>();
+  const matchedBankByExactTs = new Map<
+    string,
+    Array<{ id: string; transactionId: string; amountPence: number; matchedClientId: string | null }>
+  >();
+  const matchedBankByDateAmt = new Map<
+    string,
+    Array<{
+      id: string;
+      transactionId: string;
+      transactionTime: string | null;
+      amountPence: number;
+      matchedClientId: string | null;
+    }>
+  >();
+
+  for (const r of bankRows) {
+    if (excludeBankTxIds?.has(r.id)) continue;
+    if (r.transactionId) existingTxIds.add(r.transactionId);
+    if (r.matchStatus === 'UNMATCHED') continue;
+
+    if (r.transactionDate && r.transactionTime) {
+      const tsKey = `${r.transactionDate}|${r.transactionTime}`;
+      const list = matchedBankByExactTs.get(tsKey) || [];
+      list.push({
+        id: r.id,
+        transactionId: r.transactionId,
+        amountPence: r.amountPence,
+        matchedClientId: r.matchedClientId,
+      });
+      matchedBankByExactTs.set(tsKey, list);
+    }
+
+    if (r.transactionDate) {
+      const daKey = `${r.transactionDate}|${r.amountPence}`;
+      const list = matchedBankByDateAmt.get(daKey) || [];
+      list.push({
+        id: r.id,
+        transactionId: r.transactionId,
+        transactionTime: r.transactionTime,
+        amountPence: r.amountPence,
+        matchedClientId: r.matchedClientId,
+      });
+      matchedBankByDateAmt.set(daKey, list);
+    }
+  }
+
+  const reconciledPayByExactTs = new Map<string, LegacyPaymentCandidate[]>();
+  const legacyPayByDateAmt = new Map<string, LegacyPaymentCandidate[]>();
+  const legacySumUpByDate = new Map<string, LegacyPaymentCandidate[]>();
+
+  for (const p of payRows) {
+    if (p.monzoTransactionId && !(p.clientId === null && p.allocationCategory === 'UNASSIGNED')) {
+      existingTxIds.add(p.monzoTransactionId);
+    }
+
+    // Only already-reconciled MONZO_TRANSFER payments can account for a bank sheet transfer
+    if (p.method !== 'MONZO_TRANSFER') continue;
+    if (p.clientId === null && p.allocationCategory === 'UNASSIGNED') continue;
+    if (p.monzoTransactionId && p.monzoTransactionId.startsWith('tx_')) {
+      // Already linked to a canonical Monzo tx_... ID — still index its exact timestamp for splits
+      const ymd = String(p.paidAt || '').slice(0, 10);
+      const hms = extractIsoHms(p.paidAt);
+      if (ymd && hms) {
+        const meta = p.clientId ? clientMetaById.get(p.clientId) : undefined;
+        const cand: LegacyPaymentCandidate = {
+          id: p.id,
+          clientId: p.clientId,
+          clientFullName: meta?.fullName || '',
+          clientAliases: meta?.aliases || [],
+          amountPence: p.amountPence,
+          monzoTransactionId: p.monzoTransactionId,
+          bankTransactionId: p.bankTransactionId,
+          ymd,
+          hms,
+          notes: p.notes,
+          isNumericLegacy: false,
+          isSyntheticHistorical: false,
+        };
+        const tsKey = `${ymd}|${hms}`;
+        const list = reconciledPayByExactTs.get(tsKey) || [];
+        list.push(cand);
+        reconciledPayByExactTs.set(tsKey, list);
+      }
+      continue;
+    }
+
+    const ymd = String(p.paidAt || '').slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(ymd)) continue;
+    const hms = extractIsoHms(p.paidAt);
+    const meta = p.clientId ? clientMetaById.get(p.clientId) : undefined;
+    const isNumericLegacy = Boolean(p.monzoTransactionId && /^\d+$/.test(p.monzoTransactionId));
+    const isSyntheticHistorical = Boolean(
+      p.notes && p.notes.toLowerCase().startsWith('historical class settlement')
+    );
+
+    const cand: LegacyPaymentCandidate = {
+      id: p.id,
+      clientId: p.clientId,
+      clientFullName: meta?.fullName || '',
+      clientAliases: meta?.aliases || [],
+      amountPence: p.amountPence,
+      monzoTransactionId: p.monzoTransactionId,
+      bankTransactionId: p.bankTransactionId,
+      ymd,
+      hms,
+      notes: p.notes,
+      isNumericLegacy,
+      isSyntheticHistorical,
+    };
+
+    if (hms) {
+      const tsKey = `${ymd}|${hms}`;
+      const list = reconciledPayByExactTs.get(tsKey) || [];
+      list.push(cand);
+      reconciledPayByExactTs.set(tsKey, list);
+    }
+
+    if (!isSyntheticHistorical) {
+      const daKey = `${ymd}|${p.amountPence}`;
+      const list = legacyPayByDateAmt.get(daKey) || [];
+      list.push(cand);
+      legacyPayByDateAmt.set(daKey, list);
+
+      if (isNumericLegacy || (p.notes && p.notes.toLowerCase().includes('sumup'))) {
+        const sList = legacySumUpByDate.get(ymd) || [];
+        sList.push(cand);
+        legacySumUpByDate.set(ymd, sList);
+      }
+    }
+  }
+
+  // Deduplicate partner payouts per (date, amount)
+  const partnerPayoutsByDateAmt = new Map<string, number>();
+  const uniquePartnerKeys = new Set<string>();
+  for (const pr of partnerRows) {
+    if (!pr.payoutDate || pr.payoutAmountPence <= 0) continue;
+    const key = `${pr.payoutDate}|${pr.payoutAmountPence}`;
+    if (!uniquePartnerKeys.has(key)) {
+      uniquePartnerKeys.add(key);
+      partnerPayoutsByDateAmt.set(key, 1);
+    }
+  }
+
+  return {
+    existingTxIds,
+    matchedBankByExactTs,
+    matchedBankByDateAmt,
+    reconciledPayByExactTs,
+    legacyPayByDateAmt,
+    legacySumUpByDate,
+    partnerPayoutsByDateAmt,
+    consumedPaymentIds: new Set<string>(),
+  };
+}
+
+function matchAlreadyReconciledTransaction(
+  tx: {
+    transactionId: string;
+    transactionDate: string;
+    transactionTime: string | null;
+    payerName: string;
+    amountPence: number;
+    description: string | null;
+  },
+  index: ReconciledLookupIndex
+): AlreadyReconciledMatch | null {
+  // Rule 1: Existing MATCHED/IGNORED bank_transactions row with exact same (date, HH:MM:SS)
+  // Handles both identical amounts AND split transactions (e.g. £16 split into £8 + £8 at exact second)
+  if (tx.transactionTime) {
+    const exactBankMatches = index.matchedBankByExactTs.get(
+      `${tx.transactionDate}|${tx.transactionTime}`
+    );
+    if (exactBankMatches && exactBankMatches.length > 0) {
+      const hit = exactBankMatches.find(
+        (b) =>
+          b.amountPence === tx.amountPence ||
+          b.amountPence <= tx.amountPence ||
+          Math.abs(b.amountPence - tx.amountPence) <= 500
+      );
+      if (hit) {
+        return { kind: 'DUPLICATE_OF_BANK_TX', existingBankTxId: hit.id };
+      }
+    }
+
+    // BST/UTC ±1 hour tolerance for exact same MM:SS and exact same amount
+    const sameDayAmtBank = index.matchedBankByDateAmt.get(
+      `${tx.transactionDate}|${tx.amountPence}`
+    );
+    if (sameDayAmtBank && sameDayAmtBank.length > 0) {
+      const bstHit = sameDayAmtBank.find((b) => {
+        const diff = secondsDiffBetweenHms(tx.transactionTime, b.transactionTime);
+        return diff === 0 || diff === 3600;
+      });
+      if (bstHit) {
+        return { kind: 'DUPLICATE_OF_BANK_TX', existingBankTxId: bstHit.id };
+      }
+    }
+
+    // Rule 2: Existing reconciled payment with exact same (date, HH:MM:SS) (catches split receipts)
+    const exactPayMatches = index.reconciledPayByExactTs.get(
+      `${tx.transactionDate}|${tx.transactionTime}`
+    );
+    if (exactPayMatches && exactPayMatches.length > 0) {
+      const hit = exactPayMatches.find(
+        (p) =>
+          p.amountPence === tx.amountPence ||
+          p.amountPence <= tx.amountPence ||
+          Math.abs(p.amountPence - tx.amountPence) <= 500
+      );
+      if (hit) {
+        return {
+          kind: 'ALREADY_IN_PAYMENTS',
+          paymentId: hit.id,
+          clientId: hit.clientId,
+          note: hit.monzoTransactionId
+            ? `Linked to existing reconciled payment #${hit.monzoTransactionId}`
+            : 'Linked to existing reconciled payment',
+        };
+      }
+    }
+  }
+
+  // Rule 3: Legacy Manus getPayments / Cloudflare / manual MONZO_TRANSFER payment on exact (date, amountPence)
+  const sameDateAmtPays = index.legacyPayByDateAmt.get(
+    `${tx.transactionDate}|${tx.amountPence}`
+  );
+  if (sameDateAmtPays && sameDateAmtPays.length > 0) {
+    const available = sameDateAmtPays.filter((p) => !index.consumedPaymentIds.has(p.id));
+    if (available.length > 0) {
+      // First prefer a payment whose client name or alias matches the Monzo payer/description
+      const nameMatched = available.find((p) =>
+        clientMatchesBankText(p.clientFullName, p.clientAliases, tx.payerName, tx.description)
+      );
+      if (nameMatched) {
+        index.consumedPaymentIds.add(nameMatched.id);
+        return {
+          kind: 'ALREADY_IN_PAYMENTS',
+          paymentId: nameMatched.id,
+          clientId: nameMatched.clientId,
+          note: nameMatched.monzoTransactionId
+            ? `Linked to existing reconciled payment #${nameMatched.monzoTransactionId}`
+            : 'Linked to existing reconciled payment',
+        };
+      }
+
+      // Otherwise allow 1-to-1 match ONLY for numeric Manus receipt IDs (never null/cf_ without name match)
+      const numericFallback = available.find((p) => p.isNumericLegacy);
+      if (numericFallback) {
+        index.consumedPaymentIds.add(numericFallback.id);
+        return {
+          kind: 'ALREADY_IN_PAYMENTS',
+          paymentId: numericFallback.id,
+          clientId: numericFallback.clientId,
+          note: `Linked to existing reconciled payment #${numericFallback.monzoTransactionId}`,
+        };
+      }
+    }
+  }
+
+  // Rule 4: Legacy SumUp gross-vs-net receipt match (e.g. £24.58 net Monzo payout vs £25.00 settled payment)
+  if (tx.payerName.toLowerCase().includes('sumup')) {
+    const sumUpCandidates = index.legacySumUpByDate.get(tx.transactionDate) || [];
+    const netFormatted = `£${(tx.amountPence / 100).toFixed(2)}`;
+    const sumUpHit = sumUpCandidates.find((p) => {
+      if (index.consumedPaymentIds.has(p.id)) return false;
+      const notesLower = (p.notes || '').toLowerCase();
+      if (notesLower.includes(netFormatted.toLowerCase())) return true;
+      if (
+        notesLower.includes('sumup') &&
+        p.amountPence > tx.amountPence &&
+        p.amountPence - tx.amountPence <= 500
+      ) {
+        return true;
+      }
+      return false;
+    });
+    if (sumUpHit) {
+      index.consumedPaymentIds.add(sumUpHit.id);
+      return {
+        kind: 'ALREADY_IN_PAYMENTS',
+        paymentId: sumUpHit.id,
+        clientId: sumUpHit.clientId,
+        note: sumUpHit.monzoTransactionId
+          ? `Linked to existing SumUp receipt #${sumUpHit.monzoTransactionId}`
+          : 'Linked to existing SumUp payment',
+      };
+    }
+  }
+
+  // Rule 5: Partner company payout allocations (e.g. Longevity)
+  const partnerKey = `${tx.transactionDate}|${tx.amountPence}`;
+  const partnerRemaining = index.partnerPayoutsByDateAmt.get(partnerKey) || 0;
+  if (partnerRemaining > 0) {
+    index.partnerPayoutsByDateAmt.set(partnerKey, partnerRemaining - 1);
+    return {
+      kind: 'ALREADY_IN_PAYMENTS',
+      paymentId: null,
+      clientId: null,
+      note: 'Linked to existing Partner Company payout',
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Idempotently cleans up any UNMATCHED bank_transactions (and their UNASSIGNED mirror payments)
+ * that duplicate an already-reconciled legacy Manus payment, SumUp net/gross payment, split payment,
+ * or existing matched bank transaction — while strictly respecting explicit local UNMATCHED overrides.
+ */
+export async function cleanupDuplicateUnmatchedMonzoSheetRows(
+  database: typeof db = db
+): Promise<{ cleanedCount: number; deletedBankTxCount: number; linkedBankTxCount: number }> {
+  if (database === db) {
+    await ensureLiveSyncSchema();
+  }
+
+  let unmatchedBankRows: Array<typeof schema.bankTransactions.$inferSelect> = [];
+  try {
+    unmatchedBankRows = await database
+      .select()
+      .from(schema.bankTransactions)
+      .where(
+        and(
+          eq(schema.bankTransactions.matchStatus, 'UNMATCHED'),
+          isNull(schema.bankTransactions.matchedClientId)
+        )
+      );
+  } catch {
+    return { cleanedCount: 0, deletedBankTxCount: 0, linkedBankTxCount: 0 };
+  }
+
+  if (unmatchedBankRows.length === 0) {
+    return { cleanedCount: 0, deletedBankTxCount: 0, linkedBankTxCount: 0 };
+  }
+
+  const [monzoOverrides, index] = await Promise.all([
+    readMonzoTxOverrides(database),
+    buildReconciledLookupIndex(
+      database,
+      new Set(unmatchedBankRows.map((r) => r.id))
+    ),
+  ]);
+
+  let deletedBankTxCount = 0;
+  let linkedBankTxCount = 0;
+
+  for (const btx of unmatchedBankRows) {
+    // Respect explicit user deletions/unmatches
+    const override = monzoOverrides[btx.transactionId];
+    if (override?.action === 'UNMATCHED') {
+      continue;
+    }
+
+    const match = matchAlreadyReconciledTransaction(
+      {
+        transactionId: btx.transactionId,
+        transactionDate: btx.transactionDate,
+        transactionTime: btx.transactionTime,
+        payerName: btx.payerName,
+        amountPence: btx.amountPence,
+        description: btx.description,
+      },
+      index
+    );
+
+    if (!match) continue;
+
+    // Delete any unallocated mirror row in payments for this duplicate bank transaction
+    try {
+      await database
+        .delete(schema.payments)
+        .where(
+          and(
+            isNull(schema.payments.clientId),
+            eq(schema.payments.allocationCategory, 'UNASSIGNED'),
+            isNull(schema.payments.reconciledAt),
+            or(
+              eq(schema.payments.bankTransactionId, btx.id),
+              eq(schema.payments.monzoTransactionId, btx.transactionId)
+            )
+          )
+        );
+    } catch {
+      // Ignore if payment deletion fails on partial schema
+    }
+
+    if (match.kind === 'DUPLICATE_OF_BANK_TX') {
+      await database
+        .delete(schema.bankTransactions)
+        .where(eq(schema.bankTransactions.id, btx.id));
+      deletedBankTxCount++;
+    } else {
+      await database
+        .update(schema.bankTransactions)
+        .set({
+          matchStatus: 'MATCHED',
+          matchedClientId: match.clientId,
+          notes: match.note,
+        })
+        .where(eq(schema.bankTransactions.id, btx.id));
+
+      if (match.paymentId) {
+        await database
+          .update(schema.payments)
+          .set({ bankTransactionId: btx.id })
+          .where(
+            and(
+              eq(schema.payments.id, match.paymentId),
+              isNull(schema.payments.bankTransactionId)
+            )
+          )
+          .catch(() => {});
+      }
+      linkedBankTxCount++;
+    }
+  }
+
+  const cleanedCount = deletedBankTxCount + linkedBankTxCount;
+  if (cleanedCount > 0) {
+    await setSyncStateValue(SYNC_KEYS.DATA_VERSION, String(Date.now()), database).catch(() => {});
+  }
+
+  return { cleanedCount, deletedBankTxCount, linkedBankTxCount };
+}
+
 /**
  * Pulls live Monzo Business transactions directly from Google Sheets API v4
  * using the connected Google OAuth credentials (no Manus dependency).
@@ -486,33 +1036,11 @@ export async function syncMonzoFromGoogleSheet(options?: {
       const values: unknown[][] = Array.isArray(json?.values) ? json.values : [];
       const parsed = parseMonzoSheetRows(values);
 
-      const [cutoffDate, monzoOverrides, existingBankRows, existingPayRows] = await Promise.all([
+      const [cutoffDate, monzoOverrides, index] = await Promise.all([
         includePreCutoff ? Promise.resolve('') : getMonzoArchiveCutoffDate(database),
         readMonzoTxOverrides(database),
-        database
-          .select({
-            transactionId: schema.bankTransactions.transactionId,
-            transactionDate: schema.bankTransactions.transactionDate,
-            transactionTime: schema.bankTransactions.transactionTime,
-            amountPence: schema.bankTransactions.amountPence,
-          })
-          .from(schema.bankTransactions),
-        database
-          .select({ monzoTransactionId: schema.payments.monzoTransactionId })
-          .from(schema.payments),
+        buildReconciledLookupIndex(database),
       ]);
-
-      const existingTxIds = new Set<string>();
-      const existingFingerprints = new Set<string>();
-      for (const r of existingBankRows) {
-        if (r.transactionId) existingTxIds.add(r.transactionId);
-        if (r.transactionDate && r.transactionTime) {
-          existingFingerprints.add(`${r.transactionDate}|${r.transactionTime}|${r.amountPence}`);
-        }
-      }
-      for (const p of existingPayRows) {
-        if (p.monzoTransactionId) existingTxIds.add(p.monzoTransactionId);
-      }
 
       let insertedCount = 0;
       let skippedExistingCount = 0;
@@ -521,17 +1049,36 @@ export async function syncMonzoFromGoogleSheet(options?: {
       const toInsert: Array<typeof schema.bankTransactions.$inferInsert> = [];
 
       for (const tx of parsed.transactions) {
-        if (existingTxIds.has(tx.transactionId)) {
+        if (index.existingTxIds.has(tx.transactionId)) {
           skippedExistingCount++;
           continue;
         }
-        if (
-          tx.transactionTime &&
-          existingFingerprints.has(`${tx.transactionDate}|${tx.transactionTime}|${tx.amountPence}`)
-        ) {
+
+        const alreadyReconciled = matchAlreadyReconciledTransaction(tx, index);
+        if (alreadyReconciled) {
           skippedExistingCount++;
+          if (alreadyReconciled.kind === 'ALREADY_IN_PAYMENTS') {
+            // Record canonical tx_... row in bank_transactions as ALREADY MATCHED so future syncs hit O(1)
+            toInsert.push({
+              id: crypto.randomUUID(),
+              transactionId: tx.transactionId,
+              transactionDate: tx.transactionDate,
+              transactionTime: tx.transactionTime,
+              payerName: tx.payerName,
+              amountPence: tx.amountPence,
+              currency: tx.currency,
+              description: tx.description,
+              category: tx.category,
+              matchStatus: 'MATCHED',
+              matchedClientId: alreadyReconciled.clientId,
+              notes: alreadyReconciled.note,
+              createdAt: nowIso,
+            });
+            index.existingTxIds.add(tx.transactionId);
+          }
           continue;
         }
+
         if (cutoffDate && tx.transactionDate <= cutoffDate) {
           skippedPreCutoffCount++;
           continue;
@@ -566,17 +1113,22 @@ export async function syncMonzoFromGoogleSheet(options?: {
           createdAt: nowIso,
         });
 
-        existingTxIds.add(tx.transactionId);
-        if (tx.transactionTime) {
-          existingFingerprints.add(`${tx.transactionDate}|${tx.transactionTime}|${tx.amountPence}`);
+        index.existingTxIds.add(tx.transactionId);
+        if (matchStatus === 'UNMATCHED') {
+          insertedCount++;
         }
       }
 
       for (let i = 0; i < toInsert.length; i += 100) {
         const chunk = toInsert.slice(i, i + 100);
         await database.insert(schema.bankTransactions).values(chunk).onConflictDoNothing();
-        insertedCount += chunk.length;
       }
+
+      const cleanupRes = await cleanupDuplicateUnmatchedMonzoSheetRows(database).catch(() => ({
+        cleanedCount: 0,
+        deletedBankTxCount: 0,
+        linkedBankTxCount: 0,
+      }));
 
       let charityAutoMatchedCount = 0;
       if (insertedCount > 0) {
@@ -599,6 +1151,7 @@ export async function syncMonzoFromGoogleSheet(options?: {
         skippedPreCutoffCount,
         skippedNonIncomingCount: parsed.skippedNonIncomingCount,
         charityAutoMatchedCount,
+        cleanedDuplicatesCount: cleanupRes.cleanedCount,
       };
 
       await setSyncStateValue(MONZO_SHEET_KEYS.LAST_SYNC_AT, nowIso, database);

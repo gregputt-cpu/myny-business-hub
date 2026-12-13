@@ -9,6 +9,7 @@ import {
 } from '../db/syncSchemaInit.js';
 import { GCAL_KEYS } from '../server/sync/googleCalendarDirect.js';
 import {
+  cleanupDuplicateUnmatchedMonzoSheetRows,
   extractSpreadsheetId,
   getDirectMonzoSheetStatus,
   MONZO_SHEET_KEYS,
@@ -16,6 +17,7 @@ import {
   saveMonzoSheetConfig,
   syncMonzoFromGoogleSheet,
 } from '../server/sync/monzoSheetDirect.js';
+import { recordMonzoTxOverride } from '../db/financeQueries.js';
 
 function makeJsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -360,5 +362,233 @@ describe('Direct Monzo Google Sheet Sync', () => {
     expect(status.needsSheetsScope).toBe(true);
     expect(status.needsReconnect).toBe(true);
     expect(status.connected).toBe(false);
+  });
+
+  it('deduplicates and cleans up legacy numeric-ID Manus PT payments, SumUp net/gross receipts, and split timestamps without touching genuine unmatched or manually deleted transfers', async () => {
+    await testDb.insert(schema.clients).values([
+      { id: 'c_linda', fullName: 'Linda Sprague', ptRatePence: 6000 },
+      { id: 'c_sarah', fullName: 'Sarah Coyle', ptRatePence: 5000 },
+      { id: 'c_janet', fullName: 'Janet', ptRatePence: 2500 },
+      { id: 'c_lisa', fullName: 'Lisa Williams', ptRatePence: 3000 },
+      { id: 'c_nathalie', fullName: 'Nathalie Scott', ptRatePence: 3000 },
+    ]);
+
+    // Existing already-reconciled legacy Manus payments (NO bank_transactions rows for 1530001/1530004/690001)
+    await testDb.insert(schema.payments).values([
+      {
+        id: 'pay_linda_legacy',
+        clientId: 'c_linda',
+        amountPence: 12000,
+        method: 'MONZO_TRANSFER',
+        allocationCategory: 'PT_CREDIT_OR_SESSION',
+        monzoTransactionId: '1530001',
+        paidAt: '2026-11-01T12:00:00Z',
+        notes: 'Imported Monzo receipt #1530001',
+      },
+      {
+        id: 'pay_sarah_legacy',
+        clientId: 'c_sarah',
+        amountPence: 12000,
+        method: 'MONZO_TRANSFER',
+        allocationCategory: 'PT_CREDIT_OR_SESSION',
+        monzoTransactionId: '1530004',
+        paidAt: '2026-11-01T12:00:00Z',
+        notes: 'Imported Monzo receipt #1530004',
+      },
+      {
+        id: 'pay_janet_sumup',
+        clientId: 'c_janet',
+        amountPence: 2500,
+        method: 'MONZO_TRANSFER',
+        allocationCategory: 'PT_CREDIT_OR_SESSION',
+        monzoTransactionId: '690001',
+        paidAt: '2026-09-01T12:00:00Z',
+        notes: 'Imported SumUp receipt #690001; actual net receipt £24.58, SumUp fee adjustment £0.42.',
+      },
+      {
+        id: 'pay_lisa_split',
+        clientId: 'c_lisa',
+        amountPence: 800,
+        method: 'MONZO_TRANSFER',
+        allocationCategory: 'HISTORICAL_ARCHIVE',
+        monzoTransactionId: '1380001',
+        paidAt: '2026-10-10T07:57:37Z',
+        notes: 'Class Transfer · Lise',
+      },
+      // Canonical tx_... reconciled £8 class payment on Dec 13 must NOT swallow a second client's £8 on Dec 13
+      {
+        id: 'pay_dec13_first',
+        clientId: 'c_nathalie',
+        amountPence: 800,
+        method: 'MONZO_TRANSFER',
+        allocationCategory: 'SINGLE_CLASS',
+        monzoTransactionId: 'tx_dec13_first',
+        paidAt: '2026-12-13T09:30:03Z',
+        notes: 'Weybridge Park Classes',
+      },
+    ]);
+
+    // Simulate duplicate UNMATCHED rows inserted by the earlier sheet scan + 1 genuine unmatched + 1 manually deleted override
+    await testDb.insert(schema.bankTransactions).values([
+      {
+        id: 'bt_dup_linda',
+        transactionId: 'tx_dup_linda',
+        transactionDate: '2026-11-01',
+        transactionTime: '08:10:00',
+        payerName: 'L Sprague',
+        amountPence: 12000,
+        description: 'SPRAGUE',
+        matchStatus: 'UNMATCHED',
+      },
+      {
+        id: 'bt_dup_sarah',
+        transactionId: 'tx_dup_sarah',
+        transactionDate: '2026-11-01',
+        transactionTime: '09:15:00',
+        payerName: 'COYLE SA',
+        amountPence: 12000,
+        description: 'Greg PT',
+        matchStatus: 'UNMATCHED',
+      },
+      {
+        id: 'bt_dup_sumup',
+        transactionId: 'tx_dup_sumup',
+        transactionDate: '2026-09-01',
+        transactionTime: '13:11:31',
+        payerName: 'SumUp Payments Account',
+        amountPence: 2458,
+        description: 'ME4 PID1348093',
+        matchStatus: 'UNMATCHED',
+      },
+      {
+        id: 'bt_dup_split',
+        transactionId: 'tx_dup_split',
+        transactionDate: '2026-10-10',
+        transactionTime: '07:57:37',
+        payerName: 'WILLIAMS',
+        amountPence: 1600,
+        description: 'Lise',
+        matchStatus: 'UNMATCHED',
+      },
+      {
+        id: 'bt_genuine_new_class',
+        transactionId: 'tx_dec13_second',
+        transactionDate: '2026-12-13',
+        transactionTime: '10:05:12',
+        payerName: 'Roberts M E',
+        amountPence: 800,
+        description: 'Monzo-DSTPC',
+        matchStatus: 'UNMATCHED',
+      },
+      {
+        id: 'bt_manual_override_unmatched',
+        transactionId: 'tx_manual_unmatch',
+        transactionDate: '2026-11-01',
+        transactionTime: '11:00:00',
+        payerName: 'COYLE SA',
+        amountPence: 12000,
+        description: 'Manually unmatched by admin',
+        matchStatus: 'UNMATCHED',
+      },
+    ]);
+
+    // Mirror UNASSIGNED payments for those duplicate UNMATCHED rows
+    await testDb.insert(schema.payments).values([
+      {
+        id: 'pay_unassigned_linda',
+        clientId: null,
+        amountPence: 12000,
+        method: 'MONZO_TRANSFER',
+        allocationCategory: 'UNASSIGNED',
+        monzoTransactionId: 'tx_dup_linda',
+        bankTransactionId: 'bt_dup_linda',
+        paidAt: '2026-11-01T08:10:00Z',
+      },
+      {
+        id: 'pay_unassigned_sumup',
+        clientId: null,
+        amountPence: 2458,
+        method: 'MONZO_TRANSFER',
+        allocationCategory: 'UNASSIGNED',
+        monzoTransactionId: 'tx_dup_sumup',
+        bankTransactionId: 'bt_dup_sumup',
+        paidAt: '2026-09-01T13:11:31Z',
+      },
+      {
+        id: 'pay_unassigned_genuine',
+        clientId: null,
+        amountPence: 800,
+        method: 'MONZO_TRANSFER',
+        allocationCategory: 'UNASSIGNED',
+        monzoTransactionId: 'tx_dec13_second',
+        bankTransactionId: 'bt_genuine_new_class',
+        paidAt: '2026-12-13T10:05:12Z',
+      },
+    ]);
+
+    await recordMonzoTxOverride(
+      {
+        monzoTransactionId: 'tx_manual_unmatch',
+        override: {
+          action: 'UNMATCHED',
+          clientId: null,
+          paymentId: null,
+          updatedAt: new Date().toISOString(),
+        },
+      },
+      testDb as any
+    );
+
+    const cleanup = await cleanupDuplicateUnmatchedMonzoSheetRows(testDb as any);
+    expect(cleanup.cleanedCount).toBe(4);
+    expect(cleanup.linkedBankTxCount).toBe(4);
+
+    // Duplicate UNASSIGNED mirror payments were removed; genuine one survived
+    const remainingUnassigned = await testDb
+      .select()
+      .from(schema.payments)
+      .where(eq(schema.payments.allocationCategory, 'UNASSIGNED'));
+    expect(remainingUnassigned.map((p) => p.monzoTransactionId)).toEqual(['tx_dec13_second']);
+
+    // Linda & Sarah got linked to their exact respective clients on the same day!
+    const [btLinda] = await testDb
+      .select()
+      .from(schema.bankTransactions)
+      .where(eq(schema.bankTransactions.id, 'bt_dup_linda'));
+    const [btSarah] = await testDb
+      .select()
+      .from(schema.bankTransactions)
+      .where(eq(schema.bankTransactions.id, 'bt_dup_sarah'));
+    const [btSumUp] = await testDb
+      .select()
+      .from(schema.bankTransactions)
+      .where(eq(schema.bankTransactions.id, 'bt_dup_sumup'));
+    const [btSplit] = await testDb
+      .select()
+      .from(schema.bankTransactions)
+      .where(eq(schema.bankTransactions.id, 'bt_dup_split'));
+    const [btGenuine] = await testDb
+      .select()
+      .from(schema.bankTransactions)
+      .where(eq(schema.bankTransactions.id, 'bt_genuine_new_class'));
+    const [btOverride] = await testDb
+      .select()
+      .from(schema.bankTransactions)
+      .where(eq(schema.bankTransactions.id, 'bt_manual_override_unmatched'));
+
+    expect(btLinda.matchStatus).toBe('MATCHED');
+    expect(btLinda.matchedClientId).toBe('c_linda');
+    expect(btSarah.matchStatus).toBe('MATCHED');
+    expect(btSarah.matchedClientId).toBe('c_sarah');
+    expect(btSumUp.matchStatus).toBe('MATCHED');
+    expect(btSumUp.matchedClientId).toBe('c_janet');
+    expect(btSplit.matchStatus).toBe('MATCHED');
+    expect(btSplit.matchedClientId).toBe('c_lisa');
+    expect(btGenuine.matchStatus).toBe('UNMATCHED');
+    expect(btOverride.matchStatus).toBe('UNMATCHED');
+
+    // Second cleanup pass is idempotent (0 changes)
+    const secondCleanup = await cleanupDuplicateUnmatchedMonzoSheetRows(testDb as any);
+    expect(secondCleanup.cleanedCount).toBe(0);
   });
 });

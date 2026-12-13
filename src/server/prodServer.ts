@@ -6,6 +6,7 @@ import { handleApiRequest } from './apiHandler.js';
 import { ensureLiveSyncSchema } from '../db/syncSchemaInit.js';
 import { deduplicateDuplicateGroupClasses } from '../db/scheduleQueries.js';
 import { autoArchivePreCutoffMonzoTransactions } from '../db/financeQueries.js';
+import { cleanupDuplicateUnmatchedMonzoSheetRows } from './sync/monzoSheetDirect.js';
 import { ensureBackgroundSyncStarted } from './sync/liveSyncScheduler.js';
 import { LIVE_MANUS_URL } from './sync/manusClient.js';
 import { writeRollingDailyBackup } from './backupManager.js';
@@ -99,6 +100,12 @@ server.listen(port, '0.0.0.0', async () => {
   if (autoArchived && autoArchived.archivedCount > 0) {
     console.log(
       `Auto-archived ${autoArchived.archivedCount} pre-cutover Monzo transfer(s) (<= ${autoArchived.cutoffDate})`
+    );
+  }
+  const deduped = await cleanupDuplicateUnmatchedMonzoSheetRows().catch(() => null);
+  if (deduped && deduped.cleanedCount > 0) {
+    console.log(
+      `[Monzo Sheet Dedup]: Cleaned ${deduped.cleanedCount} duplicate unreconciled Monzo row(s) (${deduped.linkedBankTxCount} linked to legacy reconciled payments, ${deduped.deletedBankTxCount} duplicate bank rows removed)`
     );
   }
   ensureBackgroundSyncStarted();
