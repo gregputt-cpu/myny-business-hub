@@ -7,6 +7,7 @@ import { ensureLiveSyncSchema } from '../db/syncSchemaInit.js';
 import {
   buildCloudflareClassSnapshot,
   isWeybridgeGroupClassTitle,
+  pushCloudflareClassSnapshot,
   receiveCloudflareBooking,
 } from '../server/sync/cloudflareWebsiteSync.js';
 
@@ -409,5 +410,52 @@ describe('Cloudflare Website Two-Way Sync Engine', () => {
     expect(upcomingBooked).toHaveLength(4);
     expect(upcomingBooked.some((a) => a.paymentLabel === 'Booked & Paid')).toBe(true);
     expect(upcomingBooked.filter((a) => a.paymentLabel === 'Weekly Bundle')).toHaveLength(3);
+  });
+
+  it('skips unchanged snapshot pushes unless force is true', async () => {
+    await testDb.insert(schema.clients).values({
+      id: 'c-hash',
+      fullName: 'Hash Test Client',
+      email: 'hash@example.com',
+      isWeybridgeClassAttendee: true,
+    });
+
+    const prevSiteUrl = process.env.CLOUDFLARE_SITE_URL;
+    const prevSecret = process.env.MYNY_SYNC_SECRET;
+    process.env.CLOUDFLARE_SITE_URL = 'https://meyounewyou.pages.dev';
+    process.env.MYNY_SYNC_SECRET = 'test-secret';
+
+    let fetchCount = 0;
+    const fakeFetch: typeof fetch = async () => {
+      fetchCount += 1;
+      return new Response(
+        JSON.stringify({ ok: true, clientsSynced: 1, attendancesSynced: 0 }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    try {
+      const first = await pushCloudflareClassSnapshot(testDb, { fetchFn: fakeFetch });
+      expect(first.skipped).toBeUndefined();
+      expect(first.clientsSynced).toBe(1);
+      expect(fetchCount).toBe(1);
+
+      const second = await pushCloudflareClassSnapshot(testDb, { fetchFn: fakeFetch });
+      expect(second.skipped).toBe(true);
+      expect(second.unchanged).toBe(true);
+      expect(fetchCount).toBe(1);
+
+      const forced = await pushCloudflareClassSnapshot(testDb, {
+        force: true,
+        fetchFn: fakeFetch,
+      });
+      expect(forced.skipped).toBeUndefined();
+      expect(fetchCount).toBe(2);
+    } finally {
+      if (prevSiteUrl === undefined) delete process.env.CLOUDFLARE_SITE_URL;
+      else process.env.CLOUDFLARE_SITE_URL = prevSiteUrl;
+      if (prevSecret === undefined) delete process.env.MYNY_SYNC_SECRET;
+      else process.env.MYNY_SYNC_SECRET = prevSecret;
+    }
   });
 });

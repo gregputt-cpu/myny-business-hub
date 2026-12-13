@@ -20,6 +20,7 @@ import { calculateClientLedger } from '../../core/ledger.js';
 export const CLOUDFLARE_SYNC_KEYS = {
   LAST_PUSH_AT: 'cloudflare_last_push_at',
   LAST_ERROR: 'cloudflare_last_error',
+  LAST_HASH: 'cloudflare_last_snapshot_hash',
 } as const;
 
 export interface CloudflareClientSnapshot {
@@ -451,8 +452,12 @@ export async function buildCloudflareClassSnapshot(
   };
 }
 
-export async function pushCloudflareClassSnapshot(database = db): Promise<{
+export async function pushCloudflareClassSnapshot(
+  database = db,
+  options: { force?: boolean; fetchFn?: typeof fetch } = {}
+): Promise<{
   skipped?: boolean;
+  unchanged?: boolean;
   clientsSynced?: number;
   attendancesSynced?: number;
   error?: string;
@@ -463,9 +468,35 @@ export async function pushCloudflareClassSnapshot(database = db): Promise<{
 
   const { siteUrl, secret } = getCloudflareSyncConfig();
   const snapshot = await buildCloudflareClassSnapshot(database);
+  const snapshotHash = crypto
+    .createHash('sha256')
+    .update(
+      JSON.stringify({
+        clients: snapshot.clients,
+        attendances: snapshot.attendances,
+      })
+    )
+    .digest('hex');
+
+  if (!options.force) {
+    const prevHash = await getSyncStateValue(
+      CLOUDFLARE_SYNC_KEYS.LAST_HASH,
+      database
+    ).catch(() => null);
+    if (prevHash && prevHash === snapshotHash) {
+      return {
+        skipped: true,
+        unchanged: true,
+        clientsSynced: snapshot.clients.length,
+        attendancesSynced: snapshot.attendances.length,
+      };
+    }
+  }
+
+  const fetchImpl = options.fetchFn || fetch;
 
   try {
-    const res = await fetch(`${siteUrl}/api/sync/myny-classes`, {
+    const res = await fetchImpl(`${siteUrl}/api/sync/myny-classes`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${secret}`,
@@ -484,12 +515,21 @@ export async function pushCloudflareClassSnapshot(database = db): Promise<{
       return { error: errText };
     }
 
-    await setSyncStateValue(
-      CLOUDFLARE_SYNC_KEYS.LAST_PUSH_AT,
-      new Date().toISOString(),
-      database
-    ).catch(() => {});
-    await setSyncStateValue(CLOUDFLARE_SYNC_KEYS.LAST_ERROR, '', database).catch(() => {});
+    await Promise.all([
+      setSyncStateValue(
+        CLOUDFLARE_SYNC_KEYS.LAST_PUSH_AT,
+        new Date().toISOString(),
+        database
+      ).catch(() => {}),
+      setSyncStateValue(CLOUDFLARE_SYNC_KEYS.LAST_ERROR, '', database).catch(
+        () => {}
+      ),
+      setSyncStateValue(
+        CLOUDFLARE_SYNC_KEYS.LAST_HASH,
+        snapshotHash,
+        database
+      ).catch(() => {}),
+    ]);
 
     return {
       clientsSynced: snapshot.clients.length,

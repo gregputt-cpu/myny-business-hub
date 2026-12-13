@@ -41,7 +41,7 @@ export async function handleCloudflareSyncRoutes(
     if (!(await isAuthorizedCloudflareOrAdmin(req))) {
       return sendJson(res, 401, { error: 'Unauthorized' });
     }
-    const result = await pushCloudflareClassSnapshot();
+    const result = await pushCloudflareClassSnapshot(undefined, { force: true });
     if (result.error) {
       return sendJson(res, 502, { ok: false, error: result.error });
     }
