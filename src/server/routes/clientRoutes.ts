@@ -63,22 +63,29 @@ export async function handleClientRoutes(
     let linkedClassAttendanceId: string | null = null;
     let resolvedLinkedClassIds: string[] = linkedClassAttendanceIds ?? [];
     if (body?.paymentId) {
-      const allocRes = await allocateClientPaymentAndCredits({
-        clientId,
-        paymentId: String(body.paymentId),
-        allocationCategory: body.allocationCategory || 'PT_CREDIT_OR_SESSION',
-        linkedClassAttendanceId: body.linkedClassAttendanceId
-          ? String(body.linkedClassAttendanceId)
-          : null,
-        linkedClassAttendanceIds,
-        linkedPtSessionIds,
-        autoWriteOffFeePence: body?.autoWriteOffFeePence
-          ? Number(body.autoWriteOffFeePence)
-          : undefined,
-        feeWriteOffReason: body?.feeWriteOffReason
-          ? String(body.feeWriteOffReason)
-          : undefined,
-      });
+      let allocRes: Awaited<ReturnType<typeof allocateClientPaymentAndCredits>>;
+      try {
+        allocRes = await allocateClientPaymentAndCredits({
+          clientId,
+          paymentId: String(body.paymentId),
+          allocationCategory: body.allocationCategory || 'PT_CREDIT_OR_SESSION',
+          linkedClassAttendanceId: body.linkedClassAttendanceId
+            ? String(body.linkedClassAttendanceId)
+            : null,
+          linkedClassAttendanceIds,
+          linkedPtSessionIds,
+          autoWriteOffFeePence: body?.autoWriteOffFeePence
+            ? Number(body.autoWriteOffFeePence)
+            : undefined,
+          feeWriteOffReason: body?.feeWriteOffReason
+            ? String(body.feeWriteOffReason)
+            : undefined,
+        });
+      } catch (err: any) {
+        return sendJson(res, 400, {
+          error: err?.message || 'Failed to allocate payment',
+        });
+      }
       linkedClassAttendanceId = allocRes?.linkedClassAttendanceId ?? null;
       resolvedLinkedClassIds = allocRes?.linkedClassAttendanceIds ?? resolvedLinkedClassIds;
       const pid = String(body.paymentId);

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   Calendar,
   EyeOff,
@@ -16,6 +16,7 @@ import {
 import type { ClientProfile360 } from '../../../db/queries';
 import { formatPence } from '../../../core/ledger';
 import { getClassCashPricePence, isScheduleOnlyClass } from '../../../core/classPricing';
+import { filterEligibleClientClassCreditCandidates } from '../../../core/classPaymentCandidates';
 
 function formatUKDateFull(dateInput?: string | null): string {
   if (!dateInput) return '—';
@@ -274,82 +275,104 @@ export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
     }
   }, [showAddClassPanel, linkingAttendanceId]);
 
-  const paymentCandidates = useMemo(() => {
-    // 1. Client's existing payments from profile.chronologicalLedger
-    const clientCreditCandidates = (profile.chronologicalLedger || [])
-      .filter((tx) => {
-        if (tx.type !== 'PAYMENT') return false;
-        if (tx.id === `opening-${profile.client.id}`) return false;
-        const hasRemaining = (tx.remainingCreditFromPaymentPence ?? 0) > 0;
-        const isUnassignedOrHistorical =
-          tx.allocationCategory === 'UNASSIGNED' || tx.allocationCategory === 'HISTORICAL_ARCHIVE';
-        return hasRemaining || isUnassignedOrHistorical;
-      })
-      .map((tx) => {
-        const amountPence =
-          tx.remainingCreditFromPaymentPence && tx.remainingCreditFromPaymentPence > 0
-            ? tx.remainingCreditFromPaymentPence
-            : tx.creditPence;
-        return {
-          key: `CLIENT_CREDIT:${tx.id}`,
-          paymentId: tx.id,
-          source: 'CLIENT_CREDIT' as const,
-          amountPence,
-          payerName: profile.client.fullName,
-          description: tx.description || 'Client Credit',
-          date: tx.date,
-          suggestedClientId: profile.client.id,
-        };
+  const buildPaymentCandidates = useCallback(
+    (targetClass?: { startDatetime?: string | null; chargePence: number } | null) => {
+      // 1. Client's eligible existing payments from profile.chronologicalLedger
+      const clientCreditCandidates = filterEligibleClientClassCreditCandidates({
+        clientId: profile.client.id,
+        ledgerItems: profile.chronologicalLedger || [],
+        pastClasses: profile.pastClasses || [],
+        targetClass,
+      }).map((c) => ({
+        key: `CLIENT_CREDIT:${c.paymentId}`,
+        paymentId: c.paymentId,
+        source: 'CLIENT_CREDIT' as const,
+        amountPence: c.amountPence,
+        originalAmountPence: c.originalAmountPence,
+        isPartiallyLinked: c.isPartiallyLinked,
+        payerName: profile.client.fullName,
+        description: c.isPartiallyLinked
+          ? `${c.description} (${formatPence(c.amountPence)} remaining of ${formatPence(c.originalAmountPence)})`
+          : c.description,
+        date: c.date,
+        suggestedClientId: profile.client.id,
+      }));
+
+      // 2. Unassigned Monzo/SumUp items from /api/finances/monzo-queue
+      const queueCandidates = (monzoQueue || []).map((item) => ({
+        key: `QUEUE:${item.payment.id}`,
+        paymentId: item.payment.id,
+        source: 'QUEUE' as const,
+        amountPence: item.payment.amountPence,
+        originalAmountPence: item.payment.amountPence,
+        isPartiallyLinked: false,
+        payerName: item.payment.monzoCounterpartyName || 'Unknown',
+        description: item.payment.monzoDescription || item.payment.notes || '',
+        date: item.payment.paidAt,
+        suggestedClientId: item.suggestion?.clientId,
+      }));
+
+      const all = [...clientCreditCandidates, ...queueCandidates];
+
+      // Sort: exact client matches (suggestedClientId === profile.client.id or source === 'CLIENT_CREDIT') appear first,
+      // then newest date first
+      all.sort((a, b) => {
+        const aIsMatch = a.source === 'CLIENT_CREDIT' || a.suggestedClientId === profile.client.id;
+        const bIsMatch = b.source === 'CLIENT_CREDIT' || b.suggestedClientId === profile.client.id;
+        if (aIsMatch && !bIsMatch) return -1;
+        if (!aIsMatch && bIsMatch) return 1;
+
+        const timeA = a.date ? new Date(a.date).getTime() : 0;
+        const timeB = b.date ? new Date(b.date).getTime() : 0;
+        return timeB - timeA;
       });
 
-    // 2. Unassigned Monzo/SumUp items from /api/finances/monzo-queue
-    const queueCandidates = (monzoQueue || []).map((item) => ({
-      key: `QUEUE:${item.payment.id}`,
-      paymentId: item.payment.id,
-      source: 'QUEUE' as const,
-      amountPence: item.payment.amountPence,
-      payerName: item.payment.monzoCounterpartyName || 'Unknown',
-      description: item.payment.monzoDescription || item.payment.notes || '',
-      date: item.payment.paidAt,
-      suggestedClientId: item.suggestion?.clientId,
-    }));
+      return all;
+    },
+    [profile.chronologicalLedger, profile.pastClasses, profile.client.id, profile.client.fullName, monzoQueue]
+  );
 
-    const all = [...clientCreditCandidates, ...queueCandidates];
+  const filterCandidatesBySearch = useCallback(
+    <T extends { payerName: string; description: string; amountPence: number; date?: string | null }>(
+      candidates: T[],
+      searchQuery: string
+    ): T[] => {
+      if (!searchQuery.trim()) return candidates;
+      const q = searchQuery.toLowerCase().trim();
+      return candidates.filter((cand) => {
+        const nameMatch = cand.payerName.toLowerCase().includes(q);
+        const descMatch = cand.description.toLowerCase().includes(q);
+        const amtStr = (cand.amountPence / 100).toFixed(2);
+        const amtPenceStr = String(cand.amountPence);
+        const amtMatch = amtStr.includes(q) || amtPenceStr.includes(q) || `£${amtStr}`.includes(q);
+        const dateMatch = cand.date ? formatUKDateFull(cand.date).toLowerCase().includes(q) : false;
+        return nameMatch || descMatch || amtMatch || dateMatch;
+      });
+    },
+    []
+  );
 
-    // Sort: exact client matches (suggestedClientId === profile.client.id or source === 'CLIENT_CREDIT') appear first,
-    // then newest date first
-    all.sort((a, b) => {
-      const aIsMatch = a.source === 'CLIENT_CREDIT' || a.suggestedClientId === profile.client.id;
-      const bIsMatch = b.source === 'CLIENT_CREDIT' || b.suggestedClientId === profile.client.id;
-      if (aIsMatch && !bIsMatch) return -1;
-      if (!aIsMatch && bIsMatch) return 1;
+  const addClassPaymentCandidates = useMemo(() => {
+    const selectedCls = availableClasses.find((c) => c.id === selectedClassId);
+    return buildPaymentCandidates(
+      selectedCls
+        ? {
+            startDatetime: selectedCls.startDatetime,
+            chargePence: selectedCls.singleClassPricePence || 600,
+          }
+        : null
+    );
+  }, [availableClasses, selectedClassId, buildPaymentCandidates]);
 
-      const timeA = a.date ? new Date(a.date).getTime() : 0;
-      const timeB = b.date ? new Date(b.date).getTime() : 0;
-      return timeB - timeA;
-    });
-
-    return all;
-  }, [profile.chronologicalLedger, profile.client.id, profile.client.fullName, monzoQueue]);
-
-  const filteredAddClassCandidates = useMemo(() => {
-    if (!paymentSearch.trim()) return paymentCandidates;
-    const q = paymentSearch.toLowerCase().trim();
-    return paymentCandidates.filter((cand) => {
-      const nameMatch = cand.payerName.toLowerCase().includes(q);
-      const descMatch = cand.description.toLowerCase().includes(q);
-      const amtStr = (cand.amountPence / 100).toFixed(2);
-      const amtPenceStr = String(cand.amountPence);
-      const amtMatch = amtStr.includes(q) || amtPenceStr.includes(q) || `£${amtStr}`.includes(q);
-      const dateMatch = cand.date ? formatUKDateFull(cand.date).toLowerCase().includes(q) : false;
-      return nameMatch || descMatch || amtMatch || dateMatch;
-    });
-  }, [paymentCandidates, paymentSearch]);
+  const filteredAddClassCandidates = useMemo(
+    () => filterCandidatesBySearch(addClassPaymentCandidates, paymentSearch),
+    [addClassPaymentCandidates, paymentSearch, filterCandidatesBySearch]
+  );
 
   const selectedCandidate = useMemo(() => {
     if (!selectedPaymentKey) return null;
-    return paymentCandidates.find((c) => c.key === selectedPaymentKey) || null;
-  }, [paymentCandidates, selectedPaymentKey]);
+    return addClassPaymentCandidates.find((c) => c.key === selectedPaymentKey) || null;
+  }, [addClassPaymentCandidates, selectedPaymentKey]);
 
   const targetAddClassPricePence = useMemo(() => {
     const cls = availableClasses.find((c) => c.id === selectedClassId);
@@ -363,24 +386,32 @@ export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
 
   const hasAddClassShortfall = addClassShortfallPence >= 1 && addClassShortfallPence <= 250;
 
-  const inlineFilteredCandidates = useMemo(() => {
-    if (!inlineSearch.trim()) return paymentCandidates;
-    const q = inlineSearch.toLowerCase().trim();
-    return paymentCandidates.filter((cand) => {
-      const nameMatch = cand.payerName.toLowerCase().includes(q);
-      const descMatch = cand.description.toLowerCase().includes(q);
-      const amtStr = (cand.amountPence / 100).toFixed(2);
-      const amtPenceStr = String(cand.amountPence);
-      const amtMatch = amtStr.includes(q) || amtPenceStr.includes(q) || `£${amtStr}`.includes(q);
-      const dateMatch = cand.date ? formatUKDateFull(cand.date).toLowerCase().includes(q) : false;
-      return nameMatch || descMatch || amtMatch || dateMatch;
-    });
-  }, [paymentCandidates, inlineSearch]);
+  const inlinePaymentCandidates = useMemo(() => {
+    const activeLinking = linkingAttendanceId
+      ? (profile.pastClasses || []).find((pc) => pc.attendance.id === linkingAttendanceId)
+      : null;
+    return buildPaymentCandidates(
+      activeLinking
+        ? {
+            startDatetime: activeLinking.groupClass.startDatetime,
+            chargePence:
+              activeLinking.attendance.chargedPence ||
+              activeLinking.groupClass.singleClassPricePence ||
+              600,
+          }
+        : null
+    );
+  }, [linkingAttendanceId, profile.pastClasses, buildPaymentCandidates]);
+
+  const inlineFilteredCandidates = useMemo(
+    () => filterCandidatesBySearch(inlinePaymentCandidates, inlineSearch),
+    [inlinePaymentCandidates, inlineSearch, filterCandidatesBySearch]
+  );
 
   const inlineSelectedCandidate = useMemo(() => {
     if (!inlinePaymentKey) return null;
-    return paymentCandidates.find((c) => c.key === inlinePaymentKey) || null;
-  }, [paymentCandidates, inlinePaymentKey]);
+    return inlinePaymentCandidates.find((c) => c.key === inlinePaymentKey) || null;
+  }, [inlinePaymentCandidates, inlinePaymentKey]);
 
   const attendedClassIds = useMemo(
     () => new Set((profile.pastClasses || []).map((pc) => pc.groupClass.id)),
@@ -1067,7 +1098,7 @@ export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
                               </span>
                               {cand.source === 'CLIENT_CREDIT' ? (
                                 <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-purple-950 text-purple-300 border border-purple-800/80">
-                                  Credit
+                                  {cand.isPartiallyLinked ? 'Partial Credit' : 'Credit'}
                                 </span>
                               ) : isClientMatch ? (
                                 <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-emerald-950 text-emerald-300 border border-emerald-800/80">
@@ -1572,7 +1603,7 @@ export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
                                       </span>
                                       {cand.source === 'CLIENT_CREDIT' ? (
                                         <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-purple-950 text-purple-300 border border-purple-800/80">
-                                          Credit
+                                          {cand.isPartiallyLinked ? 'Partial Credit' : 'Credit'}
                                         </span>
                                       ) : isClientMatch ? (
                                         <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-emerald-950 text-emerald-300 border border-emerald-800/80">

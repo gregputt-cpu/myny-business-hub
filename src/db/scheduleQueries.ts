@@ -1,4 +1,4 @@
-import { eq, and, gte, lte, asc, inArray, desc, isNotNull, like } from 'drizzle-orm';
+import { eq, and, gte, lte, asc, inArray, desc, like } from 'drizzle-orm';
 import { fromZonedTime, formatInTimeZone } from 'date-fns-tz';
 import { db } from './index.js';
 import * as schema from './schema.js';
@@ -21,6 +21,7 @@ import {
   resolveClassPricing,
   type ClassPaymentMode,
 } from '../core/classPricing.js';
+import { canRemainingCreditCoverClass } from '../core/classPaymentCandidates.js';
 import { matchPayeeAndSuggestAllocation } from '../integrations/monzo.js';
 import { getBulkClientLedgersMap } from './queries.js';
 import {
@@ -900,23 +901,49 @@ export async function getClassRegister(
   const allClients = await database.select().from(schema.clients);
   const clientNameById = new Map(allClients.map((c) => [c.id, c.fullName]));
 
-  // Fetch all globally linked class attendance rows so fully-used Monzo transfers are excluded from candidates
-  // while partially-allocated transfers (e.g. £24 of £32 used across 3 classes) remain available
-  const allLinkedClassRows = await database
+  // Fetch all globally attended class rows so:
+  // 1) fully-used or insufficient-remainder Monzo transfers are excluded from candidates
+  // 2) HISTORICAL_ARCHIVE bank transfers on dates with an already-paid Monzo class (and no unpaid class) are excluded
+  const allAttendedClassRows = await database
     .select({
+      clientId: schema.classAttendance.clientId,
       linkedPaymentId: schema.classAttendance.linkedPaymentId,
+      paymentMode: schema.classAttendance.paymentMode,
       chargedPence: schema.classAttendance.chargedPence,
       attended: schema.classAttendance.attended,
+      classStartDatetime: schema.groupClasses.startDatetime,
     })
     .from(schema.classAttendance)
-    .where(isNotNull(schema.classAttendance.linkedPaymentId));
+    .innerJoin(schema.groupClasses, eq(schema.classAttendance.classId, schema.groupClasses.id))
+    .where(eq(schema.classAttendance.attended, true));
+
   const allocatedPenceByPaymentId = new Map<string, number>();
-  for (const row of allLinkedClassRows) {
-    if (!row.linkedPaymentId || !row.attended) continue;
-    allocatedPenceByPaymentId.set(
-      row.linkedPaymentId,
-      (allocatedPenceByPaymentId.get(row.linkedPaymentId) ?? 0) + Math.max(0, row.chargedPence)
-    );
+  const paidMonzoClassDatesByClient = new Map<string, number[]>();
+  const unpaidClassDatesByClient = new Map<string, number[]>();
+  for (const row of allAttendedClassRows) {
+    if (!row.attended) continue;
+    const clsMs = Date.parse(`${toDateKey(row.classStartDatetime)}T12:00:00Z`);
+    if (row.linkedPaymentId) {
+      allocatedPenceByPaymentId.set(
+        row.linkedPaymentId,
+        (allocatedPenceByPaymentId.get(row.linkedPaymentId) ?? 0) + Math.max(0, row.chargedPence)
+      );
+      if (
+        Number.isFinite(clsMs) &&
+        (row.paymentMode === 'SINGLE_MONZO' || row.paymentMode === 'ACCOUNT_CREDIT')
+      ) {
+        const list = paidMonzoClassDatesByClient.get(row.clientId) ?? [];
+        list.push(clsMs);
+        paidMonzoClassDatesByClient.set(row.clientId, list);
+      }
+    } else if (
+      Number.isFinite(clsMs) &&
+      (row.paymentMode === 'SINGLE_MONZO' || row.paymentMode === 'ACCOUNT_CREDIT')
+    ) {
+      const list = unpaidClassDatesByClient.get(row.clientId) ?? [];
+      list.push(clsMs);
+      unpaidClassDatesByClient.set(row.clientId, list);
+    }
   }
 
   // Fetch payment summaries for attendances already linked on this class
@@ -1089,6 +1116,18 @@ export async function getClassRegister(
     return dates.some((ms) => Math.abs(ms - targetMs) <= 3.5 * 86400000);
   };
 
+  const hasNearbyPaidOnlyMonzoClass = (clientId: string, paidAt: string): boolean => {
+    const paidDates = paidMonzoClassDatesByClient.get(clientId);
+    if (!paidDates || paidDates.length === 0) return false;
+    const targetMs = Date.parse(`${toDateKey(paidAt)}T12:00:00Z`);
+    if (!Number.isFinite(targetMs)) return false;
+    const hasPaidNear = paidDates.some((ms) => Math.abs(ms - targetMs) <= 1.5 * 86400000);
+    if (!hasPaidNear) return false;
+    const unpaidDates = unpaidClassDatesByClient.get(clientId) ?? [];
+    const hasUnpaidNear = unpaidDates.some((ms) => Math.abs(ms - targetMs) <= 1.5 * 86400000);
+    return !hasUnpaidNear;
+  };
+
   const ptLinkedPaymentIds = new Set<string>();
   try {
     const ptLinks = await database
@@ -1117,11 +1156,19 @@ export async function getClassRegister(
     .filter((p) => {
       const notesLower = (p.notes || '').trim().toLowerCase();
       if (notesLower.startsWith('historical class settlement')) return false;
-      if ((allocatedPenceByPaymentId.get(p.id) ?? 0) >= p.amountPence) return false;
+      const allocatedPence = allocatedPenceByPaymentId.get(p.id) ?? 0;
+      if (allocatedPence >= p.amountPence) return false;
+      if (
+        allocatedPence > 0 &&
+        !canRemainingCreditCoverClass(p.amountPence - allocatedPence, groupClass.singleClassPricePence)
+      ) {
+        return false;
+      }
 
       if (p.allocationCategory === 'HISTORICAL_ARCHIVE') {
         if (!p.clientId || !attendeeClientIds.has(p.clientId)) return false;
         if (!p.monzoTransactionId) return false;
+        if (allocatedPence > 0) return false;
         if (
           notesLower.startsWith('ignored personal') ||
           notesLower.startsWith('historical pt') ||
@@ -1132,6 +1179,7 @@ export async function getClassRegister(
         }
         if (ptLinkedPaymentIds.has(p.id)) return false;
         if (hasNearbySyntheticClassSettlement(p.clientId, p.paidAt)) return false;
+        if (hasNearbyPaidOnlyMonzoClass(p.clientId, p.paidAt)) return false;
 
         const rawTime =
           (p.bankTransactionId ? bankTimeByTxKey.get(p.bankTransactionId) : undefined) ||

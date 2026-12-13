@@ -720,10 +720,9 @@ export async function getClientProfile360(clientId: string, database = db): Prom
         : null;
 
     const allocBucket = bucketByPaymentId.get(p.id);
-    const linkedClassesForPayment =
-      p.allocationCategory === 'SINGLE_CLASS'
-        ? classAttendances.filter((a) => a.attended && a.linkedPaymentId === p.id)
-        : [];
+    const linkedClassesForPayment = classAttendances.filter(
+      (a) => a.attended && a.linkedPaymentId === p.id
+    );
     const classAllocatedPence = linkedClassesForPayment.reduce(
       (sum, a) => sum + Math.max(0, a.chargedPence),
       0
@@ -1102,12 +1101,28 @@ export async function applyDirectChargeLinksForPayment(
       .limit(1);
 
     if (singleAtt) {
-      const existingOtherSum = existingLinkedAtts
-        .filter((a) => a.id !== singleRequestedClassId && a.attended)
-        .reduce((sum, a) => sum + Math.max(0, a.chargedPence), 0);
-      if (existingOtherSum + Math.max(0, singleAtt.chargedPence) <= input.payment.amountPence + writeOffTolerance) {
+      const existingOtherAtts = existingLinkedAtts.filter(
+        (a) => a.id !== singleRequestedClassId && a.attended
+      );
+      const existingOtherSum = existingOtherAtts.reduce(
+        (sum, a) => sum + Math.max(0, a.chargedPence),
+        0
+      );
+      if (
+        existingOtherSum + Math.max(0, singleAtt.chargedPence) <=
+        input.payment.amountPence + writeOffTolerance
+      ) {
         requestedClassIds = Array.from(
           new Set([...existingLinkedAtts.map((a) => a.id), singleRequestedClassId])
+        );
+      } else if (existingOtherAtts.length > 0) {
+        const remainingPence = Math.max(0, input.payment.amountPence - existingOtherSum);
+        throw new Error(
+          `This payment is already linked to another class (${formatPence(
+            existingOtherSum
+          )} used, ${formatPence(remainingPence)} remaining) and cannot also cover this ${formatPence(
+            singleAtt.chargedPence
+          )} class.`
         );
       }
     }
