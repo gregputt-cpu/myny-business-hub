@@ -37,6 +37,7 @@ import {
   suggestClassAttendanceIdsForAmount,
   suggestPtSessionIdsForAmount,
 } from '../../core/cardFeeHelper';
+import { getClassCashPricePence, isScheduleOnlyClass } from '../../core/classPricing';
 import { ClientSoapNotesTab } from './drawer/ClientSoapNotesTab';
 import { ClientParqTab } from './drawer/ClientParqTab';
 import { ClientDriveTab } from './drawer/ClientDriveTab';
@@ -133,6 +134,7 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
   // Sessions Tab: Action loading state
   const [sessionActionLoading, setSessionActionLoading] = useState<string | null>(null);
   const [markingCashSessionId, setMarkingCashSessionId] = useState<string | null>(null);
+  const [markingCashAttendanceId, setMarkingCashAttendanceId] = useState<string | null>(null);
 
   // Unpaid Charges for Unmatched Monzo & Allocation
   const [unpaidCharges, setUnpaidCharges] = useState<ClientUnpaidChargesResult | null>(null);
@@ -516,6 +518,54 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
       alert(`Error recording cash payment: ${err.message}`);
     } finally {
       setMarkingCashSessionId(null);
+    }
+  };
+
+  const handleMarkClassPaidByCash = async (item: {
+    attendanceId: string;
+    classId: string;
+    title: string;
+    startDatetime: string;
+    chargedPence: number;
+  }) => {
+    if (!client?.id) return;
+    setMarkingCashAttendanceId(item.attendanceId);
+    try {
+      const res = await apiFetch(
+        `/api/classes/${encodeURIComponent(item.classId)}/attendance/${encodeURIComponent(client.id)}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ attended: true, paymentMode: 'SINGLE_CASH' }),
+        }
+      );
+
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => ({}));
+        throw new Error(errJson.error || 'Failed to mark class paid by cash');
+      }
+
+      const updatedAttendance = await res.json().catch(() => null);
+      await fetchProfile();
+      onRefreshList?.();
+      fetch(`/api/clients/${client.id}/unpaid-charges`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data: ClientUnpaidChargesResult | null) => {
+          if (data) setUnpaidCharges(data);
+        })
+        .catch(() => {});
+
+      const finalAmountPence =
+        typeof updatedAttendance?.chargedPence === 'number'
+          ? updatedAttendance.chargedPence
+          : getClassCashPricePence(item.title, item.chargedPence);
+      const feedbackMsg = `✓ Marked ${item.title} (${formatPence(finalAmountPence)}) paid by cash!`;
+      setAllocationFeedback(feedbackMsg);
+      setTimeout(() => setAllocationFeedback((prev) => (prev === feedbackMsg ? null : prev)), 4000);
+    } catch (err: any) {
+      alert(`Error recording cash payment: ${err.message}`);
+    } finally {
+      setMarkingCashAttendanceId(null);
     }
   };
 
@@ -3184,6 +3234,44 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
                                           </button>
                                         );
                                       })()}
+
+                                      {/* Paid by Cash Button for Unpaid/Unlinked Group Classes */}
+                                      {tx.type === 'CLASS_ATTENDANCE' &&
+                                        !tx.isHistoricalPreBaseline &&
+                                        !tx.linkedPaymentId &&
+                                        (tx.classPaymentMode === 'ACCOUNT_CREDIT' || tx.classPaymentMode === 'SINGLE_MONZO') &&
+                                        tx.debitPence > 0 &&
+                                        tx.classId &&
+                                        !isScheduleOnlyClass(tx.classTitle || tx.description) && (() => {
+                                          const classTitle = tx.classTitle || tx.description;
+                                          const cashPricePence = getClassCashPricePence(classTitle, tx.debitPence);
+                                          return (
+                                            <button
+                                              type="button"
+                                              disabled={markingCashAttendanceId === tx.id}
+                                              onClick={() =>
+                                                handleMarkClassPaidByCash({
+                                                  attendanceId: tx.id,
+                                                  classId: tx.classId!,
+                                                  title: classTitle,
+                                                  startDatetime: tx.date,
+                                                  chargedPence: tx.debitPence,
+                                                })
+                                              }
+                                              className="px-2 py-0.5 text-[10px] font-bold bg-emerald-950/90 hover:bg-emerald-900 text-emerald-300 border border-emerald-700/80 rounded-md transition disabled:opacity-50 inline-flex items-center space-x-1"
+                                              title={`Mark ${classTitle} paid by cash (${formatPence(cashPricePence)})`}
+                                            >
+                                              <Banknote className="w-3 h-3 text-emerald-400" />
+                                              <span>
+                                                {markingCashAttendanceId === tx.id
+                                                  ? 'Recording...'
+                                                  : cashPricePence !== tx.debitPence
+                                                  ? `Paid by Cash (${formatPence(cashPricePence)})`
+                                                  : 'Paid by Cash'}
+                                              </span>
+                                            </button>
+                                          );
+                                        })()}
                                     </div>
 
                                     {/* PT Payment Allocation Detail Line */}
@@ -3278,6 +3366,8 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
               onLinkPaymentToClass={handleLinkPaymentToExistingClass}
               onMarkPtSessionPaidByCash={handleMarkPtSessionPaidByCash}
               markingCashSessionId={markingCashSessionId}
+              onMarkClassPaidByCash={handleMarkClassPaidByCash}
+              markingCashAttendanceId={markingCashAttendanceId}
             />
           )}
 

@@ -2517,13 +2517,70 @@ export async function deletePaymentRecord(paymentId: string, database = db) {
     .delete(schema.ptSessionPaymentLinks)
     .where(eq(schema.ptSessionPaymentLinks.paymentId, paymentId));
 
-  await database
-    .update(schema.classAttendance)
-    .set({
-      linkedPaymentId: null,
-      updatedAt: nowIso,
+  const linkedAttendances = await database
+    .select({
+      id: schema.classAttendance.id,
+      classId: schema.classAttendance.classId,
+      paymentMode: schema.classAttendance.paymentMode,
     })
+    .from(schema.classAttendance)
     .where(eq(schema.classAttendance.linkedPaymentId, paymentId));
+
+  if (linkedAttendances.length > 0) {
+    if (existing.method === 'CASH') {
+      const cashClassIds = Array.from(
+        new Set(
+          linkedAttendances
+            .filter((a) => a.paymentMode === 'SINGLE_CASH')
+            .map((a) => a.classId)
+        )
+      );
+      const classPriceById = new Map<string, number>();
+      if (cashClassIds.length > 0) {
+        const classes = await database
+          .select({
+            id: schema.groupClasses.id,
+            singleClassPricePence: schema.groupClasses.singleClassPricePence,
+          })
+          .from(schema.groupClasses)
+          .where(inArray(schema.groupClasses.id, cashClassIds));
+        for (const gc of classes) {
+          classPriceById.set(gc.id, gc.singleClassPricePence);
+        }
+      }
+
+      for (const att of linkedAttendances) {
+        if (att.paymentMode === 'SINGLE_CASH') {
+          const standardPrice = classPriceById.get(att.classId);
+          await database
+            .update(schema.classAttendance)
+            .set({
+              linkedPaymentId: null,
+              paymentMode: 'ACCOUNT_CREDIT',
+              ...(standardPrice !== undefined ? { chargedPence: standardPrice } : {}),
+              updatedAt: nowIso,
+            })
+            .where(eq(schema.classAttendance.id, att.id));
+        } else {
+          await database
+            .update(schema.classAttendance)
+            .set({
+              linkedPaymentId: null,
+              updatedAt: nowIso,
+            })
+            .where(eq(schema.classAttendance.id, att.id));
+        }
+      }
+    } else {
+      await database
+        .update(schema.classAttendance)
+        .set({
+          linkedPaymentId: null,
+          updatedAt: nowIso,
+        })
+        .where(eq(schema.classAttendance.linkedPaymentId, paymentId));
+    }
+  }
 
   await database
     .delete(schema.weeklyClassBundles)

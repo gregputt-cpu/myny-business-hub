@@ -51,6 +51,10 @@ export interface LedgerTransaction {
   remainingCreditFromPaymentPence?: number;
   allocatedSessionDates?: string[];
   allocatedClassLabels?: string[];
+  classId?: string;
+  classTitle?: string;
+  classPaymentMode?: schema.ClassAttendance['paymentMode'];
+  linkedPaymentId?: string | null;
 }
 
 export interface PtSessionAllocationInfo {
@@ -857,6 +861,10 @@ export async function getClientProfile360(clientId: string, database = db): Prom
           runningBalancePence: 0,
           isHistoricalPreBaseline: isPreClassLive,
           categoryBadge: isPreClassLive ? 'Pre-Baseline' : null,
+          classId: a.classId,
+          classTitle: a.classTitle || 'Group Class',
+          classPaymentMode: a.paymentMode,
+          linkedPaymentId: a.linkedPaymentId ?? null,
         },
       });
     }

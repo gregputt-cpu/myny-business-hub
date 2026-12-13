@@ -12,9 +12,14 @@ import {
 import {
   getClientUnpaidCharges,
   reconcileMonzoTransaction,
+  deletePaymentRecord,
 } from '../db/financeQueries.js';
 import { reconcileBankTransactionToClient } from '../db/manusExtendedQueries.js';
-import { getClassRegister, deduplicateDuplicateGroupClasses } from '../db/scheduleQueries.js';
+import {
+  getClassRegister,
+  deduplicateDuplicateGroupClasses,
+  updateAttendeePaymentAndAttendance,
+} from '../db/scheduleQueries.js';
 import { applyInboundManusPayloads } from '../server/sync/manusInboundSync.js';
 import { matchPayeeAndSuggestAllocation } from '../integrations/monzo.js';
 import {
@@ -148,7 +153,8 @@ describe('Multi-Class Payment Splitting & Reconciliation', () => {
         weekly_bundle_id TEXT,
         linked_payment_id TEXT,
         created_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL,
-        updated_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL,
+        UNIQUE (class_id, client_id)
       );
 
       CREATE TABLE bank_transactions (
@@ -563,5 +569,113 @@ describe('Multi-Class Payment Splitting & Reconciliation', () => {
 
     const classesAfterSync = await testDb.select().from(schema.groupClasses);
     expect(classesAfterSync).toHaveLength(1);
+  });
+
+  it('marks unpaid classes paid by cash with accurate balance, cash discount, ledger metadata, and clean delete rollback', async () => {
+    await testDb.insert(schema.clients).values({
+      id: 'client-claire',
+      fullName: 'Claire Haynes',
+      status: 'Active',
+      serviceType: 'CLASSES_ONLY',
+      isWeybridgeClassAttendee: true,
+      openingBalancePence: 0,
+    });
+
+    await testDb.insert(schema.groupClasses).values([
+      {
+        id: 'cls-boot-1',
+        title: 'Saturday Bootcamp',
+        startDatetime: '2026-12-12T08:00:00.000Z',
+        endDatetime: '2026-12-12T08:45:00.000Z',
+        isoWeekKey: '2026-W50',
+        singleClassPricePence: 800,
+        status: 'COMPLETED',
+      },
+      {
+        id: 'cls-fp-1',
+        title: 'Fall Prevention & Mobility',
+        startDatetime: '2026-12-10T11:00:00.000Z',
+        endDatetime: '2026-12-10T11:45:00.000Z',
+        isoWeekKey: '2026-W50',
+        singleClassPricePence: 600,
+        status: 'COMPLETED',
+      },
+    ]);
+
+    await testDb.insert(schema.classAttendance).values([
+      {
+        id: 'att-boot-1',
+        classId: 'cls-boot-1',
+        clientId: 'client-claire',
+        attended: true,
+        paymentMode: 'ACCOUNT_CREDIT',
+        chargedPence: 800,
+      },
+      {
+        id: 'att-fp-1',
+        classId: 'cls-fp-1',
+        clientId: 'client-claire',
+        attended: true,
+        paymentMode: 'ACCOUNT_CREDIT',
+        chargedPence: 600,
+      },
+    ]);
+
+    // Before cash settlement: -£14.00 balance, both unpaid with ledger class metadata populated
+    const beforeProfile = await getClientProfile360('client-claire', testDb);
+    expect(beforeProfile?.ledger.runningBalancePence).toBe(-1400);
+    const bootLedgerRow = beforeProfile?.chronologicalLedger.find((tx) => tx.id === 'att-boot-1');
+    expect(bootLedgerRow?.type).toBe('CLASS_ATTENDANCE');
+    expect(bootLedgerRow?.classId).toBe('cls-boot-1');
+    expect(bootLedgerRow?.classTitle).toBe('Saturday Bootcamp');
+    expect(bootLedgerRow?.classPaymentMode).toBe('ACCOUNT_CREDIT');
+    expect(bootLedgerRow?.linkedPaymentId).toBeNull();
+
+    // 1. Mark Saturday Bootcamp Paid by Cash (£8.00)
+    const updatedBoot = await updateAttendeePaymentAndAttendance(
+      'cls-boot-1',
+      'client-claire',
+      { attended: true, paymentMode: 'SINGLE_CASH' },
+      testDb
+    );
+    expect(updatedBoot.paymentMode).toBe('SINGLE_CASH');
+    expect(updatedBoot.chargedPence).toBe(800);
+    expect(updatedBoot.linkedPaymentId).toBeTruthy();
+
+    const midProfile = await getClientProfile360('client-claire', testDb);
+    expect(midProfile?.ledger.runningBalancePence).toBe(-600);
+    const midUnpaid = await getClientUnpaidCharges('client-claire', testDb);
+    expect(midUnpaid?.unpaidClasses.map((c) => c.attendanceId)).toEqual(['att-fp-1']);
+
+    // 2. Mark Fall Prevention Paid by Cash (£5.00 cash discount)
+    const updatedFp = await updateAttendeePaymentAndAttendance(
+      'cls-fp-1',
+      'client-claire',
+      { attended: true, paymentMode: 'SINGLE_CASH' },
+      testDb
+    );
+    expect(updatedFp.paymentMode).toBe('SINGLE_CASH');
+    expect(updatedFp.chargedPence).toBe(500);
+    expect(updatedFp.linkedPaymentId).toBeTruthy();
+
+    const settledProfile = await getClientProfile360('client-claire', testDb);
+    expect(settledProfile?.ledger.runningBalancePence).toBe(0);
+    const settledUnpaid = await getClientUnpaidCharges('client-claire', testDb);
+    expect(settledUnpaid?.unpaidClasses).toHaveLength(0);
+
+    // 3. Deleting the Fall Prevention cash payment cleanly reverts attendance to Unpaid (£6.00)
+    await deletePaymentRecord(updatedFp.linkedPaymentId!, testDb);
+
+    const afterDeleteProfile = await getClientProfile360('client-claire', testDb);
+    expect(afterDeleteProfile?.ledger.runningBalancePence).toBe(-600);
+    const revertedFp = afterDeleteProfile?.pastClasses.find(
+      (c) => c.attendance.id === 'att-fp-1'
+    );
+    expect(revertedFp?.attendance.paymentMode).toBe('ACCOUNT_CREDIT');
+    expect(revertedFp?.attendance.linkedPaymentId).toBeNull();
+    expect(revertedFp?.attendance.chargedPence).toBe(600);
+
+    const afterDeleteUnpaid = await getClientUnpaidCharges('client-claire', testDb);
+    expect(afterDeleteUnpaid?.unpaidClasses.map((c) => c.attendanceId)).toEqual(['att-fp-1']);
   });
 });

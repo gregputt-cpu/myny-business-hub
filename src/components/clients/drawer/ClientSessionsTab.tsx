@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import type { ClientProfile360 } from '../../../db/queries';
 import { formatPence } from '../../../core/ledger';
-import { isScheduleOnlyClass } from '../../../core/classPricing';
+import { getClassCashPricePence, isScheduleOnlyClass } from '../../../core/classPricing';
 
 function formatUKDateFull(dateInput?: string | null): string {
   if (!dateInput) return '—';
@@ -84,6 +84,14 @@ export interface ClientSessionsTabProps {
     unpaidPence: number;
   }) => Promise<void>;
   markingCashSessionId?: string | null;
+  onMarkClassPaidByCash?: (item: {
+    attendanceId: string;
+    classId: string;
+    title: string;
+    startDatetime: string;
+    chargedPence: number;
+  }) => Promise<void>;
+  markingCashAttendanceId?: string | null;
 }
 
 export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
@@ -98,6 +106,8 @@ export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
   onLinkPaymentToClass,
   onMarkPtSessionPaidByCash,
   markingCashSessionId,
+  onMarkClassPaidByCash,
+  markingCashAttendanceId,
 }) => {
   const [showCancelled, setShowCancelled] = useState<boolean>(false);
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
@@ -1385,6 +1395,12 @@ export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
               const isLinkingThis = linkingAttendanceId === attendance.id;
               const targetAttendancePricePence =
                 attendance.chargedPence || groupClass.singleClassPricePence || 600;
+              const cashPricePence = getClassCashPricePence(groupClass.title, targetAttendancePricePence);
+              const canMarkCash =
+                isUnlinked &&
+                Boolean(onMarkClassPaidByCash) &&
+                !isScheduleOnlyClass(groupClass.title) &&
+                targetAttendancePricePence > 0;
               const inlineShortfallPence = inlineSelectedCandidate
                 ? targetAttendancePricePence - inlineSelectedCandidate.amountPence
                 : 0;
@@ -1455,6 +1471,35 @@ export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
                           }`}
                         >
                           {isLinkingThis ? 'Close Linker' : 'Link Payment'}
+                        </button>
+                      )}
+                      {canMarkCash && onMarkClassPaidByCash && (
+                        <button
+                          type="button"
+                          disabled={markingCashAttendanceId === attendance.id}
+                          onClick={async () => {
+                            if (isLinkingThis) {
+                              setLinkingAttendanceId(null);
+                            }
+                            await onMarkClassPaidByCash({
+                              attendanceId: attendance.id,
+                              classId: groupClass.id,
+                              title: groupClass.title,
+                              startDatetime: groupClass.startDatetime,
+                              chargedPence: targetAttendancePricePence,
+                            });
+                          }}
+                          className="px-2 py-0.5 text-[10px] font-bold bg-emerald-950/90 hover:bg-emerald-900 text-emerald-300 border border-emerald-700/80 rounded transition disabled:opacity-50 inline-flex items-center space-x-1"
+                          title={`Mark ${groupClass.title} paid by cash (${formatPence(cashPricePence)})`}
+                        >
+                          <Banknote className="w-3 h-3 text-emerald-400" />
+                          <span>
+                            {markingCashAttendanceId === attendance.id
+                              ? 'Recording...'
+                              : cashPricePence !== targetAttendancePricePence
+                              ? `Paid by Cash (${formatPence(cashPricePence)})`
+                              : 'Paid by Cash'}
+                          </span>
                         </button>
                       )}
                     </div>
@@ -1586,37 +1631,63 @@ export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
                       )}
 
                       {/* Cancel & Confirm Link Buttons */}
-                      <div className="flex items-center justify-end space-x-2 pt-1 border-t border-slate-800/80">
-                        <button
-                          type="button"
-                          disabled={isLinkingInline}
-                          onClick={() => {
-                            setLinkingAttendanceId(null);
-                            setInlinePaymentKey('');
-                            setInlineError(null);
-                          }}
-                          className="px-3 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg transition"
-                        >
-                          Cancel
-                        </button>
-                        <button
-                          type="button"
-                          disabled={!inlinePaymentKey || isLinkingInline}
-                          onClick={() => handleConfirmInlineLink(attendance.id, targetAttendancePricePence)}
-                          className="px-3.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-lg shadow transition disabled:opacity-50 disabled:cursor-not-allowed flex items-center space-x-1.5"
-                        >
-                          {isLinkingInline ? (
-                            <>
-                              <RefreshCw className="w-3 h-3 animate-spin" />
-                              <span>Linking...</span>
-                            </>
-                          ) : (
-                            <>
-                              <Check className="w-3 h-3" />
-                              <span>Confirm Link</span>
-                            </>
-                          )}
-                        </button>
+                      <div className="flex items-center justify-between gap-2 flex-wrap pt-1 border-t border-slate-800/80">
+                        {canMarkCash && onMarkClassPaidByCash && (
+                          <button
+                            type="button"
+                            disabled={markingCashAttendanceId === attendance.id || isLinkingInline}
+                            onClick={async () => {
+                              setLinkingAttendanceId(null);
+                              await onMarkClassPaidByCash({
+                                attendanceId: attendance.id,
+                                classId: groupClass.id,
+                                title: groupClass.title,
+                                startDatetime: groupClass.startDatetime,
+                                chargedPence: targetAttendancePricePence,
+                              });
+                            }}
+                            className="px-2.5 py-1 bg-emerald-950/90 hover:bg-emerald-900 text-emerald-300 border border-emerald-700/80 text-xs font-bold rounded-lg transition disabled:opacity-50 inline-flex items-center space-x-1.5"
+                          >
+                            <Banknote className="w-3 h-3 text-emerald-400" />
+                            <span>
+                              {markingCashAttendanceId === attendance.id
+                                ? 'Recording...'
+                                : `Mark Paid by Cash (${formatPence(cashPricePence)})`}
+                            </span>
+                          </button>
+                        )}
+                        <div className="flex items-center space-x-2 ml-auto">
+                          <button
+                            type="button"
+                            disabled={isLinkingInline}
+                            onClick={() => {
+                              setLinkingAttendanceId(null);
+                              setInlinePaymentKey('');
+                              setInlineError(null);
+                            }}
+                            className="px-3 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg transition"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!inlinePaymentKey || isLinkingInline}
+                            onClick={() => handleConfirmInlineLink(attendance.id, targetAttendancePricePence)}
+                            className="px-3.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-lg shadow transition disabled:opacity-50 disabled:cursor-not-allowed flex items-center space-x-1.5"
+                          >
+                            {isLinkingInline ? (
+                              <>
+                                <RefreshCw className="w-3 h-3 animate-spin" />
+                                <span>Linking...</span>
+                              </>
+                            ) : (
+                              <>
+                                <Check className="w-3 h-3" />
+                                <span>Confirm Link</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
                       </div>
                     </div>
                   )}
