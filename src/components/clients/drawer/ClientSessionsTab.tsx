@@ -620,15 +620,11 @@ export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
             Upcoming Scheduled Sessions
           </h3>
           {(() => {
-            const allClientSessions = [
-              ...(profile.upcomingSessions || []),
-              ...(profile.pastSessions || []),
-            ];
-            const cancelledCount = allClientSessions.filter(
-              (s) => s.status === 'CANCELLED_WAIVED' || s.status === 'CANCELLED_CHARGED'
+            const pastWaivedCount = (profile.pastSessions || []).filter(
+              (s) => s.status === 'CANCELLED_WAIVED'
             ).length;
 
-            if (cancelledCount === 0) return null;
+            if (pastWaivedCount === 0) return null;
             return (
               <button
                 type="button"
@@ -642,24 +638,20 @@ export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
                 )}
                 <span>
                   {showCancelled
-                    ? 'Hide Cancelled'
-                    : `Show Waived/Cancelled (${cancelledCount})`}
+                    ? 'Hide Past Waived'
+                    : `Show Past Waived (${pastWaivedCount})`}
                 </span>
               </button>
             );
           })()}
         </div>
 
-        {profile.upcomingSessions.filter(
-          (s) => showCancelled || s.status !== 'CANCELLED_WAIVED'
-        ).length === 0 ? (
+        {profile.upcomingSessions.length === 0 ? (
           <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-500">
             No upcoming sessions scheduled.
           </div>
         ) : (
-          profile.upcomingSessions
-            .filter((s) => showCancelled || s.status !== 'CANCELLED_WAIVED')
-            .map((session) => {
+          profile.upcomingSessions.map((session) => {
               const isCancelled =
                 session.status === 'CANCELLED_WAIVED' || session.status === 'CANCELLED_CHARGED';
               const isBusy = sessionActionLoading === session.id;
@@ -668,7 +660,9 @@ export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
                 <div
                   key={session.id}
                   className={`p-3 bg-slate-950 border rounded-xl text-xs transition ${
-                    isCancelled ? 'border-slate-800/60 opacity-60' : 'border-slate-800'
+                    isCancelled
+                      ? 'border-dashed border-slate-700/80 opacity-80'
+                      : 'border-slate-800'
                   }`}
                 >
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -701,10 +695,14 @@ export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
                             ? 'bg-blue-950 text-blue-300 border border-blue-800'
                             : session.status === 'CANCELLED_CHARGED'
                             ? 'bg-amber-950 text-amber-300 border border-amber-800'
-                            : 'bg-slate-800 text-slate-400 border border-slate-700'
+                            : 'bg-slate-800 text-slate-300 border border-slate-700'
                         }`}
                       >
-                        {session.status === 'CANCELLED_WAIVED' ? 'Waived (£0)' : session.status}
+                        {session.status === 'SCHEDULED'
+                          ? 'Scheduled'
+                          : session.status === 'CANCELLED_WAIVED'
+                          ? 'Cancelled · Waived (£0)'
+                          : 'Cancelled · Charged'}
                       </span>
 
                       {session.status === 'SCHEDULED' || session.status === 'COMPLETED' ? (
@@ -763,7 +761,7 @@ export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
                             className="px-2 py-1 bg-emerald-950/80 hover:bg-emerald-900 text-emerald-300 border border-emerald-800/80 rounded-md text-[10px] font-semibold transition flex items-center space-x-1 disabled:opacity-50"
                           >
                             <RotateCcw className="w-3 h-3" />
-                            <span>Restore</span>
+                            <span>Reinstate</span>
                           </button>
                           <button
                             type="button"

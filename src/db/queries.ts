@@ -907,10 +907,14 @@ export async function getClientProfile360(clientId: string, database = db): Prom
     };
   });
 
-  // Upcoming and past sessions
+  // Upcoming and past sessions (keep future cancelled/charged sessions in upcomingSessions so they can be reinstated directly)
   const now = Date.now();
-  const upcomingSessions = ptSessions.filter((s) => new Date(s.startDatetime).getTime() >= now && s.status === 'SCHEDULED');
-  const pastSessions = ptSessions.filter((s) => s.status !== 'SCHEDULED' || new Date(s.startDatetime).getTime() < now);
+  const upcomingSessions = ptSessions.filter(
+    (s) => new Date(s.startDatetime).getTime() >= now && s.status !== 'COMPLETED'
+  );
+  const pastSessions = ptSessions.filter(
+    (s) => new Date(s.startDatetime).getTime() < now || s.status === 'COMPLETED'
+  );
 
   // Class attendances with group class details (batch fetched if any)
   const classIds = Array.from(new Set(classAttendances.map((a) => a.classId)));

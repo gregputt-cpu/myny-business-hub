@@ -251,4 +251,65 @@ describe('Database Queries & Client 360 Service', () => {
     expect(updated?.secondaryPhone).toBe('07222222222');
     expect(updated?.secondaryEmail).toBe('lorraine@example.com');
   });
+
+  it('keeps future cancelled PT sessions in upcomingSessions so they can be reinstated', async () => {
+    const client = await createClientProfile(
+      {
+        fullName: 'Monday Reinstate Client',
+        ptRatePence: 3000,
+      },
+      testDb
+    );
+
+    const futureMon = new Date(Date.now() + 2 * 86400000).toISOString();
+    const futureWed = new Date(Date.now() + 4 * 86400000).toISOString();
+    const futureFri = new Date(Date.now() + 6 * 86400000).toISOString();
+    const pastSession = new Date(Date.now() - 3 * 86400000).toISOString();
+
+    await testDb.insert(schema.ptSessions).values([
+      {
+        id: 'future-waived',
+        clientId: client.id,
+        startDatetime: futureMon,
+        endDatetime: futureMon,
+        status: 'CANCELLED_WAIVED',
+        chargedRatePence: 0,
+      },
+      {
+        id: 'future-charged',
+        clientId: client.id,
+        startDatetime: futureWed,
+        endDatetime: futureWed,
+        status: 'CANCELLED_CHARGED',
+        chargedRatePence: 3000,
+      },
+      {
+        id: 'future-scheduled',
+        clientId: client.id,
+        startDatetime: futureFri,
+        endDatetime: futureFri,
+        status: 'SCHEDULED',
+        chargedRatePence: 3000,
+      },
+      {
+        id: 'past-waived',
+        clientId: client.id,
+        startDatetime: pastSession,
+        endDatetime: pastSession,
+        status: 'CANCELLED_WAIVED',
+        chargedRatePence: 0,
+      },
+    ]);
+
+    const profile = await getClientProfile360(client.id, testDb);
+    expect(profile).not.toBeNull();
+    if (!profile) return;
+
+    expect(profile.upcomingSessions.map((s) => s.id)).toEqual([
+      'future-waived',
+      'future-charged',
+      'future-scheduled',
+    ]);
+    expect(profile.pastSessions.map((s) => s.id)).toEqual(['past-waived']);
+  });
 });
