@@ -25,6 +25,7 @@ export interface GoogleCalendarStatus {
     createdCount: number;
   } | null;
   redirectUri: string;
+  needsReconnect?: boolean;
 }
 
 export interface GoogleCalendarConnectCardProps {
@@ -66,6 +67,11 @@ export const GoogleCalendarConnectCard: React.FC<GoogleCalendarConnectCardProps>
   onUpdated,
 }) => {
   const isConnected = Boolean(status?.connected);
+  const needsReconnect = Boolean(
+    status?.needsReconnect ||
+      (status?.lastSyncError &&
+        /invalid_grant|expired|reconnect|revoked/i.test(status.lastSyncError))
+  );
   const redirectUri = status?.redirectUri || DEFAULT_REDIRECT_URI;
 
   // Disconnected state
@@ -163,6 +169,47 @@ export const GoogleCalendarConnectCard: React.FC<GoogleCalendarConnectCardProps>
       setConnectError(
         err instanceof Error ? err.message : 'Network error starting Google Calendar OAuth'
       );
+    } finally {
+      setIsConnecting(false);
+    }
+  };
+
+  const handleReconnect = async () => {
+    setSyncFeedback(null);
+    setIsConnecting(true);
+
+    try {
+      const res = await fetch('/api/google-calendar/auth-url', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          redirectUri: status?.redirectUri,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setSyncFeedback({
+          type: 'error',
+          text: data?.error || 'Failed to start Google Calendar reconnection',
+        });
+        return;
+      }
+
+      if (data?.authUrl) {
+        if (typeof window !== 'undefined') {
+          window.location.href = data.authUrl;
+        }
+      } else {
+        setSyncFeedback({
+          type: 'error',
+          text: 'No Google OAuth URL was returned by the server',
+        });
+      }
+    } catch (err) {
+      setSyncFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Network error starting Google Calendar OAuth',
+      });
     } finally {
       setIsConnecting(false);
     }
@@ -285,10 +332,17 @@ export const GoogleCalendarConnectCard: React.FC<GoogleCalendarConnectCardProps>
         </div>
 
         {isConnected ? (
-          <span className="inline-flex items-center gap-1.5 text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-            <span>Direct · Connected</span>
-          </span>
+          needsReconnect ? (
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/40 text-amber-200">
+              <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
+              <span>Reconnect Required</span>
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+              <span>Direct · Connected</span>
+            </span>
+          )
         ) : (
           <span className="inline-flex items-center gap-1.5 text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-300">
             <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
@@ -383,6 +437,12 @@ export const GoogleCalendarConnectCard: React.FC<GoogleCalendarConnectCardProps>
             </div>
           )}
 
+          {needsReconnect && (
+            <p className="text-[11px] text-amber-200/90 bg-amber-500/10 border border-amber-500/25 rounded-lg px-2.5 py-2 leading-relaxed">
+              Tip: In Google Cloud Console → OAuth consent screen, click &quot;Publish App&quot; (Production) so Google stops expiring tokens every 7 days.
+            </p>
+          )}
+
           {/* Local Sync Feedback */}
           {syncFeedback && (
             <div
@@ -403,15 +463,38 @@ export const GoogleCalendarConnectCard: React.FC<GoogleCalendarConnectCardProps>
 
           {/* Action Buttons */}
           <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-            <button
-              type="button"
-              onClick={handleSync}
-              disabled={isSyncing}
-              className="aurora-pill-active font-semibold text-xs px-3.5 py-2 rounded-xl transition-all duration-150 flex items-center gap-2 hover:brightness-110 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed shadow-md"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
-              <span>{isSyncing ? 'Syncing...' : 'Sync Google Calendar'}</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {needsReconnect && (
+                <button
+                  type="button"
+                  onClick={handleReconnect}
+                  disabled={isConnecting}
+                  className="aurora-cta-amber text-slate-950 font-semibold text-xs px-3.5 py-2 rounded-xl transition-all duration-150 flex items-center gap-2 hover:brightness-105 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed shadow-md"
+                >
+                  {isConnecting ? (
+                    <>
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin text-slate-950" />
+                      <span>Reconnecting...</span>
+                    </>
+                  ) : (
+                    <>
+                      <ExternalLink className="w-3.5 h-3.5 text-slate-950" />
+                      <span>Reconnect Google Calendar</span>
+                    </>
+                  )}
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={handleSync}
+                disabled={isSyncing}
+                className="aurora-pill-active font-semibold text-xs px-3.5 py-2 rounded-xl transition-all duration-150 flex items-center gap-2 hover:brightness-110 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed shadow-md"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+                <span>{isSyncing ? 'Syncing...' : 'Sync Google Calendar'}</span>
+              </button>
+            </div>
 
             {confirmingDisconnect ? (
               <div className="flex items-center gap-1.5 bg-rose-950/40 p-1 rounded-xl border border-rose-800/40">

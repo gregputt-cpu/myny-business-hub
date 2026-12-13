@@ -39,8 +39,8 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
     }
     ensureBackgroundSyncStarted();
 
-    // Live sync login & status routes manage their own auth checks
-    if (pathname.startsWith('/api/live-sync')) {
+    // Live sync & standalone auth routes manage their own auth checks
+    if (pathname.startsWith('/api/live-sync') || pathname === '/api/auth/login') {
       const handled = await handleLiveSyncRoutes(req, res, pathname, method);
       if (handled) return true;
     }

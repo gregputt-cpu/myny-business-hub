@@ -57,6 +57,7 @@ export interface DirectGoogleCalendarStatus {
   connected: boolean;
   configured: boolean;
   configuredViaEnv: boolean;
+  needsReconnect?: boolean;
   accountEmail: string | null;
   calendarId: string;
   calendarSummary: string | null;
@@ -229,10 +230,21 @@ export async function getDirectGoogleCalendarStatus(
     }
   }
 
+  const errLower = (lastSyncError || '').toLowerCase();
+  const needsReconnect =
+    connected &&
+    Boolean(
+      errLower.includes('invalid_grant') ||
+        errLower.includes('expired') ||
+        errLower.includes('reconnect') ||
+        errLower.includes('revoked')
+    );
+
   return {
     connected,
     configured: Boolean(config.clientId && config.clientSecret),
     configuredViaEnv: config.configuredViaEnv,
+    needsReconnect,
     accountEmail: accountEmail || null,
     calendarId: config.calendarId,
     calendarSummary: calendarSummary || null,
@@ -475,7 +487,8 @@ export async function getValidGoogleAccessToken(
   const data: any = await res.json().catch(() => ({}));
   if (!res.ok || !data?.access_token) {
     if (data?.error === 'invalid_grant') {
-      const msg = 'Google Calendar connection expired — please reconnect Google Calendar.';
+      const msg =
+        'Google Calendar authorization expired (invalid_grant) — click Reconnect Google Calendar below. To prevent 7-day expiry, publish your Google Cloud OAuth app to Production.';
       await setSyncStateValue(GCAL_KEYS.LAST_SYNC_ERROR, msg, database).catch(() => {});
       await setSyncStateValue(SYNC_KEYS.LAST_CALENDAR_SCAN_ERROR, msg, database).catch(() => {});
       throw new Error(msg);

@@ -1017,21 +1017,32 @@ export function App() {
                 type="button"
                 onClick={() => setIsLiveModalOpen(true)}
                 className={`flex items-center space-x-2 whitespace-nowrap px-2.5 py-1 rounded-xl border transition ${
+                  liveSyncStatus.googleCalendar.needsReconnect ||
                   liveSyncStatus.googleCalendar.lastSyncError
                     ? 'bg-amber-500/10 border-amber-500/35 text-amber-200 hover:bg-amber-500/20'
                     : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200 hover:bg-emerald-500/20 shadow-[0_0_16px_rgba(16,185,129,0.14)]'
                 }`}
-                title="Direct Google Calendar two-way sync active"
+                title={
+                  liveSyncStatus.googleCalendar.needsReconnect
+                    ? 'Google Calendar needs reconnection — click to reconnect'
+                    : 'Direct Google Calendar two-way sync active'
+                }
               >
                 <span
                   className={`w-2 h-2 rounded-full animate-pulse ${
+                    liveSyncStatus.googleCalendar.needsReconnect ||
                     liveSyncStatus.googleCalendar.lastSyncError
                       ? 'bg-amber-400 shadow-[0_0_8px_#F59E0B]'
                       : 'bg-emerald-400 shadow-[0_0_8px_#10B981]'
                   }`}
                 ></span>
                 <span className="text-[11px] sm:text-xs font-semibold">
-                  Google Calendar <span className="font-mono text-emerald-300/90">· Direct</span>
+                  Google Calendar{' '}
+                  {liveSyncStatus.googleCalendar.needsReconnect ? (
+                    <span className="font-mono text-amber-300/90">· Reconnect</span>
+                  ) : (
+                    <span className="font-mono text-emerald-300/90">· Direct</span>
+                  )}
                 </span>
               </button>
             )}

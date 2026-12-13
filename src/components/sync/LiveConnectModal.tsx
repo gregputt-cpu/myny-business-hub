@@ -33,6 +33,8 @@ export interface LiveSyncStatus {
   lastCalendarScanAt?: string | null;
   calendarScanError?: string | null;
   googleCalendar?: GoogleCalendarStatus | null;
+  localAuthConfigured?: boolean;
+  localAuthSource?: 'env' | 'database' | 'none';
 }
 
 export interface LiveConnectModalProps {
@@ -91,6 +93,15 @@ export const LiveConnectModal: React.FC<LiveConnectModalProps> = ({
   const [isDisconnecting, setIsDisconnecting] = useState(false);
   const [confirmingDisconnect, setConfirmingDisconnect] = useState(false);
 
+  const [localPass, setLocalPass] = useState('');
+  const [localPassConfirm, setLocalPassConfirm] = useState('');
+  const [showChangeLocalPass, setShowChangeLocalPass] = useState(false);
+  const [isSavingLocalPass, setIsSavingLocalPass] = useState(false);
+  const [localPassFeedback, setLocalPassFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
   // Close on Escape when not locked
   useEffect(() => {
     if (isLockedGate || !isOpen) return;
@@ -112,6 +123,8 @@ export const LiveConnectModal: React.FC<LiveConnectModalProps> = ({
       setLoginSuccess(null);
       setSyncFeedback(null);
       setConfirmingDisconnect(false);
+      setLocalPassFeedback(null);
+      setShowChangeLocalPass(false);
     }
   }, [isOpen, isLockedGate]);
 
@@ -120,6 +133,7 @@ export const LiveConnectModal: React.FC<LiveConnectModalProps> = ({
   }
 
   const targetUrl = status?.liveUrl || 'https://meyoufitness-gvnumdpq.manus.space';
+  const isLocalLockedGate = isLockedGate && Boolean(status?.localAuthConfigured);
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -130,24 +144,42 @@ export const LiveConnectModal: React.FC<LiveConnectModalProps> = ({
     const trimmedToken = adminToken.trim();
     const trimmedCookie = cookie.trim();
 
-    if (!trimmedPassword && !trimmedToken && !trimmedCookie) {
+    if (isLocalLockedGate) {
+      if (!trimmedPassword) {
+        setLoginError('Please enter your MYNY Admin Password.');
+        return;
+      }
+    } else if (!trimmedPassword && !trimmedToken && !trimmedCookie) {
       setLoginError('Please enter the Website Admin Password or an Advanced token/cookie.');
       return;
     }
 
     setIsSubmitting(true);
-    setSubmittingText('Connecting & syncing live data...');
+    setSubmittingText(isLocalLockedGate ? 'Signing in...' : 'Connecting & syncing live data...');
 
     try {
-      const payload: { password?: string; adminToken?: string; cookie?: string } = {};
-      if (trimmedPassword) {
+      const payload: {
+        password?: string;
+        adminToken?: string;
+        cookie?: string;
+        mode?: 'local' | 'manus';
+      } = {};
+      if (isLocalLockedGate) {
         payload.password = trimmedPassword;
-      }
-      if (trimmedToken) {
-        payload.adminToken = trimmedToken;
-      }
-      if (trimmedCookie) {
-        payload.cookie = trimmedCookie;
+        payload.mode = 'local';
+      } else {
+        if (trimmedPassword) {
+          payload.password = trimmedPassword;
+        }
+        if (trimmedToken) {
+          payload.adminToken = trimmedToken;
+        }
+        if (trimmedCookie) {
+          payload.cookie = trimmedCookie;
+        }
+        if (!isLockedGate) {
+          payload.mode = 'manus';
+        }
       }
 
       const res = await fetch('/api/live-sync/login', {
@@ -269,10 +301,6 @@ export const LiveConnectModal: React.FC<LiveConnectModalProps> = ({
         headers,
       }).catch(() => ({}));
 
-      if (typeof localStorage !== 'undefined') {
-        localStorage.removeItem('myny_app_session_token');
-      }
-
       setConfirmingDisconnect(false);
       onDisconnected();
     } catch (err: any) {
@@ -282,6 +310,84 @@ export const LiveConnectModal: React.FC<LiveConnectModalProps> = ({
     } finally {
       setIsDisconnecting(false);
     }
+  };
+
+  const handleSaveLocalPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLocalPassFeedback(null);
+
+    const trimmedPass = localPass.trim();
+    const trimmedConfirm = localPassConfirm.trim();
+
+    if (trimmedPass.length < 6) {
+      setLocalPassFeedback({
+        type: 'error',
+        text: 'Password must be at least 6 characters.',
+      });
+      return;
+    }
+
+    if (trimmedPass !== trimmedConfirm) {
+      setLocalPassFeedback({
+        type: 'error',
+        text: 'Passwords do not match. Please enter the same password in both fields.',
+      });
+      return;
+    }
+
+    setIsSavingLocalPass(true);
+    try {
+      const token = typeof localStorage !== 'undefined' ? localStorage.getItem('myny_app_session_token') : null;
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      if (token) {
+        headers['Authorization'] = `Bearer ${token}`;
+        headers['x-app-session-token'] = token;
+      }
+
+      const res = await fetch('/api/live-sync/local-password', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ password: trimmedPass }),
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setLocalPassFeedback({
+          type: 'error',
+          text: data?.error || data?.message || 'Failed to save standalone MYNY admin password.',
+        });
+        return;
+      }
+
+      if (data?.appSessionToken && typeof localStorage !== 'undefined') {
+        localStorage.setItem('myny_app_session_token', data.appSessionToken);
+      }
+
+      setLocalPassFeedback({
+        type: 'success',
+        text: 'Standalone MYNY admin password saved. You can now sign in without Manus.',
+      });
+      setLocalPass('');
+      setLocalPassConfirm('');
+      setShowChangeLocalPass(false);
+      (onGoogleCalendarUpdated ?? onConnected)();
+    } catch (err: any) {
+      setLocalPassFeedback({
+        type: 'error',
+        text: err?.message || 'Network error saving standalone MYNY admin password.',
+      });
+    } finally {
+      setIsSavingLocalPass(false);
+    }
+  };
+
+  const handleSignOutLocal = () => {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem('myny_app_session_token');
+    }
+    onDisconnected();
   };
 
   const renderLoginForm = () => (
@@ -302,71 +408,82 @@ export const LiveConnectModal: React.FC<LiveConnectModalProps> = ({
 
       <div className="space-y-1.5">
         <label className="block text-xs font-semibold text-slate-200">
-          Website Admin Password
+          {isLocalLockedGate ? 'MYNY Admin Password' : 'Website Admin Password'}
           <span className="text-amber-400 ml-1">*</span>
         </label>
         <input
           type="password"
           value={password}
           onChange={(e) => setPassword(e.target.value)}
-          placeholder="Enter website admin password..."
+          placeholder={isLocalLockedGate ? 'Enter MYNY admin password...' : 'Enter website admin password...'}
           autoComplete="current-password"
           className="w-full bg-[#05070E]/80 border border-white/15 rounded-xl px-3.5 py-2.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/40 focus:border-emerald-500 transition"
         />
-        <p className="text-[11px] text-slate-400 leading-normal">
-          Greg's admin password for <span className="text-slate-300 font-mono">https://meyoufitness-gvnumdpq.manus.space/admin</span>
-        </p>
-      </div>
-
-      {/* Advanced Toggle */}
-      <div className="pt-1">
-        <button
-          type="button"
-          onClick={() => setShowAdvanced(!showAdvanced)}
-          className="flex items-center gap-1.5 text-[11px] font-medium text-slate-400 hover:text-slate-200 transition"
-        >
-          {showAdvanced ? (
-            <ChevronDown className="w-3.5 h-3.5 text-cyan-400" />
-          ) : (
-            <ChevronRight className="w-3.5 h-3.5 text-cyan-400" />
-          )}
-          <span>Advanced: Paste myny_admin_token or Cookie directly</span>
-        </button>
-
-        {showAdvanced && (
-          <div className="mt-3 space-y-3 p-3.5 rounded-xl aurora-subcard border border-white/10 text-xs animate-in fade-in duration-150">
-            <div className="space-y-1">
-              <label className="text-[11px] font-semibold text-slate-300">
-                MYNY Admin Token (optional)
-              </label>
-              <input
-                type="text"
-                value={adminToken}
-                onChange={(e) => setAdminToken(e.target.value)}
-                placeholder="Paste raw myny_admin_token..."
-                className="w-full bg-[#05070E]/90 border border-white/10 rounded-lg px-3 py-2 text-xs font-mono text-slate-200 placeholder:text-slate-600 focus:outline-none focus:ring-1 focus:ring-cyan-500"
-              />
-            </div>
-
-            <div className="space-y-1">
-              <label className="text-[11px] font-semibold text-slate-300">
-                Session Cookie (optional)
-              </label>
-              <input
-                type="text"
-                value={cookie}
-                onChange={(e) => setCookie(e.target.value)}
-                placeholder="Paste connect.sid cookie string..."
-                className="w-full bg-[#05070E]/90 border border-white/10 rounded-lg px-3 py-2 text-xs font-mono text-slate-200 placeholder:text-slate-600 focus:outline-none focus:ring-1 focus:ring-cyan-500"
-              />
-            </div>
-          </div>
+        {isLocalLockedGate ? (
+          <p className="text-[11px] text-slate-400 leading-normal">
+            Standalone MYNY Hub password (no Manus connection required).
+          </p>
+        ) : (
+          <p className="text-[11px] text-slate-400 leading-normal">
+            Greg's admin password for <span className="text-slate-300 font-mono">https://meyoufitness-gvnumdpq.manus.space/admin</span>
+          </p>
         )}
       </div>
 
+      {/* Advanced Toggle */}
+      {!isLocalLockedGate && (
+        <div className="pt-1">
+          <button
+            type="button"
+            onClick={() => setShowAdvanced(!showAdvanced)}
+            className="flex items-center gap-1.5 text-[11px] font-medium text-slate-400 hover:text-slate-200 transition"
+          >
+            {showAdvanced ? (
+              <ChevronDown className="w-3.5 h-3.5 text-cyan-400" />
+            ) : (
+              <ChevronRight className="w-3.5 h-3.5 text-cyan-400" />
+            )}
+            <span>Advanced: Paste myny_admin_token or Cookie directly</span>
+          </button>
+
+          {showAdvanced && (
+            <div className="mt-3 space-y-3 p-3.5 rounded-xl aurora-subcard border border-white/10 text-xs animate-in fade-in duration-150">
+              <div className="space-y-1">
+                <label className="text-[11px] font-semibold text-slate-300">
+                  MYNY Admin Token (optional)
+                </label>
+                <input
+                  type="text"
+                  value={adminToken}
+                  onChange={(e) => setAdminToken(e.target.value)}
+                  placeholder="Paste raw myny_admin_token..."
+                  className="w-full bg-[#05070E]/90 border border-white/10 rounded-lg px-3 py-2 text-xs font-mono text-slate-200 placeholder:text-slate-600 focus:outline-none focus:ring-1 focus:ring-cyan-500"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-[11px] font-semibold text-slate-300">
+                  Session Cookie (optional)
+                </label>
+                <input
+                  type="text"
+                  value={cookie}
+                  onChange={(e) => setCookie(e.target.value)}
+                  placeholder="Paste connect.sid cookie string..."
+                  className="w-full bg-[#05070E]/90 border border-white/10 rounded-lg px-3 py-2 text-xs font-mono text-slate-200 placeholder:text-slate-600 focus:outline-none focus:ring-1 focus:ring-cyan-500"
+                />
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       <button
         type="submit"
-        disabled={isSubmitting || (!password.trim() && !adminToken.trim() && !cookie.trim())}
+        disabled={
+          isSubmitting ||
+          (isLocalLockedGate ? !password.trim() : !password.trim() && !adminToken.trim() && !cookie.trim())
+        }
         className="w-full aurora-cta-amber font-semibold text-xs text-slate-950 py-3 px-4 rounded-xl shadow-lg transition-all duration-150 flex items-center justify-center gap-2 hover:brightness-105 active:scale-[0.99] disabled:opacity-50 disabled:cursor-not-allowed"
       >
         {isSubmitting ? (
@@ -444,7 +561,9 @@ export const LiveConnectModal: React.FC<LiveConnectModalProps> = ({
               </h2>
               <p className="text-xs text-slate-400 mt-0.5 leading-relaxed">
                 {isLockedGate
-                  ? 'Public host security gate. Sign in with Greg’s Website Admin Password before live client PII, clinical notes, and financial data can load.'
+                  ? isLocalLockedGate
+                    ? 'Sign in with your standalone MYNY Admin Password to unlock client records, schedule, and finances.'
+                    : 'Public host security gate. Sign in with Greg’s Website Admin Password before live client PII, clinical notes, and financial data can load.'
                   : 'Connect Google Calendar directly so diary moves & cancellations sync without Manus.'}
               </p>
             </div>
@@ -476,6 +595,152 @@ export const LiveConnectModal: React.FC<LiveConnectModalProps> = ({
           />
         )}
 
+        {/* Standalone MYNY Admin Login */}
+        {!isLockedGate && (
+          <div className="aurora-subcard rounded-xl p-4 border border-white/10 space-y-3 text-slate-100">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/5 pb-2.5">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 flex items-center justify-center shrink-0">
+                  <Lock className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-xs sm:text-sm font-semibold text-slate-100 tracking-tight">
+                    Standalone MYNY Admin Login
+                  </h3>
+                  {status?.localAuthConfigured && (
+                    <p className="text-[11px] text-slate-400">
+                      {status.localAuthSource === 'env'
+                        ? 'Configured via Railway env'
+                        : 'Saved in MYNY DB'}
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              {status?.localAuthConfigured ? (
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                  <span>Independent of Manus</span>
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-300">
+                  <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
+                  <span>Setup Required Before Leaving Manus</span>
+                </span>
+              )}
+            </div>
+
+            {localPassFeedback && (
+              <div
+                className={`p-2.5 rounded-lg text-xs flex items-start gap-2 ${
+                  localPassFeedback.type === 'success'
+                    ? 'bg-emerald-950/50 border border-emerald-500/40 text-emerald-200'
+                    : 'bg-rose-950/50 border border-rose-800/50 text-rose-300'
+                }`}
+              >
+                {localPassFeedback.type === 'success' ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                )}
+                <span>{localPassFeedback.text}</span>
+              </div>
+            )}
+
+            {!status?.localAuthConfigured || showChangeLocalPass ? (
+              <form onSubmit={handleSaveLocalPassword} className="space-y-2.5 text-xs">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="local-admin-password"
+                      className="text-[11px] font-semibold text-slate-300 block"
+                    >
+                      New Admin Password
+                    </label>
+                    <input
+                      id="local-admin-password"
+                      type="password"
+                      value={localPass}
+                      onChange={(e) => setLocalPass(e.target.value)}
+                      placeholder="At least 6 characters..."
+                      autoComplete="new-password"
+                      className="w-full bg-[#05070E]/90 border border-white/10 rounded-lg px-3 py-2 text-xs text-slate-200 placeholder:text-slate-600 focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="local-admin-password-confirm"
+                      className="text-[11px] font-semibold text-slate-300 block"
+                    >
+                      Confirm Password
+                    </label>
+                    <input
+                      id="local-admin-password-confirm"
+                      type="password"
+                      value={localPassConfirm}
+                      onChange={(e) => setLocalPassConfirm(e.target.value)}
+                      placeholder="Repeat password..."
+                      autoComplete="new-password"
+                      className="w-full bg-[#05070E]/90 border border-white/10 rounded-lg px-3 py-2 text-xs text-slate-200 placeholder:text-slate-600 focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  <button
+                    type="submit"
+                    disabled={isSavingLocalPass}
+                    className="aurora-pill-active font-semibold text-xs px-3.5 py-2 rounded-xl transition-all duration-150 flex items-center gap-2 hover:brightness-110 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed shadow-md"
+                  >
+                    <Lock className="w-3.5 h-3.5" />
+                    <span>{isSavingLocalPass ? 'Saving...' : 'Save Standalone Password'}</span>
+                  </button>
+
+                  {status?.localAuthConfigured && showChangeLocalPass && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowChangeLocalPass(false);
+                        setLocalPass('');
+                        setLocalPassConfirm('');
+                        setLocalPassFeedback(null);
+                      }}
+                      disabled={isSavingLocalPass}
+                      className="text-xs px-3 py-2 rounded-xl text-slate-400 hover:text-slate-200 transition"
+                    >
+                      Cancel
+                    </button>
+                  )}
+                </div>
+              </form>
+            ) : (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLocalPassFeedback(null);
+                    setShowChangeLocalPass(true);
+                  }}
+                  className="text-xs px-3.5 py-2 rounded-xl bg-slate-900/80 hover:bg-white/10 text-slate-200 border border-white/10 transition flex items-center gap-1.5"
+                >
+                  <Lock className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>Change Password</span>
+                </button>
+
+                {status?.publicHostAuthRequired && (
+                  <button
+                    type="button"
+                    onClick={handleSignOutLocal}
+                    className="text-xs px-3 py-2 rounded-xl bg-slate-900/60 hover:bg-rose-950/40 text-slate-300 hover:text-rose-300 border border-white/10 hover:border-rose-500/30 transition"
+                  >
+                    Lock / Sign Out
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         {!isLockedGate && (
           <div className="flex items-center gap-2 pt-1">
             <div className="h-px flex-1 bg-white/10" />
@@ -487,29 +752,33 @@ export const LiveConnectModal: React.FC<LiveConnectModalProps> = ({
         )}
 
         {/* Target live endpoint pill */}
-        <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-slate-950/70 border border-emerald-500/25 text-xs font-mono text-slate-300 w-fit">
-          <span className="relative flex h-2 w-2 shrink-0">
-            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
-            <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500" />
-          </span>
-          <span className="text-slate-400 text-[11px] uppercase tracking-wider font-semibold">Live Target:</span>
-          <span className="text-emerald-300 truncate max-w-[260px] sm:max-w-md font-mono tabular-nums">
-            {targetUrl}
-          </span>
-        </div>
+        {!isLocalLockedGate && (
+          <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-slate-950/70 border border-emerald-500/25 text-xs font-mono text-slate-300 w-fit">
+            <span className="relative flex h-2 w-2 shrink-0">
+              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+              <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500" />
+            </span>
+            <span className="text-slate-400 text-[11px] uppercase tracking-wider font-semibold">Live Target:</span>
+            <span className="text-emerald-300 truncate max-w-[260px] sm:max-w-md font-mono tabular-nums">
+              {targetUrl}
+            </span>
+          </div>
+        )}
 
         {/* Safe Live Mode info box */}
-        <div className="aurora-subcard rounded-xl p-3.5 border border-cyan-500/25 bg-cyan-950/20 text-xs leading-relaxed text-cyan-200/90 flex items-start gap-3">
-          <CheckCircle2 className="w-4 h-4 text-cyan-400 shrink-0 mt-0.5" />
-          <div className="space-y-0.5">
-            <span className="text-[11px] font-semibold text-cyan-300 uppercase tracking-wider block">
-              Safe Live Mode
-            </span>
-            <p>
-              <strong className="text-cyan-100 font-semibold">Two-way live data sync active</strong> · Edits update both systems & Google Calendar/Sheets. Client-facing emails (invoices / payment reminders / PAR-Q invites) stay paused for safety.
-            </p>
+        {!isLocalLockedGate && (
+          <div className="aurora-subcard rounded-xl p-3.5 border border-cyan-500/25 bg-cyan-950/20 text-xs leading-relaxed text-cyan-200/90 flex items-start gap-3">
+            <CheckCircle2 className="w-4 h-4 text-cyan-400 shrink-0 mt-0.5" />
+            <div className="space-y-0.5">
+              <span className="text-[11px] font-semibold text-cyan-300 uppercase tracking-wider block">
+                Safe Live Mode
+              </span>
+              <p>
+                <strong className="text-cyan-100 font-semibold">Two-way live data sync active</strong> · Edits update both systems & Google Calendar/Sheets. Client-facing emails (invoices / payment reminders / PAR-Q invites) stay paused for safety.
+              </p>
+            </div>
           </div>
-        </div>
+        )}
 
         {/* Connected Status Summary Block (when connected and not in security gate) */}
         {status?.connected && !isLockedGate && (

@@ -9,7 +9,13 @@ import {
   setSyncStateValue,
 } from '../db/syncSchemaInit.js';
 import { applyInboundManusPayloads, normalizeDateYmd, toLondonUtcIso } from '../server/sync/manusInboundSync.js';
-import { isPublicHostRequest, SYNC_KEYS } from '../server/sync/manusClient.js';
+import {
+  authenticateLocally,
+  getLocalAdminAuthStatus,
+  isPublicHostRequest,
+  setLocalAdminPassword,
+  SYNC_KEYS,
+} from '../server/sync/manusClient.js';
 import { getPendingOutboxCount, queueOutboundMutation } from '../server/sync/manusOutboundBridge.js';
 import { handleApiRequest } from '../server/apiHandler.js';
 import { seedDatabase } from '../db/seed.js';
@@ -1211,5 +1217,92 @@ describe('Action Centre & Full History Regression Guards', () => {
       .where(eq(schema.bankTransactions.transactionId, 'tx_0000BC9rgKSJUixLHzWuRk'));
     expect(bankAfter.matchedClientId).toBe(joId);
     expect(bankAfter.matchStatus).toBe('MATCHED');
+  });
+
+  it('supports standalone local admin password auth independent of Manus and preserves session on Manus disconnect', async () => {
+    await ensureLiveSyncSchema();
+    await db.run(sql`DELETE FROM sync_state`);
+    await db.run(sql`DELETE FROM sync_outbox`);
+
+    const prevEnvPass = process.env.MYNY_ADMIN_PASSWORD;
+    const prevEnvSecret = process.env.MYNY_APP_SECRET;
+    delete process.env.MYNY_ADMIN_PASSWORD;
+    delete process.env.MYNY_APP_SECRET;
+
+    try {
+      const statusBefore = await getLocalAdminAuthStatus(db);
+      expect(statusBefore.configured).toBe(false);
+
+      // Seed an existing Manus token & pending outbox row + set local password
+      await setSyncStateValue(SYNC_KEYS.LIVE_ADMIN_TOKEN, 'legacy-manus-tok', db);
+      await queueOutboundMutation('CLIENT', 'c-1', 'businesshub.updateClient', { id: 1 }, 'err', db);
+
+      const setRes = await setLocalAdminPassword('MyStandalonePass2026!', db);
+      expect(setRes.appSessionToken.length).toBeGreaterThan(20);
+
+      const statusAfter = await getLocalAdminAuthStatus(db);
+      expect(statusAfter).toEqual({ configured: true, source: 'database' });
+
+      // Wrong password rejected locally without touching Manus
+      const wrongReq = new MockRequest('/api/live-sync/login', 'POST', {
+        host: 'myny-hub.up.railway.app',
+        'content-type': 'application/json',
+      });
+      const wrongRes = new MockResponse();
+      const wrongP = handleApiRequest(wrongReq as any, wrongRes as any);
+      wrongReq.emit('data', Buffer.from(JSON.stringify({ password: 'wrong-password' })));
+      wrongReq.emit('end');
+      await wrongP;
+      expect(wrongRes.statusCode).toBe(401);
+
+      // Correct password succeeds via /api/auth/login with zero Manus call
+      const okReq = new MockRequest('/api/auth/login', 'POST', {
+        host: 'myny-hub.up.railway.app',
+        'content-type': 'application/json',
+      });
+      const okRes = new MockResponse();
+      const okP = handleApiRequest(okReq as any, okRes as any);
+      okReq.emit('data', Buffer.from(JSON.stringify({ password: 'MyStandalonePass2026!' })));
+      okReq.emit('end');
+      await okP;
+      expect(okRes.statusCode).toBe(200);
+      const okJson = JSON.parse(okRes.body);
+      expect(okJson.authMode).toBe('local');
+      expect(okJson.appSessionToken).toBe(setRes.appSessionToken);
+
+      // Disconnecting Manus clears Manus creds & outbox, but keeps local session token valid!
+      const discReq = new MockRequest('/api/live-sync/disconnect', 'POST', {
+        host: 'myny-hub.up.railway.app',
+        authorization: `Bearer ${setRes.appSessionToken}`,
+        'content-type': 'application/json',
+      });
+      const discRes = new MockResponse();
+      const discP = handleApiRequest(discReq as any, discRes as any);
+      discReq.emit('data', Buffer.from(JSON.stringify({})));
+      discReq.emit('end');
+      await discP;
+      expect(discRes.statusCode).toBe(200);
+      expect(await getPendingOutboxCount(db)).toBe(0);
+
+      // Status endpoint still recognizes the admin as authenticated with Manus disconnected!
+      const stReq = new MockRequest('/api/live-sync/status', 'GET', {
+        host: 'myny-hub.up.railway.app',
+        authorization: `Bearer ${setRes.appSessionToken}`,
+      });
+      const stRes = new MockResponse();
+      await handleApiRequest(stReq as any, stRes as any);
+      expect(stRes.statusCode).toBe(200);
+      const stJson = JSON.parse(stRes.body);
+      expect(stJson.connected).toBe(false);
+      expect(stJson.authenticated).toBe(true);
+      expect(stJson.localAuthConfigured).toBe(true);
+
+      // And standalone login continues working after Manus is disconnected
+      const localCheck = await authenticateLocally('MyStandalonePass2026!', db);
+      expect(localCheck?.appSessionToken).toBe(setRes.appSessionToken);
+    } finally {
+      if (prevEnvPass !== undefined) process.env.MYNY_ADMIN_PASSWORD = prevEnvPass;
+      if (prevEnvSecret !== undefined) process.env.MYNY_APP_SECRET = prevEnvSecret;
+    }
   });
 });

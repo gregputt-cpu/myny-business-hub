@@ -11,11 +11,14 @@ import {
   setSyncStateValue,
 } from '../../db/syncSchemaInit.js';
 import {
+  authenticateLocally,
   authenticateWithLiveManus,
   disconnectLiveManus,
+  getLocalAdminAuthStatus,
   hasLiveCredentials,
   isPublicHostRequest,
   LIVE_MANUS_URL,
+  setLocalAdminPassword,
   SYNC_KEYS,
   verifyAppRequestAuth,
 } from '../sync/manusClient.js';
@@ -82,6 +85,7 @@ export async function handleLiveSyncRoutes(
       lastCalendarScanAt,
       calendarScanError,
       googleCalendarRaw,
+      localAuth,
     ] = await Promise.all([
       hasLiveCredentials(),
       getSyncStateValue(SYNC_KEYS.LAST_PULL_AT),
@@ -94,6 +98,7 @@ export async function handleLiveSyncRoutes(
       getSyncStateValue(SYNC_KEYS.LAST_CALENDAR_SCAN_AT),
       getSyncStateValue(SYNC_KEYS.LAST_CALENDAR_SCAN_ERROR),
       getDirectGoogleCalendarStatus(req),
+      getLocalAdminAuthStatus(),
     ]);
 
     const inFlight = getInFlightOutboundCount();
@@ -124,6 +129,8 @@ export async function handleLiveSyncRoutes(
       lastError: lastError || null,
       publicHostAuthRequired,
       authenticated: canViewPrivateSyncData,
+      localAuthConfigured: localAuth.configured,
+      localAuthSource: localAuth.source,
       serverBuildId: getServerBuildId(),
       calendarCancellations: canViewPrivateSyncData ? calendarCancellations : [],
       lastCalendarScanAt: canViewPrivateSyncData
@@ -134,9 +141,40 @@ export async function handleLiveSyncRoutes(
     });
   }
 
-  if (pathname === '/api/live-sync/login' && method === 'POST') {
+  if ((pathname === '/api/live-sync/login' || pathname === '/api/auth/login') && method === 'POST') {
     const body = await parseJsonBody(req);
+    const mode = body?.mode === 'manus' ? 'manus' : body?.mode === 'local' ? 'local' : 'auto';
+    const hasPasswordOnly =
+      typeof body?.password === 'string' &&
+      body.password.trim().length > 0 &&
+      !String(body?.adminToken || '').trim() &&
+      !String(body?.cookie || '').trim();
+
     try {
+      const localAuth = await getLocalAdminAuthStatus();
+
+      if (mode !== 'manus' && hasPasswordOnly) {
+        const localRes = await authenticateLocally(body.password);
+        if (localRes) {
+          ensureBackgroundSyncStarted();
+          return sendJson(res, 200, {
+            success: true,
+            authMode: 'local',
+            appSessionToken: localRes.appSessionToken,
+            message: 'Signed in with MYNY standalone admin password.',
+          });
+        }
+        if (mode === 'local' || localAuth.configured) {
+          return sendJson(res, 401, {
+            error: 'Incorrect MYNY admin password.',
+          });
+        }
+      } else if (mode === 'local') {
+        return sendJson(res, 400, {
+          error: 'Please enter your MYNY admin password.',
+        });
+      }
+
       const authRes = await authenticateWithLiveManus({
         password: body.password,
         adminToken: body.adminToken,
@@ -144,11 +182,12 @@ export async function handleLiveSyncRoutes(
       });
 
       enqueueBackgroundManusSync(() => flushSyncOutbox());
-    const syncSummary = await runInboundLiveSync();
+      const syncSummary = await runInboundLiveSync();
       ensureBackgroundSyncStarted();
 
       return sendJson(res, 200, {
         success: true,
+        authMode: 'manus',
         appSessionToken: authRes.appSessionToken,
         clientCount: authRes.clientCount,
         syncSummary,
@@ -156,7 +195,33 @@ export async function handleLiveSyncRoutes(
     } catch (err: any) {
       const status = Number(err?.statusCode) || 401;
       return sendJson(res, status >= 400 && status < 600 ? status : 401, {
-        error: err?.message || 'Failed to authenticate with live website',
+        error: err?.message || 'Failed to authenticate',
+      });
+    }
+  }
+
+  if (pathname === '/api/live-sync/local-password' && method === 'POST') {
+    if (isPublicHostRequest(req) && !(await verifyAppRequestAuth(req))) {
+      return sendJson(res, 401, {
+        error: 'Admin authentication required',
+        authRequired: true,
+      });
+    }
+
+    const body = await parseJsonBody(req);
+    try {
+      const result = await setLocalAdminPassword(String(body?.password || ''));
+      const localAuth = await getLocalAdminAuthStatus();
+      return sendJson(res, 200, {
+        success: true,
+        localAuthConfigured: localAuth.configured,
+        localAuthSource: localAuth.source,
+        appSessionToken: result.appSessionToken,
+      });
+    } catch (err: any) {
+      const status = Number(err?.statusCode) || 400;
+      return sendJson(res, status >= 400 && status < 600 ? status : 400, {
+        error: err?.message || 'Failed to save local admin password',
       });
     }
   }
@@ -324,8 +389,9 @@ export async function handleLiveSyncRoutes(
       });
     }
 
-    await disconnectLiveManus();
-    return sendJson(res, 200, { success: true });
+    const body = await parseJsonBody(req).catch(() => ({}));
+    await disconnectLiveManus({ clearOutbox: body?.clearOutbox !== false });
+    return sendJson(res, 200, { success: true, preservedSession: true });
   }
 
   return false;

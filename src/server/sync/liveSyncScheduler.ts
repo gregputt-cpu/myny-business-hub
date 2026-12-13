@@ -14,6 +14,7 @@ import {
 let started = false;
 let timer: ReturnType<typeof setTimeout> | null = null;
 let tickCount = 0;
+let lastLoggedGcalError: string | null = null;
 
 /**
  * Ensures the bi-directional background sync loop is running in production/dev.
@@ -41,7 +42,26 @@ export function ensureBackgroundSyncStarted(): void {
         await setSyncStateValue(SYNC_KEYS.DATA_VERSION, String(Date.now())).catch(() => {});
       }
       if (await isDirectGoogleCalendarConnected()) {
-        await syncGoogleCalendarDirect({ force: false }).catch(() => {});
+        try {
+          const gcalRes = await syncGoogleCalendarDirect({ force: false });
+          if (gcalRes.calendarScanError) {
+            if (gcalRes.calendarScanError !== lastLoggedGcalError) {
+              lastLoggedGcalError = gcalRes.calendarScanError;
+              console.warn('[Direct Google Calendar Sync Error]:', gcalRes.calendarScanError);
+            }
+          } else if (gcalRes.scanned) {
+            if (lastLoggedGcalError !== null) {
+              console.log('[Direct Google Calendar Sync]: Recovered and synced cleanly.');
+            }
+            lastLoggedGcalError = null;
+          }
+        } catch (err: any) {
+          const msg = err?.message || String(err);
+          if (msg !== lastLoggedGcalError) {
+            lastLoggedGcalError = msg;
+            console.warn('[Direct Google Calendar Sync Error]:', msg);
+          }
+        }
       }
       if (await hasLiveCredentials()) {
         await runInboundLiveSync({ recentOnly: currentTick > 0 && currentTick % 10 !== 0 });

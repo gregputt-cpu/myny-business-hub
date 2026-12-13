@@ -139,4 +139,63 @@ describe('LiveConnectModal Component', () => {
     expect(html).toContain('aurora-pill-active');
     expect(html).toContain('tabular-nums');
   });
+
+  it('renders standalone MYNY Admin Password lock gate without Manus references when localAuthConfigured is true', () => {
+    const html = renderToString(
+      React.createElement(LiveConnectModal, {
+        isOpen: false,
+        isLockedGate: true,
+        status: {
+          ...mockStatusDisconnected,
+          localAuthConfigured: true,
+          localAuthSource: 'database',
+        },
+        onClose: vi.fn(),
+        onConnected: vi.fn(),
+        onDisconnected: vi.fn(),
+      })
+    );
+
+    expect(html).toContain('MYNY Admin Security Gate');
+    expect(html).toContain('MYNY Admin Password');
+    expect(html).toContain('Unlock MYNY Admin Access');
+    expect(html).not.toContain('Live Target:');
+    expect(html).not.toContain('Safe Live Mode');
+    expect(html).not.toContain('myny_admin_token');
+  });
+
+  it('renders Standalone MYNY Admin Login card and Google Calendar Reconnect CTA when token expired', () => {
+    const html = renderToString(
+      React.createElement(LiveConnectModal, {
+        isOpen: true,
+        isLockedGate: false,
+        status: {
+          ...mockStatusConnected,
+          localAuthConfigured: true,
+          localAuthSource: 'env',
+          googleCalendar: {
+            connected: true,
+            configured: true,
+            configuredViaEnv: false,
+            needsReconnect: true,
+            accountEmail: 'greg@example.com',
+            calendarId: 'primary',
+            calendarSummary: 'PT Diary',
+            lastSyncAt: '2026-12-03T17:54:54.573Z',
+            lastSyncError: 'Google Calendar authorization expired (invalid_grant)',
+            lastSyncSummary: { rescheduledCount: 0, cancelledCount: 0, createdCount: 0 },
+            redirectUri: 'https://myny-hub-production.up.railway.app/api/google-calendar/callback',
+          },
+        },
+        onClose: vi.fn(),
+        onConnected: vi.fn(),
+        onDisconnected: vi.fn(),
+      })
+    );
+
+    expect(html).toContain('Standalone MYNY Admin Login');
+    expect(html).toContain('Independent of Manus');
+    expect(html).toContain('Reconnect Required');
+    expect(html).toContain('Reconnect Google Calendar');
+  });
 });
