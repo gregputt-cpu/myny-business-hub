@@ -5,6 +5,10 @@ import { eq } from 'drizzle-orm';
 import * as schema from '../db/schema.js';
 import { ensureLiveSyncSchema } from '../db/syncSchemaInit.js';
 import {
+  GCAL_KEYS,
+  syncGoogleCalendarVirtualClasses,
+} from '../server/sync/googleCalendarDirect.js';
+import {
   buildCloudflareClassSnapshot,
   isWeybridgeGroupClassTitle,
   pushCloudflareClassSnapshot,
@@ -600,5 +604,93 @@ describe('Cloudflare Website Two-Way Sync Engine', () => {
     const postSnapshot = await buildCloudflareClassSnapshot(testDb);
     expect(postSnapshot.clients[0].ptBalancePence).toBe(12000);
     expect(postSnapshot.clients[0].ptMetricText).toBe('3 PT sessions remaining');
+  });
+
+  it('extracts Virtual HIIT classes and Zoom links from Google Calendar Classes calendar', async () => {
+    const nowMs = Date.UTC(2026, 11, 13, 12, 0, 0);
+    await testDb.insert(schema.syncState).values([
+      { key: GCAL_KEYS.ACCESS_TOKEN, value: 'test-access-token' },
+      { key: GCAL_KEYS.REFRESH_TOKEN, value: 'test-refresh-token' },
+      { key: GCAL_KEYS.TOKEN_EXPIRES_AT, value: String(Date.now() + 3600_000) },
+    ]);
+
+    const fakeFetch: typeof fetch = async (input) => {
+      const urlStr = String(input);
+      if (urlStr.includes('/users/me/calendarList')) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              { id: 'primary-cal', summary: 'Main calendar', accessRole: 'owner', primary: true },
+              {
+                id: 'classes-cal-id',
+                summary: 'Classes',
+                accessRole: 'owner',
+                primary: false,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (urlStr.includes('/calendars/classes-cal-id/events')) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                id: 'ev-mon-hiit',
+                status: 'confirmed',
+                summary: 'Monday - Virtual HIIT',
+                start: { dateTime: '2026-12-14T07:00:00Z' },
+                end: { dateTime: '2026-12-14T07:30:00Z' },
+                conferenceData: {
+                  conferenceId: '81623481648',
+                  entryPoints: [
+                    {
+                      entryPointType: 'video',
+                      uri: 'https://us05web.zoom.us/j/81623481648?pwd=abc',
+                      meetingCode: '81623481648',
+                      passcode: 'd7XML3',
+                    },
+                  ],
+                },
+              },
+              {
+                id: 'ev-tue-metafit',
+                status: 'confirmed',
+                summary: 'MetaFit',
+                start: { dateTime: '2026-12-15T07:30:00Z' },
+                end: { dateTime: '2026-12-15T08:00:00Z' },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      throw new Error(`Unexpected URL: ${urlStr}`);
+    };
+
+    const synced = await syncGoogleCalendarVirtualClasses({
+      database: testDb,
+      fetchFn: fakeFetch,
+      nowMs,
+    });
+
+    expect(synced).toHaveLength(1);
+    expect(synced[0]).toMatchObject({
+      id: 'gcal_ev-mon-hiit',
+      googleEventId: 'ev-mon-hiit',
+      title: 'Monday - Virtual HIIT',
+      classDate: '2026-12-14',
+      startTime: '07:00',
+      durationMinutes: 30,
+      priceGbp: 4,
+      zoomMeetingId: '81623481648',
+      zoomJoinUrl: 'https://us05web.zoom.us/j/81623481648?pwd=abc',
+      zoomPasscode: 'd7XML3',
+    });
+
+    const snapshot = await buildCloudflareClassSnapshot(testDb);
+    expect(snapshot.virtualClasses).toHaveLength(1);
+    expect(snapshot.virtualClasses[0].id).toBe('gcal_ev-mon-hiit');
   });
 });

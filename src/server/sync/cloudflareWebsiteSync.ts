@@ -16,6 +16,12 @@ import {
 } from '../../core/classPricing.js';
 import { formatTimeUK, getISOWeekKey, toDateKey } from '../../core/dates.js';
 import { calculateClientLedger } from '../../core/ledger.js';
+import {
+  getCachedGoogleVirtualClasses,
+  isDirectGoogleCalendarConnected,
+  syncGoogleCalendarVirtualClasses,
+  type SyncedGoogleVirtualClass,
+} from './googleCalendarDirect.js';
 
 export const CLOUDFLARE_SYNC_KEYS = {
   LAST_PUSH_AT: 'cloudflare_last_push_at',
@@ -79,6 +85,7 @@ export interface CloudflareClassSnapshotPayload {
   syncedAt: number;
   clients: CloudflareClientSnapshot[];
   attendances: CloudflareAttendanceSnapshot[];
+  virtualClasses: SyncedGoogleVirtualClass[];
 }
 
 export interface IncomingCloudflareBookingPayload {
@@ -533,10 +540,13 @@ export async function buildCloudflareClassSnapshot(
     attendancesOut.push(...clientAttRows);
   }
 
+  const virtualClasses = await getCachedGoogleVirtualClasses(database);
+
   return {
     syncedAt: Date.now(),
     clients: clientsOut,
     attendances: attendancesOut,
+    virtualClasses,
   };
 }
 
@@ -548,10 +558,18 @@ export async function pushCloudflareClassSnapshot(
   unchanged?: boolean;
   clientsSynced?: number;
   attendancesSynced?: number;
+  virtualClassesSynced?: number;
   error?: string;
 }> {
   if (!isCloudflareSyncConfigured()) {
     return { skipped: true };
+  }
+
+  if (options.force && (await isDirectGoogleCalendarConnected(database).catch(() => false))) {
+    await syncGoogleCalendarVirtualClasses({
+      database,
+      fetchFn: options.fetchFn,
+    }).catch(() => []);
   }
 
   const { siteUrl, secret } = getCloudflareSyncConfig();
@@ -562,6 +580,7 @@ export async function pushCloudflareClassSnapshot(
       JSON.stringify({
         clients: snapshot.clients,
         attendances: snapshot.attendances,
+        virtualClasses: snapshot.virtualClasses,
       })
     )
     .digest('hex');

@@ -9,6 +9,11 @@ import {
   receiveCloudflareClientEmailUpdate,
   verifyCloudflareSyncSecret,
 } from '../sync/cloudflareWebsiteSync.js';
+import {
+  getCachedGoogleVirtualClasses,
+  isDirectGoogleCalendarConnected,
+  syncGoogleCalendarVirtualClasses,
+} from '../sync/googleCalendarDirect.js';
 import { parseJsonBody, sendJson } from '../utils.js';
 
 async function isAuthorizedCloudflareOrAdmin(req: IncomingMessage): Promise<boolean> {
@@ -78,6 +83,19 @@ export async function handleCloudflareSyncRoutes(
       return sendJson(res, status, result);
     }
     return sendJson(res, 200, result);
+  }
+
+  if (pathname === '/api/cloudflare-sync/virtual-classes' && method === 'GET') {
+    if (!(await isAuthorizedCloudflareOrAdmin(req))) {
+      return sendJson(res, 401, { error: 'Unauthorized' });
+    }
+    const reqUrl = new URL(req.url || pathname, 'http://localhost');
+    const refresh = reqUrl.searchParams.get('refresh') === '1';
+    let classes = await getCachedGoogleVirtualClasses();
+    if ((refresh || classes.length === 0) && (await isDirectGoogleCalendarConnected().catch(() => false))) {
+      classes = await syncGoogleCalendarVirtualClasses().catch(() => classes);
+    }
+    return sendJson(res, 200, { ok: true, classes });
   }
 
   return false;

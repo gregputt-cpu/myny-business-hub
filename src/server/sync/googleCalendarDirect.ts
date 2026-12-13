@@ -14,6 +14,7 @@ import {
   autoCompletePastScheduledPtSessions,
   resolveRestoredPtSessionRate,
 } from '../../db/scheduleQueries.js';
+import { isVirtualHiitClass } from '../../core/classPricing.js';
 import { SYNC_KEYS } from './manusClient.js';
 import {
   dismissCalendarCancellationNotices,
@@ -35,6 +36,8 @@ export const GCAL_KEYS = {
   LAST_SYNC_ERROR: 'gcal_last_sync_error',
   LAST_SYNC_SUMMARY: 'gcal_last_sync_summary',
   GRANTED_SCOPES: 'gcal_granted_scopes',
+  CLASSES_CALENDAR_ID: 'gcal_classes_calendar_id',
+  VIRTUAL_CLASSES_JSON: 'gcal_virtual_classes_json',
 } as const;
 
 const GOOGLE_AUTH_ENDPOINT = 'https://accounts.google.com/o/oauth2/v2/auth';
@@ -1390,6 +1393,8 @@ export async function syncGoogleCalendarDirect(options?: {
       await setSyncStateValue(SYNC_KEYS.LAST_CALENDAR_SCAN_ERROR, '', database).catch(() => {});
       await setSyncStateValue(GCAL_KEYS.LAST_SYNC_SUMMARY, JSON.stringify(summaryObj), database);
 
+      await syncGoogleCalendarVirtualClasses({ database, fetchFn, nowMs }).catch(() => []);
+
       if (
         rescheduledSessions.length +
           recordedCancelled.length +
@@ -1437,6 +1442,204 @@ export async function syncGoogleCalendarDirect(options?: {
   }
 
   return run();
+}
+
+export interface SyncedGoogleVirtualClass {
+  id: string;
+  googleEventId: string;
+  title: string;
+  classDate: string;
+  startTime: string;
+  durationMinutes: number;
+  priceGbp: number;
+  capacity: number;
+  timezone: string;
+  zoomMeetingId: string;
+  zoomJoinUrl: string;
+  zoomPasscode: string;
+}
+
+export async function getCachedGoogleVirtualClasses(
+  database: typeof db = db
+): Promise<SyncedGoogleVirtualClass[]> {
+  try {
+    const raw = await getSyncStateValue(GCAL_KEYS.VIRTUAL_CLASSES_JSON, database);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const cutoffDate = formatInTimeZone(
+      new Date(Date.now() - 86400000),
+      'Europe/London',
+      'yyyy-MM-dd'
+    );
+    return parsed
+      .filter(
+        (c): c is SyncedGoogleVirtualClass =>
+          Boolean(c?.id && c?.classDate && c.classDate >= cutoffDate)
+      )
+      .sort((a, b) =>
+        `${a.classDate} ${a.startTime}`.localeCompare(`${b.classDate} ${b.startTime}`)
+      );
+  } catch {
+    return [];
+  }
+}
+
+function extractZoomFromGoogleEvent(ev: any): {
+  zoomMeetingId: string;
+  zoomJoinUrl: string;
+  zoomPasscode: string;
+} {
+  const entryPoints = Array.isArray(ev?.conferenceData?.entryPoints)
+    ? ev.conferenceData.entryPoints
+    : [];
+  const videoEp =
+    entryPoints.find((ep: any) => ep?.entryPointType === 'video' && ep?.uri) ||
+    entryPoints.find((ep: any) => String(ep?.uri || '').includes('zoom.us')) ||
+    null;
+
+  let zoomJoinUrl = String(videoEp?.uri || '').trim();
+  let zoomMeetingId = String(
+    videoEp?.meetingCode ||
+      ev?.conferenceData?.conferenceId ||
+      ev?.extendedProperties?.shared?.meetingId ||
+      ''
+  ).trim();
+  const zoomPasscode = String(videoEp?.passcode || '').trim();
+
+  if (!zoomJoinUrl) {
+    const searchable = `${ev?.description || ''} ${ev?.location || ''}`;
+    const urlMatch = searchable.match(/https?:\/\/[a-z0-9.-]*zoom\.us\/j\/[^\s<"']+/i);
+    if (urlMatch) {
+      zoomJoinUrl = urlMatch[0];
+    }
+  }
+  if (!zoomMeetingId && zoomJoinUrl) {
+    const idMatch = zoomJoinUrl.match(/\/j\/(\d{9,13})/);
+    if (idMatch) zoomMeetingId = idMatch[1];
+  }
+
+  return { zoomMeetingId, zoomJoinUrl, zoomPasscode };
+}
+
+export async function syncGoogleCalendarVirtualClasses(options?: {
+  database?: typeof db;
+  fetchFn?: typeof fetch;
+  nowMs?: number;
+}): Promise<SyncedGoogleVirtualClass[]> {
+  const database = options?.database ?? db;
+  const fetchFn = options?.fetchFn ?? fetch;
+  const nowMs = options?.nowMs ?? Date.now();
+
+  if (database === db) {
+    await ensureLiveSyncSchema();
+  }
+
+  if (!(await isDirectGoogleCalendarConnected(database))) {
+    return getCachedGoogleVirtualClasses(database);
+  }
+
+  const token = await getValidGoogleAccessToken(database, fetchFn);
+  let classesCalId = (
+    (await getSyncStateValue(GCAL_KEYS.CLASSES_CALENDAR_ID, database).catch(() => null)) ||
+    ''
+  ).trim();
+
+  if (!classesCalId) {
+    const cals = await listGoogleCalendars(database, fetchFn);
+    const exactMatch = cals.find(
+      (c) => String(c.summary || '').trim().toLowerCase() === 'classes'
+    );
+    const partialMatch =
+      exactMatch ||
+      cals.find((c) => String(c.summary || '').toLowerCase().includes('classes'));
+    if (!partialMatch) {
+      return [];
+    }
+    classesCalId = partialMatch.id;
+    await setSyncStateValue(GCAL_KEYS.CLASSES_CALENDAR_ID, classesCalId, database).catch(
+      () => {}
+    );
+  }
+
+  const timeMin = new Date(nowMs - 2 * 3600000).toISOString();
+  const timeMax = new Date(nowMs + 90 * 86400000).toISOString();
+  const events: any[] = [];
+  let pageToken: string | undefined;
+
+  do {
+    const qs = new URLSearchParams({
+      singleEvents: 'true',
+      orderBy: 'startTime',
+      maxResults: '250',
+      timeMin,
+      timeMax,
+    });
+    if (pageToken) qs.set('pageToken', pageToken);
+
+    const res = await fetchFn(
+      `${GOOGLE_CALENDAR_API_BASE}/calendars/${encodeURIComponent(
+        classesCalId
+      )}/events?${qs.toString()}`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    const data: any = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(
+        data?.error?.message || `Failed to read Classes calendar events (${res.status})`
+      );
+    }
+    if (Array.isArray(data?.items)) {
+      events.push(...data.items);
+    }
+    pageToken = data?.nextPageToken;
+  } while (pageToken);
+
+  const virtualClasses: SyncedGoogleVirtualClass[] = [];
+  for (const ev of events) {
+    if (!ev || ev.status === 'cancelled' || !ev.start?.dateTime) continue;
+    const summary = String(ev.summary || '').trim();
+    if (!isVirtualHiitClass(summary)) continue;
+
+    const startDate = new Date(ev.start.dateTime);
+    if (Number.isNaN(startDate.getTime())) continue;
+    const endDate = ev.end?.dateTime ? new Date(ev.end.dateTime) : null;
+    const durationMinutes =
+      endDate && !Number.isNaN(endDate.getTime()) && endDate.getTime() > startDate.getTime()
+        ? Math.max(15, Math.round((endDate.getTime() - startDate.getTime()) / 60000))
+        : 30;
+
+    const { zoomMeetingId, zoomJoinUrl, zoomPasscode } = extractZoomFromGoogleEvent(ev);
+    const googleEventId = String(ev.id || '').trim();
+    if (!googleEventId) continue;
+
+    virtualClasses.push({
+      id: `gcal_${googleEventId}`,
+      googleEventId,
+      title: summary,
+      classDate: formatInTimeZone(startDate, 'Europe/London', 'yyyy-MM-dd'),
+      startTime: formatInTimeZone(startDate, 'Europe/London', 'HH:mm'),
+      durationMinutes,
+      priceGbp: 4,
+      capacity: 25,
+      timezone: 'Europe/London',
+      zoomMeetingId,
+      zoomJoinUrl,
+      zoomPasscode,
+    });
+  }
+
+  virtualClasses.sort((a, b) =>
+    `${a.classDate} ${a.startTime}`.localeCompare(`${b.classDate} ${b.startTime}`)
+  );
+
+  await setSyncStateValue(
+    GCAL_KEYS.VIRTUAL_CLASSES_JSON,
+    JSON.stringify(virtualClasses),
+    database
+  ).catch(() => {});
+
+  return virtualClasses;
 }
 
 // ---------------------------------------------------------------------------
