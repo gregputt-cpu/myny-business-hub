@@ -34,6 +34,11 @@ import {
   syncGoogleCalendarDirect,
 } from '../sync/googleCalendarDirect.js';
 import {
+  getDirectMonzoSheetStatus,
+  isDirectMonzoSheetConfigured,
+  syncMonzoFromGoogleSheet,
+} from '../sync/monzoSheetDirect.js';
+import {
   autoCompletePastScheduledPtSessions,
   resolveRestoredPtSessionRate,
 } from '../../db/scheduleQueries.js';
@@ -85,6 +90,7 @@ export async function handleLiveSyncRoutes(
       lastCalendarScanAt,
       calendarScanError,
       googleCalendarRaw,
+      monzoSheetRaw,
       localAuth,
     ] = await Promise.all([
       hasLiveCredentials(),
@@ -98,6 +104,7 @@ export async function handleLiveSyncRoutes(
       getSyncStateValue(SYNC_KEYS.LAST_CALENDAR_SCAN_AT),
       getSyncStateValue(SYNC_KEYS.LAST_CALENDAR_SCAN_ERROR),
       getDirectGoogleCalendarStatus(req),
+      getDirectMonzoSheetStatus(),
       getLocalAdminAuthStatus(),
     ]);
 
@@ -111,6 +118,14 @@ export async function handleLiveSyncRoutes(
           ...googleCalendarRaw,
           accountEmail: null,
           calendarSummary: null,
+          lastSyncError: null,
+        };
+
+    const safeMonzoSheet = canViewPrivateSyncData
+      ? monzoSheetRaw
+      : {
+          ...monzoSheetRaw,
+          spreadsheetId: null,
           lastSyncError: null,
         };
 
@@ -138,6 +153,7 @@ export async function handleLiveSyncRoutes(
         : null,
       calendarScanError: canViewPrivateSyncData ? effectiveCalendarScanError : null,
       googleCalendar: safeGoogleCalendar,
+      monzoSheet: safeMonzoSheet,
     });
   }
 
@@ -234,9 +250,10 @@ export async function handleLiveSyncRoutes(
       });
     }
 
-    const [hasManus, hasGcal] = await Promise.all([
+    const [hasManus, hasGcal, hasMonzoSheet] = await Promise.all([
       hasLiveCredentials(),
       isDirectGoogleCalendarConnected(),
+      isDirectMonzoSheetConfigured(),
     ]);
 
     if (!hasManus && !hasGcal) {
@@ -251,6 +268,8 @@ export async function handleLiveSyncRoutes(
     const gcalResult = hasGcal
       ? await syncGoogleCalendarDirect({ force: forceCalendarScan })
       : null;
+    const monzoSheetResult =
+      hasGcal && hasMonzoSheet ? await syncMonzoFromGoogleSheet({ force: true }) : null;
     await autoCompletePastScheduledPtSessions().catch(() => 0);
 
     let syncSummary: any = {
@@ -291,6 +310,16 @@ export async function handleLiveSyncRoutes(
         calendarRescheduledSessions: gcalResult.rescheduledSessions,
         calendarCreatedCount: gcalResult.createdCount,
         calendarScanError: gcalResult.calendarScanError ?? syncSummary.calendarScanError ?? null,
+        dataVersion: (await getSyncStateValue(SYNC_KEYS.DATA_VERSION)) || syncSummary.dataVersion,
+      };
+    }
+
+    if (monzoSheetResult) {
+      syncSummary = {
+        ...syncSummary,
+        bankTxSynced: (syncSummary.bankTxSynced || 0) + (monzoSheetResult.insertedCount || 0),
+        monzoSheetInsertedCount: monzoSheetResult.insertedCount || 0,
+        monzoSheetError: monzoSheetResult.syncError || null,
         dataVersion: (await getSyncStateValue(SYNC_KEYS.DATA_VERSION)) || syncSummary.dataVersion,
       };
     }

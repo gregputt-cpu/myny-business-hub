@@ -16,6 +16,10 @@ import {
   GoogleCalendarConnectCard,
   type GoogleCalendarStatus,
 } from './GoogleCalendarConnectCard';
+import {
+  MonzoSheetConnectCard,
+  type MonzoSheetStatus,
+} from './MonzoSheetConnectCard';
 
 export interface LiveSyncStatus {
   connected: boolean;
@@ -33,6 +37,7 @@ export interface LiveSyncStatus {
   lastCalendarScanAt?: string | null;
   calendarScanError?: string | null;
   googleCalendar?: GoogleCalendarStatus | null;
+  monzoSheet?: MonzoSheetStatus | null;
   localAuthConfigured?: boolean;
   localAuthSource?: 'env' | 'database' | 'none';
 }
@@ -585,6 +590,21 @@ export const LiveConnectModal: React.FC<LiveConnectModalProps> = ({
         {!isLockedGate && (
           <GoogleCalendarConnectCard
             status={status?.googleCalendar}
+            onUpdated={() => {
+              if (onGoogleCalendarUpdated) {
+                onGoogleCalendarUpdated();
+              } else {
+                onConnected();
+              }
+            }}
+          />
+        )}
+
+        {/* Direct Monzo Google Sheet Feed (standalone from Manus) */}
+        {!isLockedGate && (
+          <MonzoSheetConnectCard
+            status={status?.monzoSheet}
+            googleConnected={Boolean(status?.googleCalendar?.connected)}
             onUpdated={() => {
               if (onGoogleCalendarUpdated) {
                 onGoogleCalendarUpdated();

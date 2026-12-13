@@ -34,13 +34,15 @@ export const GCAL_KEYS = {
   LAST_SYNC_AT: 'gcal_last_sync_at',
   LAST_SYNC_ERROR: 'gcal_last_sync_error',
   LAST_SYNC_SUMMARY: 'gcal_last_sync_summary',
+  GRANTED_SCOPES: 'gcal_granted_scopes',
 } as const;
 
 const GOOGLE_AUTH_ENDPOINT = 'https://accounts.google.com/o/oauth2/v2/auth';
 const GOOGLE_TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token';
 const GOOGLE_REVOKE_ENDPOINT = 'https://oauth2.googleapis.com/revoke';
 const GOOGLE_CALENDAR_API_BASE = 'https://www.googleapis.com/calendar/v3';
-const GOOGLE_CALENDAR_SCOPE = 'https://www.googleapis.com/auth/calendar';
+const GOOGLE_CALENDAR_SCOPE =
+  'https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/spreadsheets.readonly';
 
 const ISO_DOW_TO_RRULE_DAY = ['', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA', 'SU'] as const;
 
@@ -384,6 +386,10 @@ export async function handleGoogleOAuthCallback(
   if (tokenJson.refresh_token) {
     await setSyncStateValue(GCAL_KEYS.REFRESH_TOKEN, String(tokenJson.refresh_token), database);
   }
+  if (typeof tokenJson.scope === 'string' && tokenJson.scope.trim()) {
+    await setSyncStateValue(GCAL_KEYS.GRANTED_SCOPES, tokenJson.scope.trim(), database);
+  }
+  await setSyncStateValue('monzo_sheet_last_sync_error', '', database).catch(() => {});
 
   let accountEmail: string | null = null;
   let calendarSummary = 'Primary Calendar';
@@ -505,6 +511,9 @@ export async function getValidGoogleAccessToken(
   if (data.refresh_token) {
     await setSyncStateValue(GCAL_KEYS.REFRESH_TOKEN, String(data.refresh_token), database);
   }
+  if (typeof data.scope === 'string' && data.scope.trim()) {
+    await setSyncStateValue(GCAL_KEYS.GRANTED_SCOPES, data.scope.trim(), database);
+  }
 
   return String(data.access_token);
 }
@@ -563,6 +572,7 @@ export async function disconnectGoogleCalendar(
     GCAL_KEYS.LAST_SYNC_AT,
     GCAL_KEYS.LAST_SYNC_ERROR,
     GCAL_KEYS.LAST_SYNC_SUMMARY,
+    GCAL_KEYS.GRANTED_SCOPES,
   ];
   await database.delete(schema.syncState).where(inArray(schema.syncState.key, keysToDelete));
   await setSyncStateValue(SYNC_KEYS.LAST_CALENDAR_SCAN_ERROR, '', database).catch(() => {});

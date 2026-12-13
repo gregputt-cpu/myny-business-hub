@@ -4,6 +4,10 @@ import {
   isDirectGoogleCalendarConnected,
   syncGoogleCalendarDirect,
 } from './googleCalendarDirect.js';
+import {
+  isDirectMonzoSheetConfigured,
+  syncMonzoFromGoogleSheet,
+} from './monzoSheetDirect.js';
 import { autoCompletePastScheduledPtSessions } from '../../db/scheduleQueries.js';
 import { setSyncStateValue } from '../../db/syncSchemaInit.js';
 import {
@@ -15,6 +19,7 @@ let started = false;
 let timer: ReturnType<typeof setTimeout> | null = null;
 let tickCount = 0;
 let lastLoggedGcalError: string | null = null;
+let lastLoggedMonzoSheetError: string | null = null;
 
 /**
  * Ensures the bi-directional background sync loop is running in production/dev.
@@ -60,6 +65,28 @@ export function ensureBackgroundSyncStarted(): void {
           if (msg !== lastLoggedGcalError) {
             lastLoggedGcalError = msg;
             console.warn('[Direct Google Calendar Sync Error]:', msg);
+          }
+        }
+        if (await isDirectMonzoSheetConfigured()) {
+          try {
+            const monzoRes = await syncMonzoFromGoogleSheet({ force: false });
+            if (monzoRes.syncError) {
+              if (monzoRes.syncError !== lastLoggedMonzoSheetError) {
+                lastLoggedMonzoSheetError = monzoRes.syncError;
+                console.warn('[Direct Monzo Sheet Sync Error]:', monzoRes.syncError);
+              }
+            } else if (monzoRes.scanned) {
+              if (lastLoggedMonzoSheetError !== null) {
+                console.log('[Direct Monzo Sheet Sync]: Recovered and synced cleanly.');
+              }
+              lastLoggedMonzoSheetError = null;
+            }
+          } catch (err: any) {
+            const msg = err?.message || String(err);
+            if (msg !== lastLoggedMonzoSheetError) {
+              lastLoggedMonzoSheetError = msg;
+              console.warn('[Direct Monzo Sheet Sync Error]:', msg);
+            }
           }
         }
       }

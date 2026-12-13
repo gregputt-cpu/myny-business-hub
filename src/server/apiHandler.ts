@@ -71,7 +71,7 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
       }
     }
 
-    if (pathname.startsWith('/api/google-calendar')) {
+    if (pathname.startsWith('/api/google-calendar') || pathname.startsWith('/api/monzo-sheet')) {
       const handled = await handleGoogleCalendarRoutes(req, res, pathname, method, url);
       if (handled) return true;
     }

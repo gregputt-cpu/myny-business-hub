@@ -9,6 +9,13 @@ import {
   saveGoogleCalendarConfig,
   syncGoogleCalendarDirect,
 } from '../sync/googleCalendarDirect.js';
+import {
+  disconnectMonzoSheet,
+  getDirectMonzoSheetStatus,
+  isDirectMonzoSheetConfigured,
+  saveMonzoSheetConfig,
+  syncMonzoFromGoogleSheet,
+} from '../sync/monzoSheetDirect.js';
 import { isPublicHostRequest, verifyAppRequestAuth } from '../sync/manusClient.js';
 import { getRecentCalendarCancellations } from '../sync/manusInboundSync.js';
 import { parseJsonBody, sendJson } from '../utils.js';
@@ -98,6 +105,9 @@ export async function handleGoogleCalendarRoutes(
     try {
       await handleGoogleOAuthCallback({ code, state });
       void syncGoogleCalendarDirect({ force: true }).catch(() => {});
+      void isDirectMonzoSheetConfigured()
+        .then((ok) => (ok ? syncMonzoFromGoogleSheet({ force: true }) : null))
+        .catch(() => {});
       return sendRedirect(res, '/?gcal=connected');
     } catch (err: any) {
       return sendRedirect(
@@ -133,6 +143,45 @@ export async function handleGoogleCalendarRoutes(
   if (pathname === '/api/google-calendar/disconnect' && method === 'POST') {
     await disconnectGoogleCalendar();
     const status = await getDirectGoogleCalendarStatus(req);
+    return sendJson(res, 200, { success: true, status });
+  }
+
+  if (pathname === '/api/monzo-sheet/status' && method === 'GET') {
+    const status = await getDirectMonzoSheetStatus();
+    return sendJson(res, 200, status);
+  }
+
+  if (pathname === '/api/monzo-sheet/config' && method === 'POST') {
+    const body = await parseJsonBody(req);
+    try {
+      await saveMonzoSheetConfig({
+        spreadsheetId: typeof body?.spreadsheetId === 'string' ? body.spreadsheetId : undefined,
+        sheetTab: typeof body?.sheetTab === 'string' ? body.sheetTab : undefined,
+      });
+      const status = await getDirectMonzoSheetStatus();
+      return sendJson(res, 200, { success: true, status });
+    } catch (err: any) {
+      return sendJson(res, 400, { error: err?.message || 'Failed to save Monzo spreadsheet config' });
+    }
+  }
+
+  if (pathname === '/api/monzo-sheet/sync' && method === 'POST') {
+    const body = await parseJsonBody(req).catch(() => ({}));
+    const syncResult = await syncMonzoFromGoogleSheet({
+      force: true,
+      includePreCutoff: Boolean(body?.includePreCutoff),
+    });
+    const status = await getDirectMonzoSheetStatus();
+    return sendJson(res, 200, {
+      success: !syncResult.syncError,
+      ...syncResult,
+      status,
+    });
+  }
+
+  if (pathname === '/api/monzo-sheet/disconnect' && method === 'POST') {
+    await disconnectMonzoSheet();
+    const status = await getDirectMonzoSheetStatus();
     return sendJson(res, 200, { success: true, status });
   }
 

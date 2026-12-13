@@ -1047,6 +1047,59 @@ export function App() {
               </button>
             )}
 
+            {liveSyncStatus?.monzoSheet?.configured && (
+              <button
+                type="button"
+                onClick={() => setIsLiveModalOpen(true)}
+                className={`flex items-center space-x-2 whitespace-nowrap px-2.5 py-1 rounded-xl border transition ${
+                  !liveSyncStatus.monzoSheet.connected ||
+                  liveSyncStatus.monzoSheet.needsReconnect ||
+                  liveSyncStatus.monzoSheet.lastSyncError
+                    ? 'bg-amber-500/10 border-amber-500/35 text-amber-200 hover:bg-amber-500/20'
+                    : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200 hover:bg-emerald-500/20 shadow-[0_0_16px_rgba(16,185,129,0.14)]'
+                }`}
+                title={
+                  liveSyncStatus.monzoSheet.needsReconnect ||
+                  liveSyncStatus.monzoSheet.needsSheetsScope
+                    ? 'Monzo Google Sheet feed needs Google reconnection — click to inspect'
+                    : liveSyncStatus.monzoSheet.lastSyncError
+                    ? `Monzo Google Sheet sync issue: ${liveSyncStatus.monzoSheet.lastSyncError}`
+                    : liveSyncStatus.monzoSheet.connected
+                    ? 'Direct Monzo Google Sheet feed active'
+                    : 'Direct Monzo Google Sheet feed requires setup'
+                }
+              >
+                <span
+                  className={`w-2 h-2 rounded-full animate-pulse ${
+                    !liveSyncStatus.monzoSheet.connected ||
+                    liveSyncStatus.monzoSheet.needsReconnect ||
+                    liveSyncStatus.monzoSheet.lastSyncError
+                      ? 'bg-amber-400 shadow-[0_0_8px_#F59E0B]'
+                      : 'bg-emerald-400 shadow-[0_0_8px_#10B981]'
+                  }`}
+                ></span>
+                <span className="text-[11px] sm:text-xs font-semibold">
+                  Monzo{' '}
+                  {liveSyncStatus.monzoSheet.needsReconnect ||
+                  liveSyncStatus.monzoSheet.needsSheetsScope ? (
+                    <span className="font-mono text-amber-300/90">· Reconnect</span>
+                  ) : !liveSyncStatus.monzoSheet.connected ? (
+                    <span className="font-mono text-amber-300/90">· Setup</span>
+                  ) : (
+                    <span
+                      className={`font-mono ${
+                        liveSyncStatus.monzoSheet.lastSyncError
+                          ? 'text-amber-300/90'
+                          : 'text-emerald-300/90'
+                      }`}
+                    >
+                      · Direct
+                    </span>
+                  )}
+                </span>
+              </button>
+            )}
+
             {liveSyncStatus?.connected ? (
               <>
                 <button
