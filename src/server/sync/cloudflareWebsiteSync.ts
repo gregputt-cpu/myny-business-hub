@@ -150,6 +150,16 @@ export function isWeybridgeGroupClassTitle(title: string | null | undefined): bo
   );
 }
 
+/**
+ * Class titles synced to the Cloudflare website (Weybridge in-person classes +
+ * Virtual HIIT & Strength). Strictly excludes Stay Steady / Fall Prevention and Parkinson's.
+ */
+export function isWebsiteSyncedClassTitle(title: string | null | undefined): boolean {
+  const t = String(title || '').trim();
+  if (!t) return false;
+  return !isStaySteadyOrFallPreventionClass(t) && !isParkinsonsClass(t);
+}
+
 function getLondonYmd(isoOrDate: string | Date): string {
   try {
     return formatInTimeZone(isoOrDate, 'Europe/London', 'yyyy-MM-dd');
@@ -180,9 +190,9 @@ function describeLinkedPaymentLabel(payment: schema.Payment | undefined): string
 }
 
 /**
- * Builds a deterministic snapshot of Weybridge in-person class attendance,
- * paid/unpaid/bundle status, and outstanding class balances for Cloudflare D1.
- * Strictly excludes Stay Steady, Virtual HIIT, Parkinson's, and PT sessions.
+ * Builds a deterministic snapshot of Weybridge in-person + Virtual HIIT class attendance,
+ * paid/unpaid/bundle status, direct PT status, and outstanding class balances for Cloudflare D1.
+ * Strictly excludes Stay Steady / Fall Prevention, Parkinson's, and Longevity partner PT clients.
  */
 export async function buildCloudflareClassSnapshot(
   database = db
@@ -208,10 +218,10 @@ export async function buildCloudflareClassSnapshot(
       .catch(() => []),
   ]);
 
-  const weybridgeClassMap = new Map<string, schema.GroupClass>();
+  const websiteClassMap = new Map<string, schema.GroupClass>();
   for (const gc of allGroupClasses) {
-    if (isWeybridgeGroupClassTitle(gc.title)) {
-      weybridgeClassMap.set(gc.id, gc);
+    if (isWebsiteSyncedClassTitle(gc.title)) {
+      websiteClassMap.set(gc.id, gc);
     }
   }
 
@@ -264,8 +274,8 @@ export async function buildCloudflareClassSnapshot(
     const email = String(client.email || '').trim().toLowerCase();
     const secondaryEmail = String(client.secondaryEmail || '').trim().toLowerCase();
     const clientAllAttendances = allAttendanceByClient.get(client.id) || [];
-    const clientWeybridgeAttendances = clientAllAttendances.filter((a) =>
-      weybridgeClassMap.has(a.classId)
+    const clientWebsiteAttendances = clientAllAttendances.filter((a) =>
+      websiteClassMap.has(a.classId)
     );
     const clientBundles = bundlesByClient.get(client.id) || [];
     const clientPtSessions = ptByClient.get(client.id) || [];
@@ -273,13 +283,13 @@ export async function buildCloudflareClassSnapshot(
     const isDirectPtClient =
       (client.serviceType === 'PT_ONLY' || client.serviceType === 'BOTH') &&
       client.medicalPartner !== 'LONGEVITY';
-    const hasWeybridgeClasses = Boolean(
+    const hasWebsiteClasses = Boolean(
       client.isWeybridgeClassAttendee ||
-        clientWeybridgeAttendances.length > 0 ||
+        clientWebsiteAttendances.length > 0 ||
         clientBundles.length > 0
     );
 
-    if (!hasWeybridgeClasses && !isDirectPtClient) {
+    if (!hasWebsiteClasses && !isDirectPtClient) {
       continue;
     }
 
@@ -291,7 +301,7 @@ export async function buildCloudflareClassSnapshot(
     const ledgerAttendances = clientAllAttendances.map((a) => ({
       ...a,
       classStartDatetime:
-        weybridgeClassMap.get(a.classId)?.startDatetime ||
+        websiteClassMap.get(a.classId)?.startDatetime ||
         allGroupClasses.find((g) => g.id === a.classId)?.startDatetime ||
         null,
     }));
@@ -325,10 +335,10 @@ export async function buildCloudflareClassSnapshot(
       singleClassPaymentTotalPence - explicitlyLinkedSingleClassPence
     );
 
-    // Sort client Weybridge attendances chronologically (oldest first) for FIFO credit matching
-    const sortedWeybridge = [...clientWeybridgeAttendances].sort((a, b) => {
-      const gcA = weybridgeClassMap.get(a.classId);
-      const gcB = weybridgeClassMap.get(b.classId);
+    // Sort client website-synced attendances (Weybridge + Virtual HIIT) chronologically for FIFO credit matching
+    const sortedWebsiteAttendances = [...clientWebsiteAttendances].sort((a, b) => {
+      const gcA = websiteClassMap.get(a.classId);
+      const gcB = websiteClassMap.get(b.classId);
       return (
         new Date(gcA?.startDatetime || a.createdAt).getTime() -
         new Date(gcB?.startDatetime || b.createdAt).getTime()
@@ -339,12 +349,14 @@ export async function buildCloudflareClassSnapshot(
     let outstandingClassPence = 0;
     let unpaidCount = 0;
 
-    for (const a of sortedWeybridge) {
-      const gc = weybridgeClassMap.get(a.classId);
+    for (const a of sortedWebsiteAttendances) {
+      const gc = websiteClassMap.get(a.classId);
       if (!gc || gc.status === 'CANCELLED') continue;
 
       const classDate = getLondonYmd(gc.startDatetime);
       const classTime = formatTimeUK(gc.startDatetime, '12h');
+      const classLocation =
+        gc.location || (isVirtualHiitClass(gc.title) ? 'Virtual / Online' : 'Weybridge');
 
       if (!a.attended) {
         const isPrepaidBooking = Boolean(
@@ -366,7 +378,7 @@ export async function buildCloudflareClassSnapshot(
           classDate,
           classTime,
           isoWeekKey: gc.isoWeekKey,
-          location: gc.location || 'Weybridge',
+          location: classLocation,
           attended: false,
           paymentStatus: 'booked',
           paymentLabel: bookedLabel,
@@ -424,7 +436,7 @@ export async function buildCloudflareClassSnapshot(
         classDate,
         classTime,
         isoWeekKey: gc.isoWeekKey,
-        location: gc.location || 'Weybridge',
+        location: classLocation,
         attended: true,
         paymentStatus,
         paymentLabel,
@@ -1175,7 +1187,7 @@ export async function receiveCloudflareBooking(
       const unpaidCandidates = allAtt
         .filter((a) => {
           const gc = gcMap.get(a.classId);
-          if (!gc || !isWeybridgeGroupClassTitle(gc.title)) return false;
+          if (!gc || !isWebsiteSyncedClassTitle(gc.title)) return false;
           if (!a.attended || a.linkedPaymentId) return false;
           if (a.paymentMode === 'WEEKLY_BUNDLE' || a.paymentMode === 'SINGLE_CASH') {
             return false;

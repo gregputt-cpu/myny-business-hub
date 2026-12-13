@@ -11,6 +11,7 @@ import {
 import {
   buildCloudflareClassSnapshot,
   isWeybridgeGroupClassTitle,
+  isWebsiteSyncedClassTitle,
   pushCloudflareClassSnapshot,
   receiveCloudflareBooking,
   receiveCloudflareClientEmailUpdate,
@@ -816,5 +817,126 @@ describe('Cloudflare Website Two-Way Sync Engine', () => {
       paymentLabel: 'Scheduled',
       owedPence: 0,
     });
+  });
+
+  it('syncs Virtual-only class clients and Virtual HIIT attendances while still excluding Stay Steady-only clients', async () => {
+    expect(isWebsiteSyncedClassTitle('Tuesday MetaFit')).toBe(true);
+    expect(isWebsiteSyncedClassTitle('Virtual HIIT & Strength')).toBe(true);
+    expect(isWebsiteSyncedClassTitle('Virtual HIIT 7AM')).toBe(true);
+    expect(isWebsiteSyncedClassTitle('Stay Steady - Woking')).toBe(false);
+    expect(isWebsiteSyncedClassTitle('Fall Prevention & Mobility')).toBe(false);
+    expect(isWebsiteSyncedClassTitle("Parkinson's Movement Class")).toBe(false);
+
+    await testDb.insert(schema.clients).values([
+      {
+        id: 'c-alistair',
+        fullName: 'Alistair Lapping',
+        email: 'lapping4@aol.com',
+        serviceType: 'CLASSES_ONLY',
+        isWeybridgeClassAttendee: false,
+        isStaySteadyAttendee: false,
+      },
+      {
+        id: 'c-stay-only',
+        fullName: 'Stay Steady Only Member',
+        email: 'steady@example.com',
+        serviceType: 'CLASSES_ONLY',
+        isWeybridgeClassAttendee: false,
+        isStaySteadyAttendee: true,
+      },
+    ]);
+
+    await testDb.insert(schema.groupClasses).values([
+      {
+        id: 'gc-virtual-unpaid',
+        title: 'Virtual HIIT & Strength',
+        startDatetime: '2026-12-11T07:00:00Z',
+        endDatetime: '2026-12-11T07:30:00Z',
+        isoWeekKey: '2026-W50',
+        singleClassPricePence: 400,
+        location: 'Virtual / Online',
+      },
+      {
+        id: 'gc-virtual-prefill',
+        title: 'Virtual HIIT & Strength',
+        startDatetime: '2026-12-14T07:00:00Z',
+        endDatetime: '2026-12-14T07:30:00Z',
+        isoWeekKey: '2026-W51',
+        singleClassPricePence: 400,
+      },
+      {
+        id: 'gc-stay-1',
+        title: 'Fall Prevention & Mobility',
+        startDatetime: '2026-12-10T11:00:00Z',
+        endDatetime: '2026-12-10T11:45:00Z',
+        isoWeekKey: '2026-W50',
+        singleClassPricePence: 600,
+      },
+    ]);
+
+    await testDb.insert(schema.classAttendance).values([
+      {
+        id: 'att-v-unpaid',
+        classId: 'gc-virtual-unpaid',
+        clientId: 'c-alistair',
+        attended: true,
+        paymentMode: 'SINGLE_MONZO',
+        chargedPence: 400,
+      },
+      {
+        id: 'att-v-prefill',
+        classId: 'gc-virtual-prefill',
+        clientId: 'c-alistair',
+        attended: false,
+        paymentMode: 'SINGLE_MONZO',
+        chargedPence: 400,
+      },
+      {
+        id: 'att-stay-only',
+        classId: 'gc-stay-1',
+        clientId: 'c-stay-only',
+        attended: true,
+        paymentMode: 'SINGLE_CASH',
+        chargedPence: 500,
+      },
+    ]);
+
+    const snapshot = await buildCloudflareClassSnapshot(testDb);
+    expect(snapshot.clients.map((c) => c.id)).toEqual(['c-alistair']);
+
+    const alistair = snapshot.clients[0];
+    expect(alistair.fullName).toBe('Alistair Lapping');
+    expect(alistair.email).toBe('lapping4@aol.com');
+    expect(alistair.outstandingClassPence).toBe(400);
+    expect(alistair.unpaidCount).toBe(1);
+
+    // Unpaid prefill is skipped, attended Virtual class is synced with Virtual / Online location
+    expect(snapshot.attendances).toHaveLength(1);
+    expect(snapshot.attendances[0]).toMatchObject({
+      id: 'att-v-unpaid',
+      classTitle: 'Virtual HIIT & Strength',
+      location: 'Virtual / Online',
+      paymentStatus: 'unpaid',
+      owedPence: 400,
+    });
+
+    // Settling Virtual class balance via website marks Virtual attendance paid
+    const settleRes = await receiveCloudflareBooking(
+      {
+        bookingId: 'bk-virtual-bal-1',
+        paymentRef: 'MONZO-V-1',
+        mynyClientId: 'c-alistair',
+        userEmail: 'lapping4@aol.com',
+        itemType: 'class_balance',
+        amountPence: 400,
+        paymentMethod: 'monzo_direct',
+      },
+      testDb
+    );
+    expect(settleRes).toMatchObject({ ok: true, clientId: 'c-alistair' });
+
+    const postSnapshot = await buildCloudflareClassSnapshot(testDb);
+    expect(postSnapshot.clients[0].outstandingClassPence).toBe(0);
+    expect(postSnapshot.attendances[0].paymentStatus).toBe('paid');
   });
 });
