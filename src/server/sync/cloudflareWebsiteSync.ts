@@ -39,6 +39,9 @@ export interface CloudflarePtSessionSnapshot {
   chargedRatePence: number;
   location: string;
   isUpcoming: boolean;
+  paymentStatus: 'paid' | 'partial' | 'unpaid' | 'upcoming' | 'prepaid';
+  paymentLabel: string;
+  owedPence: number;
 }
 
 export interface CloudflareClientSnapshot {
@@ -191,6 +194,7 @@ export async function buildCloudflareClassSnapshot(
     allBundles,
     allPayments,
     allPtSessions,
+    allPtPaymentLinks,
   ] = await Promise.all([
     database.select().from(schema.clients),
     database.select().from(schema.groupClasses),
@@ -198,6 +202,10 @@ export async function buildCloudflareClassSnapshot(
     database.select().from(schema.weeklyClassBundles),
     database.select().from(schema.payments),
     database.select().from(schema.ptSessions),
+    database
+      .select()
+      .from(schema.ptSessionPaymentLinks)
+      .catch(() => []),
   ]);
 
   const weybridgeClassMap = new Map<string, schema.GroupClass>();
@@ -223,6 +231,13 @@ export async function buildCloudflareClassSnapshot(
     const list = ptByClient.get(s.clientId) || [];
     list.push(s);
     ptByClient.set(s.clientId, list);
+  }
+
+  const ptLinksByClient = new Map<string, schema.PtSessionPaymentLink[]>();
+  for (const link of allPtPaymentLinks) {
+    const list = ptLinksByClient.get(link.clientId) || [];
+    list.push(link);
+    ptLinksByClient.set(link.clientId, list);
   }
 
   const allAttendanceByClient = new Map<string, schema.ClassAttendance[]>();
@@ -475,6 +490,133 @@ export async function buildCloudflareClassSnapshot(
         );
       });
 
+      // Two-pass PT payment allocation matching src/db/queries.ts
+      const livePtPaymentsAsc = [...clientPayments]
+        .filter((p) => {
+          if (p.allocationCategory !== 'PT_CREDIT_OR_SESSION') return false;
+          if (ptLiveFrom && p.paidAt && toDateKey(p.paidAt) < ptLiveFrom) return false;
+          return true;
+        })
+        .sort(
+          (a, b) =>
+            new Date(a.paidAt || 0).getTime() - new Date(b.paidAt || 0).getTime()
+        );
+
+      let openingDebtRemainingPence =
+        client.openingBalancePence < 0 ? Math.abs(client.openingBalancePence) : 0;
+
+      const creditBuckets: Array<{ paymentId: string | null; availablePence: number }> = [];
+      if (client.openingBalancePence > 0) {
+        creditBuckets.push({
+          paymentId: null,
+          availablePence: client.openingBalancePence,
+        });
+      }
+
+      const bucketByPaymentId = new Map<
+        string,
+        { paymentId: string | null; availablePence: number }
+      >();
+      for (const p of livePtPaymentsAsc) {
+        let availablePence = Math.max(0, p.amountPence);
+        if (openingDebtRemainingPence > 0) {
+          const usedForDebt = Math.min(availablePence, openingDebtRemainingPence);
+          openingDebtRemainingPence -= usedForDebt;
+          availablePence -= usedForDebt;
+        }
+        const bucket = {
+          paymentId: p.id,
+          availablePence,
+        };
+        creditBuckets.push(bucket);
+        bucketByPaymentId.set(p.id, bucket);
+      }
+
+      const eligibleById = new Map(eligiblePt.map((s) => [s.id, s]));
+      const explicitCoveredBySessionId = new Map<string, number>();
+
+      // Pass 1: Explicit pt_session_payment_links
+      for (const link of ptLinksByClient.get(client.id) || []) {
+        const s = eligibleById.get(link.sessionId);
+        const bucket = bucketByPaymentId.get(link.paymentId);
+        if (!s || !bucket || bucket.availablePence <= 0) continue;
+
+        const cost = Math.max(0, s.chargedRatePence);
+        const already = explicitCoveredBySessionId.get(s.id) || 0;
+        const needed = Math.max(0, cost - already);
+        if (needed <= 0) continue;
+
+        const linkCap =
+          link.allocatedPence > 0 ? Math.min(link.allocatedPence, needed) : needed;
+        const take = Math.min(bucket.availablePence, linkCap);
+        if (take <= 0) continue;
+
+        bucket.availablePence -= take;
+        explicitCoveredBySessionId.set(s.id, already + take);
+      }
+
+      // Pass 2: Chronological FIFO across eligible PT sessions
+      const eligiblePtAsc = [...eligiblePt].sort(
+        (a, b) =>
+          new Date(a.startDatetime).getTime() - new Date(b.startDatetime).getTime()
+      );
+      const ptAllocationById = new Map<
+        string,
+        {
+          paymentStatus: CloudflarePtSessionSnapshot['paymentStatus'];
+          paymentLabel: string;
+          owedPence: number;
+        }
+      >();
+
+      let bucketIdx = 0;
+      for (const s of eligiblePtAsc) {
+        if (s.status === 'SCHEDULED') {
+          const explicitCovered = explicitCoveredBySessionId.get(s.id) || 0;
+          if (explicitCovered > 0) {
+            ptAllocationById.set(s.id, {
+              paymentStatus: 'prepaid',
+              paymentLabel: 'Pre-Paid',
+              owedPence: 0,
+            });
+          } else {
+            ptAllocationById.set(s.id, {
+              paymentStatus: 'upcoming',
+              paymentLabel: 'Scheduled',
+              owedPence: 0,
+            });
+          }
+          continue;
+        }
+
+        const cost = Math.max(0, s.chargedRatePence);
+        let covered = Math.min(cost, explicitCoveredBySessionId.get(s.id) || 0);
+        let remainingNeed = Math.max(0, cost - covered);
+
+        while (remainingNeed > 0 && bucketIdx < creditBuckets.length) {
+          const b = creditBuckets[bucketIdx];
+          if (b.availablePence <= 0) {
+            bucketIdx += 1;
+            continue;
+          }
+          const take = Math.min(b.availablePence, remainingNeed);
+          b.availablePence -= take;
+          covered += take;
+          remainingNeed -= take;
+        }
+
+        const owedPence = Math.max(0, cost - covered);
+        const paymentStatus: CloudflarePtSessionSnapshot['paymentStatus'] =
+          owedPence === 0 ? 'paid' : covered > 0 ? 'partial' : 'unpaid';
+        const paymentLabel =
+          paymentStatus === 'paid'
+            ? 'Paid'
+            : paymentStatus === 'partial'
+            ? 'Part Paid'
+            : 'Unpaid';
+        ptAllocationById.set(s.id, { paymentStatus, paymentLabel, owedPence });
+      }
+
       const upcomingPt = eligiblePt
         .filter(
           (s) =>
@@ -487,16 +629,34 @@ export async function buildCloudflareClassSnapshot(
         )
         .slice(0, 10);
 
-      const recentPt = eligiblePt
+      const completedDesc = eligiblePt
         .filter((s) => s.status === 'COMPLETED' || s.status === 'CANCELLED_CHARGED')
         .sort(
           (a, b) =>
             new Date(b.startDatetime).getTime() - new Date(a.startDatetime).getTime()
-        )
-        .slice(0, 15);
+        );
+
+      const unpaidCompleted = completedDesc.filter((s) => {
+        const alloc = ptAllocationById.get(s.id);
+        return alloc?.paymentStatus === 'unpaid' || alloc?.paymentStatus === 'partial';
+      });
+      const paidCompleted = completedDesc.filter((s) => {
+        const alloc = ptAllocationById.get(s.id);
+        return alloc?.paymentStatus !== 'unpaid' && alloc?.paymentStatus !== 'partial';
+      });
+      const paidFillCount = Math.max(0, 15 - unpaidCompleted.length);
+      const recentPt = [...unpaidCompleted, ...paidCompleted.slice(0, paidFillCount)].sort(
+        (a, b) =>
+          new Date(b.startDatetime).getTime() - new Date(a.startDatetime).getTime()
+      );
 
       for (const s of [...upcomingPt, ...recentPt]) {
         const status = s.status as 'SCHEDULED' | 'COMPLETED' | 'CANCELLED_CHARGED';
+        const alloc = ptAllocationById.get(s.id) || {
+          paymentStatus: status === 'SCHEDULED' ? 'upcoming' : 'paid',
+          paymentLabel: status === 'SCHEDULED' ? 'Scheduled' : 'Paid',
+          owedPence: 0,
+        };
         ptSessionsOut.push({
           id: s.id,
           startDatetime: s.startDatetime,
@@ -512,6 +672,9 @@ export async function buildCloudflareClassSnapshot(
           chargedRatePence: s.chargedRatePence,
           location: s.location || '',
           isUpcoming: status === 'SCHEDULED',
+          paymentStatus: alloc.paymentStatus,
+          paymentLabel: alloc.paymentLabel,
+          owedPence: alloc.owedPence,
         });
       }
     }

@@ -145,6 +145,15 @@ describe('Cloudflare Website Two-Way Sync Engine', () => {
         updated_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL
       );
       CREATE UNIQUE INDEX class_attendance_class_client_uniq ON class_attendance(class_id, client_id);
+
+      CREATE TABLE pt_session_payment_links (
+        id TEXT PRIMARY KEY,
+        payment_id TEXT NOT NULL REFERENCES payments(id) ON DELETE CASCADE,
+        session_id TEXT NOT NULL REFERENCES pt_sessions(id) ON DELETE CASCADE,
+        client_id TEXT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+        allocated_pence INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL
+      );
     `);
 
     await ensureLiveSyncSchema(sqlite);
@@ -692,5 +701,120 @@ describe('Cloudflare Website Two-Way Sync Engine', () => {
     const snapshot = await buildCloudflareClassSnapshot(testDb);
     expect(snapshot.virtualClasses).toHaveLength(1);
     expect(snapshot.virtualClasses[0].id).toBe('gcal_ev-mon-hiit');
+  });
+
+  it('allocates PT payments FIFO across completed sessions and preserves all unpaid PT sessions', async () => {
+    await testDb.insert(schema.clients).values({
+      id: 'pt-damian',
+      fullName: 'Damian Holland',
+      email: 'damian@example.com',
+      serviceType: 'PT_ONLY',
+      medicalPartner: 'NONE',
+      ptRatePence: 3000,
+    });
+
+    await testDb.insert(schema.payments).values({
+      id: 'pay-pt-60',
+      clientId: 'pt-damian',
+      amountPence: 6000,
+      method: 'MONZO_TRANSFER',
+      allocationCategory: 'PT_CREDIT_OR_SESSION',
+      paidAt: '2026-10-01T12:00:00Z',
+    });
+
+    await testDb.insert(schema.ptSessions).values([
+      {
+        id: 'pt-1',
+        clientId: 'pt-damian',
+        startDatetime: '2026-10-02T09:00:00Z',
+        endDatetime: '2026-10-02T10:00:00Z',
+        status: 'COMPLETED',
+        chargedRatePence: 3000,
+        location: 'Weybridge',
+      },
+      {
+        id: 'pt-2',
+        clientId: 'pt-damian',
+        startDatetime: '2026-10-09T09:00:00Z',
+        endDatetime: '2026-10-09T10:00:00Z',
+        status: 'COMPLETED',
+        chargedRatePence: 3000,
+        location: 'Weybridge',
+      },
+      {
+        id: 'pt-3',
+        clientId: 'pt-damian',
+        startDatetime: '2026-10-16T09:00:00Z',
+        endDatetime: '2026-10-16T10:00:00Z',
+        status: 'COMPLETED',
+        chargedRatePence: 3000,
+        location: 'Weybridge',
+      },
+      {
+        id: 'pt-4',
+        clientId: 'pt-damian',
+        startDatetime: '2026-10-23T09:00:00Z',
+        endDatetime: '2026-10-23T10:00:00Z',
+        status: 'COMPLETED',
+        chargedRatePence: 3000,
+        location: 'Weybridge',
+      },
+      {
+        id: 'pt-5',
+        clientId: 'pt-damian',
+        startDatetime: '2026-11-13T09:00:00Z',
+        endDatetime: '2026-11-13T10:00:00Z',
+        status: 'COMPLETED',
+        chargedRatePence: 3000,
+        location: 'Weybridge',
+      },
+      {
+        id: 'pt-6-upcoming',
+        clientId: 'pt-damian',
+        startDatetime: '2027-01-15T09:00:00Z',
+        endDatetime: '2027-01-15T10:00:00Z',
+        status: 'SCHEDULED',
+        chargedRatePence: 3000,
+        location: 'Weybridge',
+      },
+    ]);
+
+    const snapshot = await buildCloudflareClassSnapshot(testDb);
+    const damian = snapshot.clients.find((c) => c.id === 'pt-damian');
+    expect(damian).toBeDefined();
+    expect(damian!.ptBalancePence).toBe(-9000);
+    expect(damian!.ptMetricText).toBe('3 PT sessions unpaid');
+
+    const byId = new Map(damian!.ptSessions.map((s) => [s.id, s]));
+    expect(byId.get('pt-1')).toMatchObject({
+      paymentStatus: 'paid',
+      paymentLabel: 'Paid',
+      owedPence: 0,
+    });
+    expect(byId.get('pt-2')).toMatchObject({
+      paymentStatus: 'paid',
+      paymentLabel: 'Paid',
+      owedPence: 0,
+    });
+    expect(byId.get('pt-3')).toMatchObject({
+      paymentStatus: 'unpaid',
+      paymentLabel: 'Unpaid',
+      owedPence: 3000,
+    });
+    expect(byId.get('pt-4')).toMatchObject({
+      paymentStatus: 'unpaid',
+      paymentLabel: 'Unpaid',
+      owedPence: 3000,
+    });
+    expect(byId.get('pt-5')).toMatchObject({
+      paymentStatus: 'unpaid',
+      paymentLabel: 'Unpaid',
+      owedPence: 3000,
+    });
+    expect(byId.get('pt-6-upcoming')).toMatchObject({
+      paymentStatus: 'upcoming',
+      paymentLabel: 'Scheduled',
+      owedPence: 0,
+    });
   });
 });
