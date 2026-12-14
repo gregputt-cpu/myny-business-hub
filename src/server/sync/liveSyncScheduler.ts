@@ -1,5 +1,4 @@
-import { hasLiveCredentials, SYNC_KEYS } from './manusClient.js';
-import { runInboundLiveSync } from './manusInboundSync.js';
+import { SYNC_KEYS } from './manusClient.js';
 import {
   isDirectGoogleCalendarConnected,
   syncGoogleCalendarDirect,
@@ -18,7 +17,6 @@ import {
 
 let started = false;
 let timer: ReturnType<typeof setTimeout> | null = null;
-let tickCount = 0;
 let lastLoggedGcalError: string | null = null;
 let lastLoggedMonzoSheetError: string | null = null;
 
@@ -41,7 +39,6 @@ export function ensureBackgroundSyncStarted(): void {
   };
 
   const runTick = async () => {
-    const currentTick = tickCount++;
     try {
       const completed = await autoCompletePastScheduledPtSessions().catch(() => 0);
       if (completed > 0) {
@@ -91,9 +88,6 @@ export function ensureBackgroundSyncStarted(): void {
           }
         }
       }
-      if (await hasLiveCredentials()) {
-        await runInboundLiveSync({ recentOnly: currentTick > 0 && currentTick % 10 !== 0 });
-      }
       if (isCloudflareSyncConfigured()) {
         await pushCloudflareClassSnapshot().catch(() => {});
         const matchRes = await pushRecentMonzoTransactionsToCloudflare().catch(() => null);
@@ -104,7 +98,7 @@ export function ensureBackgroundSyncStarted(): void {
         }
       }
     } catch {
-      // Errors are persisted into sync_state by runInboundLiveSync
+      // Background sync errors are persisted into sync_state by individual integrations
     } finally {
       scheduleNext(90_000);
     }
