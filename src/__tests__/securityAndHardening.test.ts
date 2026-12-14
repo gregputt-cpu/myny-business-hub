@@ -415,4 +415,29 @@ describe('EGM Security, Routing, Privacy, and Schedule Hardening', () => {
       else process.env.CLOUDFLARE_SITE_URL = prevSiteUrl;
     }
   });
+
+  it('GET /api/live-sync/status redacts Google Calendar and Monzo Sheet metadata when unauthenticated on public host', async () => {
+    const req = new MockRequest('/api/live-sync/status', 'GET', {
+      host: 'myny-hub-production.up.railway.app',
+    });
+    const res = new MockResponse();
+
+    const handled = await handleApiRequest(req as any, res as any);
+    expect(handled).toBe(true);
+    expect(res.statusCode).toBe(200);
+    const json = JSON.parse(res.body);
+    expect(json.authenticated).toBe(false);
+    expect(json.googleCalendar.accountEmail).toBeNull();
+    expect(json.googleCalendar.calendarId).toBeNull();
+    expect(json.googleCalendar.calendarSummary).toBeNull();
+    expect(json.googleCalendar.lastSyncAt).toBeNull();
+    expect(json.googleCalendar.lastSyncError).toBeNull();
+    expect(json.googleCalendar.lastSyncSummary).toBeNull();
+    expect(json.googleCalendar.redirectUri).toBeNull();
+    expect(json.monzoSheet.spreadsheetId).toBeNull();
+    expect(json.monzoSheet.sheetTab).toBeNull();
+    expect(json.monzoSheet.lastSyncAt).toBeNull();
+    expect(json.monzoSheet.lastSyncError).toBeNull();
+    expect(json.monzoSheet.lastSyncSummary).toBeNull();
+  });
 });

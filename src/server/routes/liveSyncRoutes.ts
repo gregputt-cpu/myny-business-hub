@@ -158,8 +158,12 @@ export async function handleLiveSyncRoutes(
       : {
           ...googleCalendarRaw,
           accountEmail: null,
+          calendarId: null,
           calendarSummary: null,
+          lastSyncAt: null,
           lastSyncError: null,
+          lastSyncSummary: null,
+          redirectUri: null,
         };
 
     const safeMonzoSheet = canViewPrivateSyncData
@@ -167,7 +171,10 @@ export async function handleLiveSyncRoutes(
       : {
           ...monzoSheetRaw,
           spreadsheetId: null,
+          sheetTab: null,
+          lastSyncAt: null,
           lastSyncError: null,
+          lastSyncSummary: null,
         };
 
     const effectiveCalendarScanError = googleCalendarRaw.connected
