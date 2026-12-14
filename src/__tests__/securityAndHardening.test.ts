@@ -7,6 +7,7 @@ import * as schema from '../db/schema.js';
 import { db } from '../db/index.js';
 import { seedDatabase } from '../db/seed.js';
 import { handleApiRequest } from '../server/apiHandler.js';
+import { pushOffsiteBackupToCloudflare } from '../server/backupManager.js';
 import { scheduleOneOffPtSession } from '../db/scheduleQueries.js';
 import { sanitizePtLocationForWebsite } from '../server/sync/cloudflareWebsiteSync.js';
 import { getAgedDebtCollections } from '../db/manusExtendedQueries.js';
@@ -439,5 +440,55 @@ describe('EGM Security, Routing, Privacy, and Schedule Hardening', () => {
     expect(json.monzoSheet.lastSyncAt).toBeNull();
     expect(json.monzoSheet.lastSyncError).toBeNull();
     expect(json.monzoSheet.lastSyncSummary).toBeNull();
+  });
+
+  it('pushOffsiteBackupToCloudflare posts snapshot JSON with Bearer secret and deduplicates same-day uploads', async () => {
+    const prevSecret = process.env.MYNY_SYNC_SECRET;
+    const prevSiteUrl = process.env.CLOUDFLARE_SITE_URL;
+    try {
+      process.env.CLOUDFLARE_SITE_URL = 'https://www.meyounewyou.co.uk';
+      process.env.MYNY_SYNC_SECRET = 'test-offsite-secret';
+
+      const calls: Array<{ url: string; auth: string; bodyLen: number }> = [];
+      const mockFetch = (async (url: string, init: RequestInit) => {
+        calls.push({
+          url,
+          auth: String((init.headers as Record<string, string>)?.Authorization || ''),
+          bodyLen: String(init.body || '').length,
+        });
+        return new Response(
+          JSON.stringify({ ok: true, store: 'kv', key: 'backups/myny-snapshot-2026-12-14.json', sizeBytes: 1234 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }) as typeof fetch;
+
+      const fixedDate = new Date('2026-12-14T16:30:00Z');
+      const first = await pushOffsiteBackupToCloudflare({
+        force: true,
+        fetchFn: mockFetch,
+        now: fixedDate,
+      });
+      expect(first.ok).toBe(true);
+      expect(first.store).toBe('kv');
+      expect(calls).toHaveLength(1);
+      expect(calls[0].url).toBe('https://www.meyounewyou.co.uk/api/sync/myny-backup');
+      expect(calls[0].auth).toBe('Bearer test-offsite-secret');
+      expect(calls[0].bodyLen).toBeGreaterThan(200);
+
+      // Second non-forced call same London day must skip
+      const second = await pushOffsiteBackupToCloudflare({
+        force: false,
+        fetchFn: mockFetch,
+        now: fixedDate,
+      });
+      expect(second.ok).toBe(true);
+      expect(second.skipped).toBe(true);
+      expect(calls).toHaveLength(1);
+    } finally {
+      if (prevSecret === undefined) delete process.env.MYNY_SYNC_SECRET;
+      else process.env.MYNY_SYNC_SECRET = prevSecret;
+      if (prevSiteUrl === undefined) delete process.env.CLOUDFLARE_SITE_URL;
+      else process.env.CLOUDFLARE_SITE_URL = prevSiteUrl;
+    }
   });
 });

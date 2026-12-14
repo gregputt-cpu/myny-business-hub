@@ -1,4 +1,5 @@
-import { SYNC_KEYS } from './manusClient.js';
+import { SYNC_KEYS } from '../auth/localAuth.js';
+import { pushOffsiteBackupToCloudflare } from '../backupManager.js';
 import {
   isDirectGoogleCalendarConnected,
   syncGoogleCalendarDirect,
@@ -96,6 +97,7 @@ export function ensureBackgroundSyncStarted(): void {
             `[Cloudflare Monzo Auto-Match]: Auto-confirmed ${matchRes.matchedCount} website payment(s).`
           );
         }
+        await pushOffsiteBackupToCloudflare({ force: false }).catch(() => {});
       }
     } catch {
       // Background sync errors are persisted into sync_state by individual integrations

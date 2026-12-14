@@ -12,15 +12,17 @@ import {
 } from '../../db/syncSchemaInit.js';
 import {
   authenticateLocally,
-  authenticateWithLiveManus,
-  disconnectLiveManus,
   getLocalAdminAuthStatus,
-  hasLiveCredentials,
   isPublicHostRequest,
-  LIVE_MANUS_URL,
   setLocalAdminPassword,
   SYNC_KEYS,
   verifyAppRequestAuth,
+} from '../auth/localAuth.js';
+import {
+  authenticateWithLiveManus,
+  disconnectLiveManus,
+  hasLiveCredentials,
+  LIVE_MANUS_URL,
 } from '../sync/manusClient.js';
 import {
   dismissCalendarCancellationNotices,

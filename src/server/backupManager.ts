@@ -1,7 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  ensureLiveSyncSchema,
+  getSyncStateValue,
+  setSyncStateValue,
+} from '../db/syncSchemaInit.js';
+import { getCloudflareSyncConfig } from './sync/cloudflareWebsiteSync.js';
 import { db } from '../db/index.js';
 import * as schema from '../db/schema.js';
+import { formatInTimeZone } from 'date-fns-tz';
 import { toDateKey } from '../core/dates.js';
 
 export interface LocalBackupEntry {
@@ -250,4 +257,63 @@ export async function listLocalBackups(
       updatedAt: st.mtime.toISOString(),
     };
   });
+}
+
+export interface OffsiteBackupResult {
+  ok: boolean;
+  skipped?: boolean;
+  store?: string;
+  key?: string;
+  sizeBytes?: number;
+  error?: string;
+}
+
+const OFFSITE_BACKUP_YMD_KEY = 'last_offsite_backup_ymd';
+
+export async function pushOffsiteBackupToCloudflare(
+  options: { force?: boolean; fetchFn?: typeof fetch; now?: Date } = {},
+  database = db
+): Promise<OffsiteBackupResult> {
+  const { siteUrl, secret } = getCloudflareSyncConfig();
+  if (!siteUrl || !secret) {
+    return { ok: false, skipped: true, error: 'Cloudflare sync not configured' };
+  }
+
+  const todayYmd = formatInTimeZone(options.now || new Date(), 'Europe/London', 'yyyy-MM-dd');
+  if (database === db) {
+    await ensureLiveSyncSchema();
+  }
+  if (!options.force) {
+    const lastYmd = await getSyncStateValue(OFFSITE_BACKUP_YMD_KEY, database).catch(() => null);
+    if (lastYmd === todayYmd) {
+      return { ok: true, skipped: true };
+    }
+  }
+
+  const payload = await exportDatabaseSnapshotPayload(database);
+  const fetchImpl = options.fetchFn || fetch;
+  try {
+    const res = await fetchImpl(`${siteUrl}/api/sync/myny-backup`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${secret}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(30_000),
+    });
+    const data: any = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return { ok: false, error: String(data?.error || `HTTP ${res.status}`) };
+    }
+    await setSyncStateValue(OFFSITE_BACKUP_YMD_KEY, todayYmd, database).catch(() => {});
+    return {
+      ok: true,
+      store: String(data?.store || 'kv'),
+      key: String(data?.key || `backups/myny-snapshot-${todayYmd}.json`),
+      sizeBytes: Number(data?.sizeBytes || 0),
+    };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Network error uploading off-site backup' };
+  }
 }

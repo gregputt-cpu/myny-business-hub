@@ -8,7 +8,6 @@ import { deduplicateDuplicateGroupClasses } from '../db/scheduleQueries.js';
 import { autoArchivePreCutoffMonzoTransactions } from '../db/financeQueries.js';
 import { cleanupDuplicateUnmatchedMonzoSheetRows } from './sync/monzoSheetDirect.js';
 import { ensureBackgroundSyncStarted } from './sync/liveSyncScheduler.js';
-import { LIVE_MANUS_URL } from './sync/manusClient.js';
 import { writeRollingDailyBackup } from './backupManager.js';
 import { checkpointAndCloseDatabase } from '../db/index.js';
 
@@ -154,5 +153,4 @@ server.listen(port, '0.0.0.0', async () => {
   }, 12 * 60 * 60 * 1000);
   backupIntervalHandle.unref();
   console.log(`MYNY Production Server running at http://localhost:${port}`);
-  console.log(`Live Two-Way Sync Target: ${LIVE_MANUS_URL}`);
 });

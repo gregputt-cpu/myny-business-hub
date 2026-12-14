@@ -14,7 +14,7 @@ import { ensureLiveSyncSchema } from '../db/syncSchemaInit.js';
 import { autoArchivePreCutoffMonzoTransactions } from '../db/financeQueries.js';
 import { cleanupDuplicateUnmatchedMonzoSheetRows } from './sync/monzoSheetDirect.js';
 import { ensureBackgroundSyncStarted } from './sync/liveSyncScheduler.js';
-import { isPublicHostRequest, verifyAppRequestAuth } from './sync/manusClient.js';
+import { isPublicHostRequest, verifyAppRequestAuth } from './auth/localAuth.js';
 import { primeJsonBody, sendJson } from './utils.js';
 
 let initialAutoArchiveRan = false;

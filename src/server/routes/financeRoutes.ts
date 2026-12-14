@@ -39,12 +39,8 @@ import { db } from '../../db/index.js';
 import * as schema from '../../db/schema.js';
 import { eq } from 'drizzle-orm';
 import { getSyncStateValue } from '../../db/syncSchemaInit.js';
-import {
-  hasLiveCredentials,
-  isPublicHostRequest,
-  manusMutate,
-  SYNC_KEYS,
-} from '../sync/manusClient.js';
+import { isPublicHostRequest, SYNC_KEYS } from '../auth/localAuth.js';
+import { hasLiveCredentials, manusMutate } from '../sync/manusClient.js';
 import {
   getRecentCalendarCancellations,
   runInboundLiveSync,
@@ -66,6 +62,7 @@ import { enqueueBackgroundCloudflarePush } from '../sync/cloudflareWebsiteSync.j
 import {
   exportDatabaseSnapshotPayload,
   listLocalBackups,
+  pushOffsiteBackupToCloudflare,
   writeRollingDailyBackup,
 } from '../backupManager.js';
 import { parseJsonBody, sendJson } from '../utils.js';
@@ -581,22 +578,18 @@ export async function handleFinanceRoutes(
   if (pathname === '/api/backup/snapshot' && method === 'POST') {
     const snapshot = await writeRollingDailyBackup({ force: true });
     const snapshots = await listLocalBackups();
-    return sendJson(res, 201, { snapshot, snapshots });
+    const offsiteBackup = await pushOffsiteBackupToCloudflare({ force: true }).catch((err: any) => ({
+      ok: false,
+      error: err?.message || 'Off-site upload failed',
+    }));
+    return sendJson(res, 201, { snapshot, snapshots, offsiteBackup });
   }
 
   if (pathname === '/api/integrations/sheets/refresh' && method === 'POST') {
-    let liveSynced = false;
-    if (await hasLiveCredentials()) {
-      await manusMutate('businesshub.exportOperationalSheets').catch(() => {});
-      await runInboundLiveSync().catch(() => {});
-      liveSynced = true;
-    }
     return sendJson(res, 200, {
       config: DEFAULT_ADMIN_CONFIG,
-      liveSynced,
-      message: liveSynced
-        ? 'Live website & operational Google Sheets refreshed'
-        : 'Admin config refreshed from Sheet',
+      liveSynced: false,
+      message: 'Admin config refreshed from Sheet',
     });
   }
 

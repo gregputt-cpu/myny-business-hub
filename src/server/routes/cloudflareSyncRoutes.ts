@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'http';
 import { getSyncStateValue } from '../../db/syncSchemaInit.js';
-import { isPublicHostRequest, verifyAppRequestAuth } from '../sync/manusClient.js';
+import { isPublicHostRequest, verifyAppRequestAuth } from '../auth/localAuth.js';
 import {
   CLOUDFLARE_SYNC_KEYS,
   isCloudflareSyncConfigured,

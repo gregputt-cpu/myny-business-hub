@@ -4,18 +4,20 @@
 
 | Component | Host / Platform | Purpose |
 |---|---|---|
-| **MYNY Business Hub** (`myny-hub`) | Railway (`myny-hub-production.up.railway.app`) + `/data` persistent volume (`DATABASE_URL=file:/data/myny-local.db`) | Coach PWA, CRM, PT & class ledgers, invoicing, Monzo sheet reconciliation, Google Calendar sync |
+| **MYNY Business Hub** (`myny-hub`) | Railway (`europe-west4-drams3a`, `myny-hub-production.up.railway.app`) + `/data` volume (`DATABASE_URL=file:/data/myny-local.db`) | Coach PWA, CRM, PT & class ledgers, invoicing, Monzo sheet reconciliation, Google Calendar sync |
 | **Public Website** (`meyounewyou`) | Cloudflare Pages (`www.meyounewyou.co.uk`, apex `meyounewyou.co.uk` 308 → `www`) | Class booking, Member Portal, Admin portal, Monzo intent checkout |
-| **Website Database** (`meyounewyou-db`) | Cloudflare D1 (`DB` binding) | Users, sessions/bookings, Weekly Passes, `monzo_intents`, synced MYNY client ledgers |
-| **Wake Cron Worker** (`myny-monzo-wake`) | Cloudflare Worker (`*/2 * * * *` Cron Trigger) | Polls D1 for pending `monzo_intents` (last 2 hours) and wakes Railway only when payments await match |
+| **Website Database & Off-Site Backups** (`meyounewyou-db` / `myny-backups`) | Cloudflare D1 (`DB`) + Workers KV (`BACKUPS_KV`, 30-day rolling TTL) | Users, sessions/bookings, Weekly Passes, `monzo_intents`, synced ledgers, off-site daily JSON snapshots |
+| **Wake & Monitor Cron Worker** (`myny-monzo-wake`) | Cloudflare Worker (`*/2 * * * *` & `0 6 * * *`) | Polls D1 every 2 mins for pending payments and validates all 4 Monzo payment links daily at 06:00 UTC |
 | **Inbound Email** | Cloudflare Email Routing (`meyounewyou.co.uk`) | Forwards `greg@`, `bookings@`, and catch-all `*@meyounewyou.co.uk` → `greg.putt@gmail.com` |
-| **Transactional Email** | Resend (`bookings@meyounewyou.co.uk`) | Booking & Weekly Pass Zoom confirmations and password reset emails |
+| **Transactional Email** | Resend (`bookings@meyounewyou.co.uk`) | Booking & Weekly Pass Zoom links, in-person/cash `.ics` invites, password resets, and Monzo link alerts |
 
 ---
 
 ## 2. Backup & Restore
 
-- **Automated & Manual JSON Snapshots:** Stored under `/data/backups` on the Railway volume (derived automatically from `DATABASE_URL` via `backupManager.ts`). Includes clients, PT sessions, recurring rules, group classes, attendance, bundles, payments, bank transactions, invoices, invoice lines, exercises, SOAP notes, workout plans, Stay Steady screenings, and calendar change reviews.
+- **Automated Local & Off-Site JSON Snapshots:**
+  - **Local:** Saved under `/data/backups` on the Railway volume (14-day rolling retention via `backupManager.ts`).
+  - **Off-Site (Cloudflare KV `myny-backups` / `BACKUPS_KV`):** Pushed automatically once per day from `liveSyncScheduler.ts` (and on every manual `POST /api/backup/snapshot`) to `POST https://www.meyounewyou.co.uk/api/sync/myny-backup` (`backups/latest.json` + `backups/myny-snapshot-YYYY-MM-DD.json` with 30-day TTL; also supports `BACKUPS_R2` automatically if R2 is enabled). Admin can inspect stored off-site backups via `GET /api/admin/backups`.
 - **SQLite WAL Safety:** `prodServer.ts` enables `PRAGMA foreign_keys = ON` and runs `PRAGMA wal_checkpoint(TRUNCATE)` on `SIGTERM`/`SIGINT` before exiting cleanly as PID 1.
 - **Pre-deploy / Region Migration Checklist:** Trigger a fresh JSON backup (`GET/POST /api/backup`), verify the latest file under `/data/backups` on `/data`, and pause writes briefly before snapshotting the SQLite volume.
 
