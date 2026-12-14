@@ -5,10 +5,15 @@ import {
   CLOUDFLARE_SYNC_KEYS,
   isCloudflareSyncConfigured,
   pushCloudflareClassSnapshot,
+  pushRecentMonzoTransactionsToCloudflare,
   receiveCloudflareBooking,
   receiveCloudflareClientEmailUpdate,
   verifyCloudflareSyncSecret,
 } from '../sync/cloudflareWebsiteSync.js';
+import {
+  isDirectMonzoSheetConfigured,
+  syncMonzoFromGoogleSheet,
+} from '../sync/monzoSheetDirect.js';
 import {
   getCachedGoogleVirtualClasses,
   isDirectGoogleCalendarConnected,
@@ -47,11 +52,20 @@ export async function handleCloudflareSyncRoutes(
     if (!(await isAuthorizedCloudflareOrAdmin(req))) {
       return sendJson(res, 401, { error: 'Unauthorized' });
     }
+    if (await isDirectMonzoSheetConfigured().catch(() => false)) {
+      await syncMonzoFromGoogleSheet({ force: true }).catch(() => null);
+    }
     const result = await pushCloudflareClassSnapshot(undefined, { force: true });
     if (result.error) {
       return sendJson(res, 502, { ok: false, error: result.error });
     }
-    return sendJson(res, 200, { ok: true, ...result });
+    const matchRes = await pushRecentMonzoTransactionsToCloudflare().catch(() => null);
+    return sendJson(res, 200, {
+      ok: true,
+      ...result,
+      monzoMatchedCount: matchRes?.matchedCount ?? 0,
+      monzoMatched: matchRes?.matched || [],
+    });
   }
 
   if (pathname === '/api/cloudflare-sync/booking' && method === 'POST') {

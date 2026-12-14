@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
-import { and, eq } from 'drizzle-orm';
+import { and, desc, eq, gt, gte } from 'drizzle-orm';
 import { formatInTimeZone, fromZonedTime } from 'date-fns-tz';
 import { db } from '../../db/index.js';
 import * as schema from '../../db/schema.js';
@@ -60,6 +60,7 @@ export interface CloudflareClientSnapshot {
   outstandingClassPence: number;
   classCreditPence: number;
   unpaidCount: number;
+  monzoPayeeAliases?: string[];
   activeBundles: Array<{
     isoWeekKey: string;
     bundlePricePence: number;
@@ -713,6 +714,9 @@ export async function buildCloudflareClassSnapshot(
       outstandingClassPence,
       classCreditPence: unallocatedSingleCreditPence,
       unpaidCount,
+      monzoPayeeAliases: Array.isArray(client.monzoPayeeAliases)
+        ? client.monzoPayeeAliases
+        : [],
       activeBundles,
     });
 
@@ -1248,6 +1252,84 @@ export async function receiveCloudflareBooking(
   enqueueBackgroundCloudflarePush();
 
   return { ok: true, clientId: client.id, itemType: payload.itemType };
+}
+
+export async function pushRecentMonzoTransactionsToCloudflare(
+  database = db,
+  options: { daysBack?: number; fetchFn?: typeof fetch } = {}
+): Promise<{
+  skipped?: boolean;
+  pushed: number;
+  matchedCount: number;
+  matched: Array<Record<string, unknown>>;
+  error?: string;
+}> {
+  if (!isCloudflareSyncConfigured()) {
+    return { skipped: true, pushed: 0, matchedCount: 0, matched: [] };
+  }
+
+  const { siteUrl, secret } = getCloudflareSyncConfig();
+  const daysBack = Math.max(1, Math.min(90, Number(options.daysBack || 14)));
+  const cutoffYmd = getLondonYmd(new Date(Date.now() - daysBack * 86400000));
+
+  const rows = await database
+    .select({
+      transactionId: schema.bankTransactions.transactionId,
+      transactionDate: schema.bankTransactions.transactionDate,
+      transactionTime: schema.bankTransactions.transactionTime,
+      payerName: schema.bankTransactions.payerName,
+      amountPence: schema.bankTransactions.amountPence,
+      description: schema.bankTransactions.description,
+    })
+    .from(schema.bankTransactions)
+    .where(
+      and(
+        gt(schema.bankTransactions.amountPence, 0),
+        gte(schema.bankTransactions.transactionDate, cutoffYmd)
+      )
+    )
+    .orderBy(
+      desc(schema.bankTransactions.transactionDate),
+      desc(schema.bankTransactions.transactionTime)
+    )
+    .limit(200);
+
+  if (rows.length === 0) {
+    return { pushed: 0, matchedCount: 0, matched: [] };
+  }
+
+  const fetchImpl = options.fetchFn || fetch;
+  try {
+    const res = await fetchImpl(`${siteUrl}/api/sync/myny-monzo-transactions`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${secret}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ transactions: rows }),
+    });
+    const data: any = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        pushed: rows.length,
+        matchedCount: 0,
+        matched: [],
+        error: String(data?.error || `HTTP ${res.status}`),
+      };
+    }
+    return {
+      pushed: rows.length,
+      matchedCount: Number(data?.matchedCount || 0),
+      matched: Array.isArray(data?.matched) ? data.matched : [],
+    };
+  } catch (err: any) {
+    return {
+      pushed: rows.length,
+      matchedCount: 0,
+      matched: [],
+      error: err?.message || 'Network error pushing Monzo transactions to Cloudflare',
+    };
+  }
 }
 
 export interface IncomingCloudflareClientEmailPayload {

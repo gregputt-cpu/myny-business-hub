@@ -13,6 +13,7 @@ import { setSyncStateValue } from '../../db/syncSchemaInit.js';
 import {
   isCloudflareSyncConfigured,
   pushCloudflareClassSnapshot,
+  pushRecentMonzoTransactionsToCloudflare,
 } from './cloudflareWebsiteSync.js';
 
 let started = false;
@@ -95,6 +96,12 @@ export function ensureBackgroundSyncStarted(): void {
       }
       if (isCloudflareSyncConfigured()) {
         await pushCloudflareClassSnapshot().catch(() => {});
+        const matchRes = await pushRecentMonzoTransactionsToCloudflare().catch(() => null);
+        if (matchRes && matchRes.matchedCount > 0) {
+          console.log(
+            `[Cloudflare Monzo Auto-Match]: Auto-confirmed ${matchRes.matchedCount} website payment(s).`
+          );
+        }
       }
     } catch {
       // Errors are persisted into sync_state by runInboundLiveSync
