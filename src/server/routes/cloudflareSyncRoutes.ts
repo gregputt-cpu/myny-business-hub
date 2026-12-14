@@ -21,10 +21,49 @@ import {
 } from '../sync/googleCalendarDirect.js';
 import { parseJsonBody, sendJson } from '../utils.js';
 
+const MONZO_MATCH_COOLDOWN_MS = 8_000;
+
+interface MonzoMatchNowResult {
+  ok: boolean;
+  sheetSynced: boolean;
+  pushed: number;
+  matchedCount: number;
+  matched: Array<Record<string, unknown>>;
+  syncedAt: number;
+  error?: string;
+}
+
+let monzoMatchInFlight: Promise<MonzoMatchNowResult> | null = null;
+let lastMonzoMatchAt = 0;
+let lastMonzoMatchPayload: MonzoMatchNowResult | null = null;
+
 async function isAuthorizedCloudflareOrAdmin(req: IncomingMessage): Promise<boolean> {
   if (verifyCloudflareSyncSecret(req)) return true;
   if (!isPublicHostRequest(req)) return true;
   return verifyAppRequestAuth(req);
+}
+
+async function runMonzoMatchNowOnce(): Promise<MonzoMatchNowResult> {
+  let sheetSynced = false;
+  if (await isDirectMonzoSheetConfigured().catch(() => false)) {
+    await syncMonzoFromGoogleSheet({ force: true }).catch(() => null);
+    sheetSynced = true;
+  }
+  const matchRes = await pushRecentMonzoTransactionsToCloudflare().catch((err: any) => ({
+    pushed: 0,
+    matchedCount: 0,
+    matched: [] as Array<Record<string, unknown>>,
+    error: err?.message || 'Match failed',
+  }));
+  return {
+    ok: !matchRes.error,
+    sheetSynced,
+    pushed: matchRes.pushed ?? 0,
+    matchedCount: matchRes.matchedCount ?? 0,
+    matched: matchRes.matched || [],
+    syncedAt: Date.now(),
+    ...(matchRes.error ? { error: matchRes.error } : {}),
+  };
 }
 
 export async function handleCloudflareSyncRoutes(
@@ -66,6 +105,33 @@ export async function handleCloudflareSyncRoutes(
       monzoMatchedCount: matchRes?.matchedCount ?? 0,
       monzoMatched: matchRes?.matched || [],
     });
+  }
+
+  if (pathname === '/api/cloudflare-sync/monzo-match-now' && method === 'POST') {
+    if (!(await isAuthorizedCloudflareOrAdmin(req))) {
+      return sendJson(res, 401, { error: 'Unauthorized' });
+    }
+    if (monzoMatchInFlight) {
+      const result = await monzoMatchInFlight;
+      return sendJson(res, result.error ? 502 : 200, { ...result, cached: true });
+    }
+    if (lastMonzoMatchPayload && Date.now() - lastMonzoMatchAt < MONZO_MATCH_COOLDOWN_MS) {
+      return sendJson(res, lastMonzoMatchPayload.error ? 502 : 200, {
+        ...lastMonzoMatchPayload,
+        cached: true,
+      });
+    }
+    monzoMatchInFlight = runMonzoMatchNowOnce()
+      .then((result) => {
+        lastMonzoMatchAt = Date.now();
+        lastMonzoMatchPayload = result;
+        return result;
+      })
+      .finally(() => {
+        monzoMatchInFlight = null;
+      });
+    const result = await monzoMatchInFlight;
+    return sendJson(res, result.error ? 502 : 200, result);
   }
 
   if (pathname === '/api/cloudflare-sync/booking' && method === 'POST') {

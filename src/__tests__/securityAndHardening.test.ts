@@ -377,4 +377,42 @@ describe('EGM Security, Routing, Privacy, and Schedule Hardening', () => {
     expect(alice.reminderMessage).toContain('94543542');
     expect(alice.reminderMessage).not.toContain('12345678');
   });
+
+  it('POST /api/cloudflare-sync/monzo-match-now enforces auth on public hosts and runs with valid secret', async () => {
+    const prevSecret = process.env.MYNY_SYNC_SECRET;
+    const prevSiteUrl = process.env.CLOUDFLARE_SITE_URL;
+    try {
+      process.env.MYNY_SYNC_SECRET = 'test-cf-sync-secret';
+      delete process.env.CLOUDFLARE_SITE_URL;
+
+      // Unauthenticated public host request must be rejected
+      const unauthReq = new MockRequest('/api/cloudflare-sync/monzo-match-now', 'POST', {
+        host: 'myny-hub-production.up.railway.app',
+      });
+      const unauthRes = new MockResponse();
+      const handledUnauth = await handleApiRequest(unauthReq as any, unauthRes as any);
+      expect(handledUnauth).toBe(true);
+      expect(unauthRes.statusCode).toBe(401);
+
+      // Valid Bearer secret must pass auth and return 200 JSON payload
+      const authReq = new MockRequest('/api/cloudflare-sync/monzo-match-now', 'POST', {
+        host: 'myny-hub-production.up.railway.app',
+        authorization: 'Bearer test-cf-sync-secret',
+      });
+      const authRes = new MockResponse();
+      const handledAuth = await handleApiRequest(authReq as any, authRes as any);
+      expect(handledAuth).toBe(true);
+      expect(authRes.statusCode).toBe(200);
+      const json = JSON.parse(authRes.body);
+      expect(json.ok).toBe(true);
+      expect(typeof json.pushed).toBe('number');
+      expect(typeof json.matchedCount).toBe('number');
+      expect(Array.isArray(json.matched)).toBe(true);
+    } finally {
+      if (prevSecret === undefined) delete process.env.MYNY_SYNC_SECRET;
+      else process.env.MYNY_SYNC_SECRET = prevSecret;
+      if (prevSiteUrl === undefined) delete process.env.CLOUDFLARE_SITE_URL;
+      else process.env.CLOUDFLARE_SITE_URL = prevSiteUrl;
+    }
+  });
 });
