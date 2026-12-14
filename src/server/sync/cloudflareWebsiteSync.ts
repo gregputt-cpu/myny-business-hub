@@ -389,7 +389,10 @@ export async function buildCloudflareClassSnapshot(
         const isUpcomingVirtualRoster = Boolean(
           isVirtualHiitClass(gc.title) && classDate >= todayLondonYmd
         );
-        if (!isPrepaidBooking && !isUpcomingVirtualRoster) {
+        const isUpcomingCashReservation = Boolean(
+          a.paymentMode === 'SINGLE_CASH' && classDate >= todayLondonYmd
+        );
+        if (!isPrepaidBooking && !isUpcomingVirtualRoster && !isUpcomingCashReservation) {
           continue;
         }
         const bookedLabel =
@@ -397,6 +400,8 @@ export async function buildCloudflareClassSnapshot(
             ? 'Weekly Bundle'
             : a.linkedPaymentId
             ? 'Booked & Paid'
+            : a.paymentMode === 'SINGLE_CASH'
+            ? 'Pay Cash on Arrival'
             : 'Booked in MYNY';
         clientAttRows.push({
           id: a.id,
@@ -501,7 +506,11 @@ export async function buildCloudflareClassSnapshot(
         unallocatedBundleCreditPence -= b.bundlePricePence;
         isPaid = true;
       }
-      if (!isPaid && !isPreBaselineBundle) {
+      const hasAttendedInBundle = clientAllAttendances.some(
+        (att) => att.attended && att.weeklyBundleId === b.id
+      );
+      const isStartedOrPast = Boolean(approxMon && approxMon < todayLondonYmd);
+      if (!isPaid && !isPreBaselineBundle && (hasAttendedInBundle || isStartedOrPast)) {
         outstandingClassPence += Math.max(0, b.bundlePricePence);
       }
       if (b.isoWeekKey >= currentIsoWeekKey) {
@@ -1049,6 +1058,7 @@ export async function receiveCloudflareBooking(
       : Math.max(0, Math.round(Number(payload.amountGbp || 0) * 100));
     const txKey = String(payload.monzoTxId || `cf_${uniqueKey}`).trim();
     const paymentMethodLabel = payload.paymentMethod || 'Website';
+    const isCashOnArrival = /cash/i.test(String(paymentMethodLabel || ''));
 
     if (payload.itemType === 'inperson') {
       const match = String(payload.classId || '').match(
@@ -1061,16 +1071,18 @@ export async function receiveCloudflareBooking(
       const dateKey = match[2];
       const gc = await ensureWeybridgeGroupClass(dateKey, slot, tx as any);
 
-      const paymentId = await insertWebsitePaymentIfPaid(
-        {
-          clientId: client.id,
-          amountPence,
-          allocationCategory: 'SINGLE_CLASS',
-          txKey,
-          notes: `Website Booking (${paymentMethodLabel}) — ${gc.title} ${dateKey}`,
-        },
-        tx as any
-      );
+      const paymentId = isCashOnArrival
+        ? null
+        : await insertWebsitePaymentIfPaid(
+            {
+              clientId: client.id,
+              amountPence,
+              allocationCategory: 'SINGLE_CLASS',
+              txKey,
+              notes: `Website Booking (${paymentMethodLabel}) — ${gc.title} ${dateKey}`,
+            },
+            tx as any
+          );
 
       const [existingAtt] = await tx
         .select()
@@ -1084,21 +1096,39 @@ export async function receiveCloudflareBooking(
         .limit(1);
 
       if (existingAtt) {
-        await tx
-          .update(schema.classAttendance)
-          .set({
-            paymentMode: 'SINGLE_MONZO',
-            chargedPence: amountPence > 0 ? amountPence : existingAtt.chargedPence,
-            linkedPaymentId: paymentId || existingAtt.linkedPaymentId,
-            updatedAt: new Date().toISOString(),
-          })
-          .where(eq(schema.classAttendance.id, existingAtt.id));
+        if (isCashOnArrival) {
+          const alreadyPrepaid = Boolean(
+            existingAtt.linkedPaymentId ||
+              existingAtt.weeklyBundleId ||
+              existingAtt.paymentMode === 'WEEKLY_BUNDLE'
+          );
+          if (!alreadyPrepaid) {
+            await tx
+              .update(schema.classAttendance)
+              .set({
+                paymentMode: 'SINGLE_CASH',
+                chargedPence: amountPence > 0 ? amountPence : existingAtt.chargedPence,
+                updatedAt: new Date().toISOString(),
+              })
+              .where(eq(schema.classAttendance.id, existingAtt.id));
+          }
+        } else {
+          await tx
+            .update(schema.classAttendance)
+            .set({
+              paymentMode: 'SINGLE_MONZO',
+              chargedPence: amountPence > 0 ? amountPence : existingAtt.chargedPence,
+              linkedPaymentId: paymentId || existingAtt.linkedPaymentId,
+              updatedAt: new Date().toISOString(),
+            })
+            .where(eq(schema.classAttendance.id, existingAtt.id));
+        }
       } else {
         await tx.insert(schema.classAttendance).values({
           classId: gc.id,
           clientId: client.id,
           attended: false,
-          paymentMode: 'SINGLE_MONZO',
+          paymentMode: isCashOnArrival ? 'SINGLE_CASH' : 'SINGLE_MONZO',
           chargedPence: amountPence > 0 ? amountPence : gc.singleClassPricePence,
           linkedPaymentId: paymentId,
         });
@@ -1117,16 +1147,18 @@ export async function receiveCloudflareBooking(
       const [my, mm, md] = mondayKey.split('-').map(Number);
       const isoWeekKey = getISOWeekKey(new Date(Date.UTC(my, mm - 1, md, 12, 0, 0)));
 
-      const paymentId = await insertWebsitePaymentIfPaid(
-        {
-          clientId: client.id,
-          amountPence,
-          allocationCategory: 'WEEKLY_CLASS_BUNDLE',
-          txKey,
-          notes: `Website Weekly Bundle (${paymentMethodLabel}) — ${isoWeekKey}`,
-        },
-        tx as any
-      );
+      const paymentId = isCashOnArrival
+        ? null
+        : await insertWebsitePaymentIfPaid(
+            {
+              clientId: client.id,
+              amountPence,
+              allocationCategory: 'WEEKLY_CLASS_BUNDLE',
+              txKey,
+              notes: `Website Weekly Bundle (${paymentMethodLabel}) — ${isoWeekKey}`,
+            },
+            tx as any
+          );
 
       const [existingBundle] = await tx
         .select()
