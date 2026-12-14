@@ -8,7 +8,6 @@ import {
   applyDirectChargeLinksForPayment,
   recordWriteOffAdjustment,
 } from './queries.js';
-import { autoReconcileKeywordCharityTransactions } from './charityQueries.js';
 import {
   buildMatcherClientsWithHistoricalAliases,
   recordMonzoTxOverride,
@@ -130,7 +129,8 @@ export async function getAgedDebtCollections(
       let bucket31to60 = 0;
       let bucket60Plus = 0;
 
-      const liveFrom = client.migrationLiveFrom?.trim() || null;
+      const rawLiveFrom = client.migrationLiveFrom?.trim() || null;
+      const liveFrom = rawLiveFrom ? toDateKey(rawLiveFrom) : null;
       const completed = data.ptSessions
         .filter((s) => {
           if (s.status !== 'COMPLETED' && s.status !== 'CANCELLED_CHARGED') return false;
@@ -146,21 +146,30 @@ export async function getAgedDebtCollections(
           ? Math.ceil(debtPence / client.ptRatePence)
           : 0;
 
+      let remainingDebtToAllocate = debtPence;
       for (const s of completed) {
+        if (remainingDebtToAllocate <= 0) break;
         const sessionDate = new Date(s.startDatetime);
         const ageDays = Math.floor((now.getTime() - sessionDate.getTime()) / (1000 * 60 * 60 * 24));
+        const chunk = Math.min(remainingDebtToAllocate, s.chargedRatePence);
         if (ageDays <= 30) {
-          bucket0to30 += s.chargedRatePence;
+          bucket0to30 += chunk;
         } else if (ageDays <= 60) {
-          bucket31to60 += s.chargedRatePence;
+          bucket31to60 += chunk;
         } else {
-          bucket60Plus += s.chargedRatePence;
+          bucket60Plus += chunk;
         }
+        remainingDebtToAllocate -= chunk;
+      }
+      if (remainingDebtToAllocate > 0) {
+        bucket60Plus += remainingDebtToAllocate;
       }
 
       // Generate a WhatsApp/SMS friendly chase template
       const formattedAmount = formatPence(debtPence);
-      const reminder = `Hi ${client.fullName.split(' ')[0]}, hope you're having a good week! Just a friendly note regarding your personal training sessions with Me You New You. The outstanding balance is ${formattedAmount}. Please transfer when convenient: Monzo Bank · Me You New You · Sort 04-00-04 · Acc 12345678. Thank you! — Greg`;
+      const bankSortCode = (process.env.MYNY_BANK_SORT_CODE || '04-00-03').trim();
+      const bankAccountNumber = (process.env.MYNY_BANK_ACCOUNT_NUMBER || '94543542').trim();
+      const reminder = `Hi ${client.fullName.split(' ')[0]}, hope you're having a good week! Just a friendly note regarding your personal training sessions with Me You New You. The outstanding balance is ${formattedAmount}. Please transfer when convenient: Monzo Bank · Me You New You · Sort ${bankSortCode} · Acc ${bankAccountNumber}. Thank you! — Greg`;
 
       debtors.push({
         clientId: client.id,
@@ -170,9 +179,9 @@ export async function getAgedDebtCollections(
         medicalPartner: client.medicalPartner,
         balancePence: ledger.runningBalancePence,
         overduePence: debtPence,
-        bucket0to30Pence: Math.min(debtPence, bucket0to30),
-        bucket31to60Pence: Math.min(debtPence, bucket31to60),
-        bucket60PlusPence: Math.min(debtPence, bucket60Plus),
+        bucket0to30Pence: bucket0to30,
+        bucket31to60Pence: bucket31to60,
+        bucket60PlusPence: bucket60Plus,
         unbilledSessionsCount: completed.length,
         unpaidSessionsCount,
         lastSessionDate: completed[0]?.startDatetime ? toDateKey(completed[0].startDatetime) : null,
@@ -785,7 +794,6 @@ export async function getActionCentreSummary(
   totalUrgentCount: number;
   items: ActionItem[];
 }> {
-  await autoReconcileKeywordCharityTransactions(database).catch(() => {});
   const items: ActionItem[] = [];
 
   // 1. Unmatched Monzo Transactions (return all unmatched items for UI filtering & date sorting)

@@ -396,10 +396,10 @@ describe('Direct Google Calendar API v3 Integration', () => {
       makeJsonResponse({ error: 'invalid_grant' }, 400);
 
     await expect(getValidGoogleAccessToken(testDb as any, revokedFetch)).rejects.toThrow(
-      /connection expired/i
+      /authorization expired.*invalid_grant/i
     );
     expect(await getSyncStateValue(GCAL_KEYS.LAST_SYNC_ERROR, testDb as any)).toMatch(
-      /connection expired/i
+      /authorization expired.*invalid_grant/i
     );
   });
 
@@ -562,7 +562,10 @@ describe('Direct Google Calendar API v3 Integration', () => {
     expect(reviews[0].sessionId).toBe(protectedId);
     expect(reviews[0].manusReviewId).toBeLessThan(0);
 
-    const notices = await getRecentCalendarCancellations(testDb as any);
+    const notices = await getRecentCalendarCancellations(
+      testDb as any,
+      Date.parse('2026-11-26T10:30:00.000Z')
+    );
     expect(notices).toHaveLength(1);
     await dismissCalendarCancellationNotices(undefined, testDb as any);
   });

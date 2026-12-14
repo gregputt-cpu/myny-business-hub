@@ -55,18 +55,59 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const DIST_INDEX_PATH = path.resolve(__dirname, '../../../dist/index.html');
 const SERVER_STARTED_AT = String(Date.now());
+let cachedServerBuildId: string | null = null;
+
+const LOGIN_RATE_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_RATE_MAX_FAILURES = 10;
+const failedLoginByIp = new Map<string, number[]>();
+
+function getClientIp(req: IncomingMessage): string {
+  const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return fwd || req.socket?.remoteAddress || 'unknown';
+}
+
+function isLoginRateLimited(ip: string): boolean {
+  if (process.env.VITEST) return false;
+  const now = Date.now();
+  const cutoff = now - LOGIN_RATE_WINDOW_MS;
+  const recent = (failedLoginByIp.get(ip) || []).filter((ts) => ts >= cutoff);
+  if (recent.length === 0) {
+    failedLoginByIp.delete(ip);
+    return false;
+  }
+  failedLoginByIp.set(ip, recent);
+  return recent.length >= LOGIN_RATE_MAX_FAILURES;
+}
+
+function recordFailedLoginAttempt(ip: string): void {
+  if (process.env.VITEST) return;
+  const now = Date.now();
+  const cutoff = now - LOGIN_RATE_WINDOW_MS;
+  const recent = (failedLoginByIp.get(ip) || []).filter((ts) => ts >= cutoff);
+  recent.push(now);
+  failedLoginByIp.set(ip, recent);
+}
+
+function clearFailedLoginAttempts(ip: string): void {
+  failedLoginByIp.delete(ip);
+}
 
 function getServerBuildId(): string {
+  if (cachedServerBuildId) return cachedServerBuildId;
   try {
     if (fs.existsSync(DIST_INDEX_PATH)) {
       const html = fs.readFileSync(DIST_INDEX_PATH, 'utf8');
       const match = html.match(/\/assets\/(index-[A-Za-z0-9_-]+\.js)/);
-      if (match?.[1]) return match[1];
+      if (match?.[1]) {
+        cachedServerBuildId = match[1];
+        return cachedServerBuildId;
+      }
     }
   } catch {
     // Fallback to process startup timestamp
   }
-  return SERVER_STARTED_AT;
+  cachedServerBuildId = SERVER_STARTED_AT;
+  return cachedServerBuildId;
 }
 
 export async function handleLiveSyncRoutes(
@@ -135,13 +176,13 @@ export async function handleLiveSyncRoutes(
 
     return sendJson(res, 200, {
       connected,
-      liveUrl: LIVE_MANUS_URL,
-      lastPullAt,
-      lastPushAt,
+      liveUrl: canViewPrivateSyncData ? LIVE_MANUS_URL : null,
+      lastPullAt: canViewPrivateSyncData ? lastPullAt : null,
+      lastPushAt: canViewPrivateSyncData ? lastPushAt : null,
       dataVersion: dataVersion || '0',
-      pendingOutboxCount: pendingOutboxCount + inFlight,
-      syncInProgress: isInboundSyncRunning() || inFlight > 0,
-      lastError: lastError || null,
+      pendingOutboxCount: canViewPrivateSyncData ? pendingOutboxCount + inFlight : 0,
+      syncInProgress: canViewPrivateSyncData ? isInboundSyncRunning() || inFlight > 0 : false,
+      lastError: canViewPrivateSyncData ? lastError || null : null,
       publicHostAuthRequired,
       authenticated: canViewPrivateSyncData,
       localAuthConfigured: localAuth.configured,
@@ -158,6 +199,13 @@ export async function handleLiveSyncRoutes(
   }
 
   if ((pathname === '/api/live-sync/login' || pathname === '/api/auth/login') && method === 'POST') {
+    const clientIp = getClientIp(req);
+    if (isLoginRateLimited(clientIp)) {
+      return sendJson(res, 429, {
+        error: 'Too many failed login attempts. Try again in 15 minutes.',
+      });
+    }
+
     const body = await parseJsonBody(req);
     const mode = body?.mode === 'manus' ? 'manus' : body?.mode === 'local' ? 'local' : 'auto';
     const hasPasswordOnly =
@@ -172,6 +220,7 @@ export async function handleLiveSyncRoutes(
       if (mode !== 'manus' && hasPasswordOnly) {
         const localRes = await authenticateLocally(body.password);
         if (localRes) {
+          clearFailedLoginAttempts(clientIp);
           ensureBackgroundSyncStarted();
           return sendJson(res, 200, {
             success: true,
@@ -181,6 +230,7 @@ export async function handleLiveSyncRoutes(
           });
         }
         if (mode === 'local' || localAuth.configured) {
+          recordFailedLoginAttempt(clientIp);
           return sendJson(res, 401, {
             error: 'Incorrect MYNY admin password.',
           });
@@ -197,6 +247,7 @@ export async function handleLiveSyncRoutes(
         cookie: body.cookie,
       });
 
+      clearFailedLoginAttempts(clientIp);
       enqueueBackgroundManusSync(() => flushSyncOutbox());
       const syncSummary = await runInboundLiveSync();
       ensureBackgroundSyncStarted();
@@ -209,6 +260,7 @@ export async function handleLiveSyncRoutes(
         syncSummary,
       });
     } catch (err: any) {
+      recordFailedLoginAttempt(clientIp);
       const status = Number(err?.statusCode) || 401;
       return sendJson(res, status >= 400 && status < 600 ? status : 401, {
         error: err?.message || 'Failed to authenticate',

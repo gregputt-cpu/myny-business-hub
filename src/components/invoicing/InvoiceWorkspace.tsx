@@ -480,7 +480,7 @@ export function InvoiceWorkspace() {
               <div className="bg-slate-950/40 p-4 rounded-xl border border-slate-800/80 text-xs text-slate-400 space-y-1">
                 <div className="font-semibold text-slate-300">Bank Transfer Payment Details:</div>
                 <div>Bank: Monzo Bank · Account Name: Me You New You</div>
-                <div>Sort Code: 04-00-04 · Account: 12345678</div>
+                <div>Sort Code: 04-00-03 · Account: 94543542</div>
                 <div>Reference: {selectedInvoice.invoiceNumber}</div>
               </div>
             </div>

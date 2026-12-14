@@ -9,6 +9,7 @@ import {
   syncReconciledMonzoWithOptionalAttendance,
   syncCalendarReviewResolutionToManus,
 } from '../sync/manusOutboundBridge.js';
+import { enqueueBackgroundCloudflarePush } from '../sync/cloudflareWebsiteSync.js';
 import { parseJsonBody, sendJson } from '../utils.js';
 
 export async function handleActionCentreRoutes(
@@ -65,6 +66,7 @@ export async function handleActionCentreRoutes(
       })
     );
 
+    enqueueBackgroundCloudflarePush();
     return sendJson(res, 200, result);
   }
 
@@ -79,6 +81,7 @@ export async function handleActionCentreRoutes(
     if (reviewId > 0) {
       enqueueBackgroundManusSync(() => syncCalendarReviewResolutionToManus(reviewId, action));
     }
+    enqueueBackgroundCloudflarePush();
     return sendJson(res, 200, result);
   }
 

@@ -10,11 +10,14 @@ import { cleanupDuplicateUnmatchedMonzoSheetRows } from './sync/monzoSheetDirect
 import { ensureBackgroundSyncStarted } from './sync/liveSyncScheduler.js';
 import { LIVE_MANUS_URL } from './sync/manusClient.js';
 import { writeRollingDailyBackup } from './backupManager.js';
+import { checkpointAndCloseDatabase } from '../db/index.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const distDir = path.resolve(__dirname, '../../dist');
 const port = Number(process.env.PORT || 3000);
+let backupIntervalHandle: ReturnType<typeof setInterval> | null = null;
+let isShuttingDown = false;
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -28,15 +31,32 @@ const MIME_TYPES: Record<string, string> = {
   '.ico': 'image/x-icon',
 };
 
+function applySecurityHeaders(res: http.ServerResponse): void {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=()');
+}
+
 const server = http.createServer(async (req, res) => {
+  applySecurityHeaders(res);
   try {
     const handled = await handleApiRequest(req, res);
     if (handled) return;
 
     // Serve static files from dist/
-    const urlPath = (req.url || '/').split('?')[0];
+    let urlPath = (req.url || '/').split('?')[0];
+    try {
+      urlPath = decodeURIComponent(urlPath);
+    } catch {
+      urlPath = '/';
+    }
     const safePath = path.normalize(urlPath).replace(/^(\.\.[/\\])+/, '');
-    let filePath = path.join(distDir, safePath === '/' ? 'index.html' : safePath);
+    let filePath = path.resolve(distDir, safePath === '/' ? 'index.html' : safePath.replace(/^[/\\]+/, ''));
+
+    if (!filePath.startsWith(distDir + path.sep) && filePath !== distDir) {
+      filePath = path.join(distDir, 'index.html');
+    }
 
     if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
       filePath = path.join(distDir, 'index.html');
@@ -69,29 +89,48 @@ const server = http.createServer(async (req, res) => {
     }
   } catch (err: any) {
     console.error('Server error:', err);
-    res.writeHead(500, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: err.message || 'Internal Server Error' }));
+    if (!res.headersSent) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+    }
+    const message =
+      process.env.NODE_ENV === 'production'
+        ? 'Internal Server Error'
+        : err?.message || 'Internal Server Error';
+    res.end(JSON.stringify({ error: message }));
   }
 });
 
+const shutdown = (signal: string, exitCode = 0) => {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  console.log(`Received ${signal}, shutting down gracefully...`);
+  if (backupIntervalHandle) {
+    clearInterval(backupIntervalHandle);
+    backupIntervalHandle = null;
+  }
+  const forceExitTimer = setTimeout(() => {
+    process.exit(exitCode);
+  }, 4000);
+  forceExitTimer.unref();
+
+  server.close(async () => {
+    await checkpointAndCloseDatabase().catch(() => {});
+    clearTimeout(forceExitTimer);
+    process.exit(exitCode);
+  });
+};
+
 process.on('unhandledRejection', (reason) => {
-  console.error('Unhandled Promise Rejection (caught safely):', reason);
+  console.error('Unhandled Promise Rejection:', reason);
 });
 
 process.on('uncaughtException', (err) => {
-  console.error('Uncaught Exception (caught safely):', err);
+  console.error('Uncaught Exception (initiating shutdown):', err);
+  shutdown('uncaughtException', 1);
 });
 
-const shutdown = (signal: string) => {
-  console.log(`Received ${signal}, shutting down gracefully...`);
-  server.close(() => {
-    process.exit(0);
-  });
-  setTimeout(() => process.exit(0), 2000).unref();
-};
-
-process.on('SIGTERM', () => shutdown('SIGTERM'));
-process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM', 0));
+process.on('SIGINT', () => shutdown('SIGINT', 0));
 
 server.listen(port, '0.0.0.0', async () => {
   await ensureLiveSyncSchema().catch(() => {});
@@ -110,9 +149,10 @@ server.listen(port, '0.0.0.0', async () => {
   }
   ensureBackgroundSyncStarted();
   writeRollingDailyBackup().catch(() => {});
-  setInterval(() => {
+  backupIntervalHandle = setInterval(() => {
     writeRollingDailyBackup().catch(() => {});
-  }, 12 * 60 * 60 * 1000).unref();
+  }, 12 * 60 * 60 * 1000);
+  backupIntervalHandle.unref();
   console.log(`MYNY Production Server running at http://localhost:${port}`);
   console.log(`Live Two-Way Sync Target: ${LIVE_MANUS_URL}`);
 });

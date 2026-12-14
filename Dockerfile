@@ -26,4 +26,4 @@ ENV REQUIRE_AUTH=true
 
 EXPOSE 3000
 
-CMD ["npm", "start"]
+CMD ["./node_modules/.bin/tsx", "src/server/prodServer.ts"]

@@ -27,7 +27,6 @@ import {
 } from 'lucide-react';
 import type { MoneySubTab } from './components/finances/FinancesScreen';
 import { TodayRouteMap } from './components/today/TodayRouteMap';
-import { AuroraAnalyticsRow } from './components/today/AuroraAnalyticsRow';
 import {
   CalendarCancellationBanner,
   type CalendarCancellationNotice,
@@ -61,6 +60,31 @@ let lastSeenLiveSyncVersion: string | null = null;
 let lastSeenServerBuildId: string | null = null;
 let isLiveSyncConnected = false;
 let isDirectGcalConnected = false;
+
+function formatLondonClock(): string {
+  return new Date().toLocaleTimeString('en-GB', {
+    timeZone: 'Europe/London',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+    timeZoneName: 'short',
+  });
+}
+
+const LondonClock: React.FC = () => {
+  const [clockStr, setClockStr] = useState<string>(formatLondonClock);
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setClockStr(formatLondonClock());
+    }, 15_000);
+    return () => clearInterval(timer);
+  }, []);
+  return (
+    <span className="font-mono font-bold text-white tabular-nums">
+      {clockStr}
+    </span>
+  );
+};
 
 export type ActiveScreen =
   | 'TODAY'
@@ -109,9 +133,8 @@ export function App() {
   const [rescheduleTime, setRescheduleTime] = useState<string>('09:00');
   const [rescheduleDuration, setRescheduleDuration] = useState<number>(60);
   const [isRescheduling, setIsRescheduling] = useState<boolean>(false);
-  const [londonClockStr, setLondonClockStr] = useState<string>(() =>
-    new Date().toLocaleTimeString('en-GB', { timeZone: 'Europe/London', hour12: false })
-  );
+  const todayFetchInFlightRef = useRef<boolean>(false);
+  const lastVisibilityPullRef = useRef<number>(0);
 
   // Global Client 360° Slide-Over Drawer State (accessible from any screen)
   const [globalDrawerClientId, setGlobalDrawerClientId] = useState<string | null>(null);
@@ -433,15 +456,6 @@ export function App() {
   };
 
   useEffect(() => {
-    const timer = setInterval(() => {
-      setLondonClockStr(
-        new Date().toLocaleTimeString('en-GB', { timeZone: 'Europe/London', hour12: false })
-      );
-    }, 1000);
-    return () => clearInterval(timer);
-  }, []);
-
-  useEffect(() => {
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
       const gcalState = params.get('gcal');
@@ -464,7 +478,10 @@ export function App() {
     }
 
     fetchLiveSyncStatus();
-    const syncTimer = setInterval(fetchLiveSyncStatus, 15000);
+    const syncTimer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      fetchLiveSyncStatus();
+    }, 60_000);
 
     const onAuthRequired = () => {
       setAuthGateRequired(true);
@@ -473,7 +490,9 @@ export function App() {
 
     const onVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
-        if (isLiveSyncConnected || isDirectGcalConnected) {
+        const now = Date.now();
+        if ((isLiveSyncConnected || isDirectGcalConnected) && now - lastVisibilityPullRef.current >= 180_000) {
+          lastVisibilityPullRef.current = now;
           fetch('/api/live-sync/pull', { method: 'POST' })
             .then((res) => {
               if (res.ok) {
@@ -661,12 +680,18 @@ export function App() {
   };
 
   const loadTodayData = () => {
+    if (todayFetchInFlightRef.current) return;
+    todayFetchInFlightRef.current = true;
+
     // 1. Load schedule (-28d .. +42d shared window to pre-warm Timetable cache)
     const scheduleStart = new Date(Date.now() - 28 * 86400000).toISOString();
     const scheduleEnd = new Date(Date.now() + 42 * 86400000).toISOString();
-    fetch(`/api/schedule?start=${encodeURIComponent(scheduleStart)}&end=${encodeURIComponent(scheduleEnd)}`)
+    const scheduleReq = fetch(
+      `/api/schedule?start=${encodeURIComponent(scheduleStart)}&end=${encodeURIComponent(scheduleEnd)}`
+    )
       .then((res) => res.json())
       .then((allEvents: ScheduleEvent[]) => {
+        if (!Array.isArray(allEvents)) return;
         primeScheduleCache(allEvents);
         const activeEvents = allEvents.filter(
           (e) => e.status !== 'CANCELLED_WAIVED' && e.status !== 'CANCELLED_CHARGED'
@@ -688,21 +713,8 @@ export function App() {
       })
       .catch((err) => console.error('Failed to load today route:', err));
 
-    // 2. Load financial unassigned queue count
-    fetch('/api/finances/overview')
-      .then((res) => res.json())
-      .then((overview) => {
-        if (overview) {
-          setUnassignedMonzo({
-            count: overview.unassignedMonzoCount || 0,
-            totalPence: overview.unassignedMonzoTotalPence || 0,
-          });
-        }
-      })
-      .catch((err) => console.error('Failed to load finance overview:', err));
-
-    // 3. Load Action Centre urgent alert count & breakdown
-    fetch('/api/action-centre')
+    // 2. Load Action Centre urgent alert count, breakdown, and Unmatched Monzo totals
+    const actionReq = fetch('/api/action-centre')
       .then((res) => res.json())
       .then((data) => {
         if (data && typeof data.totalUrgentCount === 'number') {
@@ -713,8 +725,16 @@ export function App() {
             counts.calendarConflicts ??
             counts.calConflicts ??
             items.filter((i: any) => i.category === 'CALENDAR_CONFLICT').length;
+          const monzoItems = items.filter((i: any) => i.category === 'UNMATCHED_MONZO');
+          setUnassignedMonzo({
+            count: counts.unmatchedMonzo ?? monzoItems.length,
+            totalPence: monzoItems.reduce(
+              (sum: number, item: any) => sum + Number(item.amountPence || 0),
+              0
+            ),
+          });
           setActionBreakdown({
-            monzo: counts.unmatchedMonzo ?? items.filter((i: any) => i.category === 'UNMATCHED_MONZO').length,
+            monzo: counts.unmatchedMonzo ?? monzoItems.length,
             debt: counts.overdueDebt ?? items.filter((i: any) => i.category === 'OVERDUE_DEBT').length,
             parq: counts.parqReview ?? items.filter((i: any) => i.category === 'PARQ_REVIEW').length,
             calConflicts: calConflicts || 0,
@@ -722,11 +742,11 @@ export function App() {
         }
       })
       .catch(() => {});
-  };
 
-  useEffect(() => {
-    loadTodayData();
-  }, []);
+    void Promise.allSettled([scheduleReq, actionReq]).finally(() => {
+      todayFetchInFlightRef.current = false;
+    });
+  };
 
   useEffect(() => {
     if (activeScreen === 'TODAY') {
@@ -1196,9 +1216,7 @@ export function App() {
               <span className="w-2 h-2 rounded-full bg-cyan-400 shadow-[0_0_8px_#06B6D4]"></span>
               <span className="text-[11px] sm:text-xs text-slate-300">
                 Europe/London:{' '}
-                <span className="font-mono font-bold text-white tabular-nums">
-                  {londonClockStr} GMT
-                </span>
+                <LondonClock />
               </span>
             </span>
           </div>
@@ -1385,7 +1403,10 @@ export function App() {
 
                       <div className="pt-3 border-t border-amber-500/20 flex items-center justify-between text-[11px] tabular-nums">
                         <span className="text-slate-400">
-                          Rule match confidence: <strong className="text-white">92%</strong>
+                          Status:{' '}
+                          <strong className="text-white">
+                            {unassignedMonzo.count > 0 ? 'Pending bank queue' : 'Queue clear'}
+                          </strong>
                         </span>
                         <span className="text-amber-300 font-mono font-bold">
                           Auto-alias ready
@@ -1431,10 +1452,13 @@ export function App() {
 
                       <div className="pt-3 border-t border-blue-500/20 flex items-center justify-between text-[11px] tabular-nums">
                         <span className="text-slate-400">
-                          Weekly capacity: <strong className="text-white">84%</strong>
+                          Today mix:{' '}
+                          <strong className="text-white">
+                            {ptCount} PT · {classCount} Class{classCount === 1 ? '' : 'es'}
+                          </strong>
                         </span>
                         <span className="text-sky-300 font-mono font-bold">
-                          28.5 hrs booked
+                          {todayEvents.length} stops
                         </span>
                       </div>
                     </div>
@@ -1468,7 +1492,10 @@ export function App() {
 
                       <div className="pt-3 border-t border-rose-500/20 flex items-center justify-between text-[11px] tabular-nums">
                         <span className="text-slate-400">
-                          Est. clear time: <strong className="text-white">~5 mins</strong>
+                          Status:{' '}
+                          <strong className="text-white">
+                            {actionAlertsCount > 0 ? 'Action required' : 'No pending tasks'}
+                          </strong>
                         </span>
                         <span className="text-rose-300 font-mono font-bold">
                           {actionBreakdown.parq} clinical flags
@@ -1489,14 +1516,6 @@ export function App() {
                       setActiveScreen('SCHEDULE');
                       setScheduleSubView('CALENDAR');
                     }}
-                  />
-
-                  {/* 2-Column Gradient Data Visualisations (70% Cashflow Area Chart / 30% Radial Ring) */}
-                  <AuroraAnalyticsRow
-                    unassignedMonzoPence={unassignedMonzo.totalPence}
-                    totalEventsCount={activeDayEvents.length}
-                    ptCount={ptCount}
-                    classCount={classCount}
                   />
 
                   {/* In-Car "NEXT UP" Hero Card (When there is an upcoming scheduled appointment) */}

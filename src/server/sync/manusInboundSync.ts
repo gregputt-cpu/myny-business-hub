@@ -156,12 +156,15 @@ const CALENDAR_NOTICE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 const CALENDAR_NOTICE_MERGE_WINDOW_MS = 10 * 60 * 1000;
 const MAX_CALENDAR_NOTICES = 25;
 
-function parseCalendarNoticesJson(raw: string | null | undefined): CalendarCancellationNotice[] {
+function parseCalendarNoticesJson(
+  raw: string | null | undefined,
+  nowMs = Date.now()
+): CalendarCancellationNotice[] {
   if (!raw) return [];
   try {
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    const cutoffMs = Date.now() - CALENDAR_NOTICE_TTL_MS;
+    const cutoffMs = nowMs - CALENDAR_NOTICE_TTL_MS;
     return parsed
       .filter((item: any): item is CalendarCancellationNotice => {
         if (!item || typeof item !== 'object') return false;
@@ -178,11 +181,12 @@ function parseCalendarNoticesJson(raw: string | null | undefined): CalendarCance
 }
 
 export async function getRecentCalendarCancellations(
-  database = db
+  database = db,
+  nowMs = Date.now()
 ): Promise<CalendarCancellationNotice[]> {
   try {
     const raw = await getSyncStateValue(SYNC_KEYS.RECENT_CALENDAR_CANCELLATIONS, database);
-    return parseCalendarNoticesJson(raw);
+    return parseCalendarNoticesJson(raw, nowMs);
   } catch {
     return [];
   }

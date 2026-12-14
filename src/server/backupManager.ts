@@ -46,6 +46,9 @@ export async function exportDatabaseSnapshotPayload(database = db) {
     database.select().from(schema.parqSubmissions),
   ]);
 
+  let invoiceLines: schema.InvoiceLine[] = [];
+  let exercises: schema.Exercise[] = [];
+  let calendarChangeReviews: schema.CalendarChangeReview[] = [];
   let bankTransactions: schema.BankTransaction[] = [];
   let partnerPayoutAllocations: schema.PartnerPayoutAllocation[] = [];
   let rmrFeeCosts: schema.RmrFeeCost[] = [];
@@ -53,6 +56,21 @@ export async function exportDatabaseSnapshotPayload(database = db) {
   let charityTransactions: schema.CharityTransaction[] = [];
   let ptSessionPaymentLinks: schema.PtSessionPaymentLink[] = [];
 
+  try {
+    invoiceLines = await database.select().from(schema.invoiceLines);
+  } catch {
+    invoiceLines = [];
+  }
+  try {
+    exercises = await database.select().from(schema.exercises);
+  } catch {
+    exercises = [];
+  }
+  try {
+    calendarChangeReviews = await database.select().from(schema.calendarChangeReviews);
+  } catch {
+    calendarChangeReviews = [];
+  }
   try {
     bankTransactions = await database.select().from(schema.bankTransactions);
   } catch {
@@ -96,9 +114,12 @@ export async function exportDatabaseSnapshotPayload(database = db) {
       payments: payments.length,
       weeklyBundles: weeklyBundles.length,
       invoices: invoices.length,
+      invoiceLines: invoiceLines.length,
+      exercises: exercises.length,
       soapNotes: soapNotes.length,
       workoutPlans: workoutPlans.length,
       parqSubmissions: parqSubmissions.length,
+      calendarChangeReviews: calendarChangeReviews.length,
       bankTransactions: bankTransactions.length,
       partnerPayoutAllocations: partnerPayoutAllocations.length,
       rmrFeeCosts: rmrFeeCosts.length,
@@ -115,9 +136,12 @@ export async function exportDatabaseSnapshotPayload(database = db) {
       payments,
       weeklyBundles,
       invoices,
+      invoiceLines,
+      exercises,
       soapNotes,
       workoutPlans,
       parqSubmissions,
+      calendarChangeReviews,
       bankTransactions,
       partnerPayoutAllocations,
       rmrFeeCosts,
@@ -129,6 +153,15 @@ export async function exportDatabaseSnapshotPayload(database = db) {
 }
 
 function getDefaultBackupDir(): string {
+  const overrideDir = (process.env.BACKUP_DIR || '').trim();
+  if (overrideDir) {
+    return path.resolve(overrideDir);
+  }
+  const dbUrl = (process.env.DATABASE_URL || '').trim();
+  if (dbUrl.startsWith('file:/')) {
+    const dbFile = dbUrl.slice('file:'.length);
+    return path.join(path.dirname(dbFile), 'backups');
+  }
   return path.resolve(process.cwd(), 'backups');
 }
 

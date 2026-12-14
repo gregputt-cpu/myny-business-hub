@@ -93,6 +93,7 @@ export interface ClientSessionsTabProps {
     chargedPence: number;
   }) => Promise<void>;
   markingCashAttendanceId?: string | null;
+  onOpenSchedulePt?: () => void;
 }
 
 export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
@@ -109,6 +110,7 @@ export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
   markingCashSessionId,
   onMarkClassPaidByCash,
   markingCashAttendanceId,
+  onOpenSchedulePt,
 }) => {
   const [showCancelled, setShowCancelled] = useState<boolean>(false);
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
@@ -615,35 +617,47 @@ export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
 
       {/* Upcoming Scheduled Sessions */}
       <div className="space-y-2">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
           <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wider">
             Upcoming Scheduled Sessions
           </h3>
-          {(() => {
-            const pastWaivedCount = (profile.pastSessions || []).filter(
-              (s) => s.status === 'CANCELLED_WAIVED'
-            ).length;
+          <div className="flex items-center space-x-2">
+            {(() => {
+              const pastWaivedCount = (profile.pastSessions || []).filter(
+                (s) => s.status === 'CANCELLED_WAIVED'
+              ).length;
 
-            if (pastWaivedCount === 0) return null;
-            return (
+              if (pastWaivedCount === 0) return null;
+              return (
+                <button
+                  type="button"
+                  onClick={() => setShowCancelled(!showCancelled)}
+                  className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-[11px] font-semibold flex items-center space-x-1.5 transition"
+                >
+                  {showCancelled ? (
+                    <EyeOff className="w-3.5 h-3.5 text-slate-400" />
+                  ) : (
+                    <Eye className="w-3.5 h-3.5 text-slate-400" />
+                  )}
+                  <span>
+                    {showCancelled
+                      ? 'Hide Past Waived'
+                      : `Show Past Waived (${pastWaivedCount})`}
+                  </span>
+                </button>
+              );
+            })()}
+            {onOpenSchedulePt && (
               <button
                 type="button"
-                onClick={() => setShowCancelled(!showCancelled)}
-                className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-[11px] font-semibold flex items-center space-x-1.5 transition"
+                onClick={onOpenSchedulePt}
+                className="px-2.5 py-1 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-[11px] font-semibold flex items-center space-x-1 transition shadow-sm"
               >
-                {showCancelled ? (
-                  <EyeOff className="w-3.5 h-3.5 text-slate-400" />
-                ) : (
-                  <Eye className="w-3.5 h-3.5 text-slate-400" />
-                )}
-                <span>
-                  {showCancelled
-                    ? 'Hide Past Waived'
-                    : `Show Past Waived (${pastWaivedCount})`}
-                </span>
+                <Plus className="w-3.5 h-3.5" />
+                <span>Schedule PT</span>
               </button>
-            );
-          })()}
+            )}
+          </div>
         </div>
 
         {profile.upcomingSessions.length === 0 ? (

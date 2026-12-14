@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'http';
 import {
   getFinancialOverview,
@@ -38,7 +39,12 @@ import { db } from '../../db/index.js';
 import * as schema from '../../db/schema.js';
 import { eq } from 'drizzle-orm';
 import { getSyncStateValue } from '../../db/syncSchemaInit.js';
-import { hasLiveCredentials, manusMutate, SYNC_KEYS } from '../sync/manusClient.js';
+import {
+  hasLiveCredentials,
+  isPublicHostRequest,
+  manusMutate,
+  SYNC_KEYS,
+} from '../sync/manusClient.js';
 import {
   getRecentCalendarCancellations,
   runInboundLiveSync,
@@ -224,6 +230,7 @@ export async function handleFinanceRoutes(
         transactionId: body?.transactionId ? String(body.transactionId) : null,
         splits: Array.isArray(body?.splits) ? body.splits : [],
       });
+      enqueueBackgroundCloudflarePush();
       if (body?.skipOverview === true) {
         return sendJson(res, 200, result);
       }
@@ -472,12 +479,62 @@ export async function handleFinanceRoutes(
   }
 
   if (pathname === '/api/webhooks/monzo' && method === 'POST') {
+    const webhookSecret = (process.env.MONZO_WEBHOOK_SECRET || '').trim();
+    const authHeader = String(req.headers.authorization || '').trim();
+    const headerSecret = String(req.headers['x-monzo-webhook-secret'] || '').trim();
+    const querySecret = String(url.searchParams.get('secret') || '').trim();
+    const providedSecret = authHeader.toLowerCase().startsWith('bearer ')
+      ? authHeader.slice(7).trim()
+      : headerSecret || querySecret;
+
+    if (isPublicHostRequest(req) && !webhookSecret) {
+      return sendJson(res, 401, { error: 'Monzo webhook secret not configured' });
+    }
+    if (webhookSecret) {
+      if (!providedSecret) {
+        return sendJson(res, 401, { error: 'Invalid Monzo webhook secret' });
+      }
+      const a = crypto.createHash('sha256').update(providedSecret, 'utf8').digest();
+      const b = crypto.createHash('sha256').update(webhookSecret, 'utf8').digest();
+      if (!crypto.timingSafeEqual(a, b)) {
+        return sendJson(res, 401, { error: 'Invalid Monzo webhook secret' });
+      }
+    }
+
     const body = await parseJsonBody(req);
     const data = body.data || body;
 
     // Filter positive incoming credits
     if (data && data.amount > 0) {
       const txId = data.id;
+      let bankTxId: string | null = null;
+
+      try {
+        const [existingBankTx] = await db
+          .select()
+          .from(schema.bankTransactions)
+          .where(eq(schema.bankTransactions.transactionId, txId));
+        if (existingBankTx) {
+          bankTxId = existingBankTx.id;
+        } else {
+          const createdStr = data.created || new Date().toISOString();
+          const [insertedBankTx] = await db
+            .insert(schema.bankTransactions)
+            .values({
+              transactionId: txId,
+              transactionDate: createdStr.slice(0, 10),
+              transactionTime: createdStr.slice(11, 19),
+              payerName: data.counterparty?.name || 'Monzo Transfer',
+              amountPence: data.amount,
+              description: data.description || null,
+              matchStatus: 'UNMATCHED',
+            })
+            .returning();
+          bankTxId = insertedBankTx?.id ?? null;
+        }
+      } catch {
+        // Ignore if bank_transactions is absent in test environment
+      }
 
       // Deduplication check
       const [existing] = await db
@@ -491,31 +548,11 @@ export async function handleFinanceRoutes(
           method: 'MONZO_TRANSFER',
           allocationCategory: 'UNASSIGNED',
           monzoTransactionId: txId,
+          bankTransactionId: bankTxId,
           monzoCounterpartyName: data.counterparty?.name || null,
           monzoDescription: data.description || null,
           paidAt: data.created || new Date().toISOString(),
         });
-      }
-
-      try {
-        const [existingBankTx] = await db
-          .select()
-          .from(schema.bankTransactions)
-          .where(eq(schema.bankTransactions.transactionId, txId));
-        if (!existingBankTx) {
-          const createdStr = data.created || new Date().toISOString();
-          await db.insert(schema.bankTransactions).values({
-            transactionId: txId,
-            transactionDate: createdStr.slice(0, 10),
-            transactionTime: createdStr.slice(11, 19),
-            payerName: data.counterparty?.name || 'Monzo Transfer',
-            amountPence: data.amount,
-            description: data.description || null,
-            matchStatus: 'UNMATCHED',
-          });
-        }
-      } catch {
-        // Ignore if bank_transactions is absent in test environment
       }
 
       const charityAuto = await autoReconcileKeywordCharityTransactions().catch(() => ({

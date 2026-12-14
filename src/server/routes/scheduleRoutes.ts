@@ -248,7 +248,9 @@ export async function handleScheduleRoutes(
       const postcodeMatch = destination.match(/\b([A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2})\b/i);
       if (postcodeMatch) {
         const cleanPc = postcodeMatch[1].replace(/\s+/g, '');
-        const pcRes = await fetch(`https://api.postcodes.io/postcodes/${encodeURIComponent(cleanPc)}`);
+        const pcRes = await fetch(`https://api.postcodes.io/postcodes/${encodeURIComponent(cleanPc)}`, {
+          signal: AbortSignal.timeout(2500),
+        });
         if (pcRes.ok) {
           const pcJson = await pcRes.json();
           if (pcJson?.result?.latitude && pcJson?.result?.longitude) {
@@ -260,7 +262,7 @@ export async function handleScheduleRoutes(
       if (!destCoords) {
         const nomRes = await fetch(
           `https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=gb&q=${encodeURIComponent(destination)}`,
-          { headers: { 'User-Agent': 'MYNY-Business-Hub/1.0' } }
+          { headers: { 'User-Agent': 'MYNY-Business-Hub/1.0' }, signal: AbortSignal.timeout(2500) }
         );
         if (nomRes.ok) {
           const nomJson = await nomRes.json();
@@ -276,7 +278,8 @@ export async function handleScheduleRoutes(
       }
 
       const osrmRes = await fetch(
-        `https://router.project-osrm.org/route/v1/driving/${originLng},${originLat};${destCoords.lng},${destCoords.lat}?overview=false`
+        `https://router.project-osrm.org/route/v1/driving/${originLng},${originLat};${destCoords.lng},${destCoords.lat}?overview=false`,
+        { signal: AbortSignal.timeout(2500) }
       );
       if (osrmRes.ok) {
         const osrmJson = await osrmRes.json();

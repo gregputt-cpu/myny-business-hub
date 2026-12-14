@@ -29,6 +29,14 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
     return false;
   }
 
+  // Zero-DB liveness healthcheck for Railway / uptime probes
+  if (pathname === '/api/health' && method === 'GET') {
+    return sendJson(res, 200, {
+      ok: true,
+      uptimeSec: Math.round(process.uptime()),
+    });
+  }
+
   // Begin buffering request body synchronously before any await yields to microtasks
   primeJsonBody(req);
 
@@ -83,7 +91,11 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
       if (handled) return true;
     }
 
-    if (pathname.startsWith('/api/schedule') || pathname.startsWith('/api/classes')) {
+    if (
+      pathname.startsWith('/api/schedule') ||
+      pathname.startsWith('/api/classes') ||
+      pathname.startsWith('/api/navigation')
+    ) {
       const handled = await handleScheduleRoutes(req, res, pathname, method, url);
       if (handled) return true;
     }
@@ -132,6 +144,10 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
     return sendJson(res, 404, { error: 'Endpoint not found' });
   } catch (err: any) {
     console.error('API Error:', err);
-    return sendJson(res, 500, { error: err.message || 'Internal Server Error' });
+    const message =
+      process.env.NODE_ENV === 'production' && !process.env.VITEST
+        ? 'Internal Server Error'
+        : err.message || 'Internal Server Error';
+    return sendJson(res, 500, { error: message });
   }
 }

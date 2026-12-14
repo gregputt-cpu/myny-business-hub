@@ -1006,6 +1006,7 @@ export async function syncMonzoFromGoogleSheet(options?: {
 
       const res = await fetchFn(url, {
         headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(20_000),
       });
       const json: any = await res.json().catch(() => ({}));
 

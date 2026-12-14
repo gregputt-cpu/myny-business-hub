@@ -31,6 +31,7 @@ import { formatDateUK } from '../../core/dates';
 import { getGoogleMapsDestinationUrl } from '../../core/navigation';
 import { MedicalPartnerBadge } from '../common/MedicalPartnerBadge';
 import { RecordCashModal } from './RecordCashModal';
+import { ScheduleSessionModal } from '../schedule/ScheduleSessionModal';
 import type { SoapNote } from '../../db/schema';
 import {
   detectCardFeeShortfall,
@@ -112,6 +113,7 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [isCashModalOpen, setIsCashModalOpen] = useState<boolean>(false);
+  const [isSchedulePtOpen, setIsSchedulePtOpen] = useState<boolean>(false);
   const [isEditingDetails, setIsEditingDetails] = useState<boolean>(false);
   const [editPhone, setEditPhone] = useState<string>('');
   const [editEmail, setEditEmail] = useState<string>('');
@@ -3496,6 +3498,7 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
               markingCashSessionId={markingCashSessionId}
               onMarkClassPaidByCash={handleMarkClassPaidByCash}
               markingCashAttendanceId={markingCashAttendanceId}
+              onOpenSchedulePt={() => setIsSchedulePtOpen(true)}
             />
           )}
 
@@ -4138,6 +4141,24 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
           </div>
         </div>
       )}
+
+      {client && (() => {
+        const activeRule =
+          profile?.recurringRules?.find((r) => r.active) || profile?.recurringRules?.[0];
+        return (
+          <ScheduleSessionModal
+            isOpen={isSchedulePtOpen}
+            onClose={() => setIsSchedulePtOpen(false)}
+            defaultClientId={client.id}
+            defaultTime={activeRule?.startTime}
+            defaultDurationMinutes={activeRule?.durationMinutes}
+            onSessionScheduled={() => {
+              void fetchProfile();
+              onRefreshList();
+            }}
+          />
+        );
+      })()}
     </>
   );
 };

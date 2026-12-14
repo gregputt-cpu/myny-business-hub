@@ -422,6 +422,7 @@ export async function scheduleOneOffPtSession(
   data: {
     clientId: string;
     startDatetime: string;
+    endDatetime?: string;
     durationMinutes?: number;
     location?: string;
     locationAddress?: string;
@@ -437,8 +438,18 @@ export async function scheduleOneOffPtSession(
   if (!client) throw new Error('Client not found');
 
   const start = new Date(data.startDatetime);
-  const duration = data.durationMinutes || 60;
-  const end = new Date(start.getTime() + duration * 60000);
+  let end: Date;
+  if (Number.isFinite(Number(data.durationMinutes)) && Number(data.durationMinutes) > 0) {
+    end = new Date(start.getTime() + Number(data.durationMinutes) * 60000);
+  } else if (data.endDatetime) {
+    const parsedEnd = new Date(data.endDatetime);
+    end =
+      !Number.isNaN(parsedEnd.getTime()) && parsedEnd.getTime() > start.getTime()
+        ? parsedEnd
+        : new Date(start.getTime() + 60 * 60000);
+  } else {
+    end = new Date(start.getTime() + 60 * 60000);
+  }
 
   const isRmr = client.medicalPartner === 'RMR';
 

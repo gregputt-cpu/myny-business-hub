@@ -9,6 +9,9 @@ interface ScheduleSessionModalProps {
   onClose: () => void;
   onSessionScheduled: () => void;
   defaultDate?: string;
+  defaultClientId?: string;
+  defaultTime?: string;
+  defaultDurationMinutes?: number;
 }
 
 export const ScheduleSessionModal: React.FC<ScheduleSessionModalProps> = ({
@@ -16,12 +19,15 @@ export const ScheduleSessionModal: React.FC<ScheduleSessionModalProps> = ({
   onClose,
   onSessionScheduled,
   defaultDate,
+  defaultClientId,
+  defaultTime,
+  defaultDurationMinutes,
 }) => {
   const [clients, setClients] = useState<ClientLookupItem[]>([]);
-  const [selectedClientId, setSelectedClientId] = useState<string>('');
+  const [selectedClientId, setSelectedClientId] = useState<string>(defaultClientId || '');
   const [date, setDate] = useState<string>(defaultDate || new Date().toISOString().slice(0, 10));
-  const [time, setTime] = useState<string>('09:00');
-  const [durationMinutes, setDurationMinutes] = useState<number>(60);
+  const [time, setTime] = useState<string>(defaultTime || '09:00');
+  const [durationMinutes, setDurationMinutes] = useState<number>(defaultDurationMinutes || 60);
   const [locationName, setLocationName] = useState<string>("Client's Home");
   const [locationAddress, setLocationAddress] = useState<string>('');
   const [notes, setNotes] = useState<string>('');
@@ -29,22 +35,36 @@ export const ScheduleSessionModal: React.FC<ScheduleSessionModalProps> = ({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (isOpen) {
-      fetch('/api/clients/lookup')
-        .then((res) => res.json())
-        .then((data: ClientLookupItem[]) => {
-          setClients(data);
-          if (data.length > 0 && !selectedClientId) {
-            setSelectedClientId(data[0].id);
-            if (data[0].address) {
-              setLocationName("Client's Home");
-              setLocationAddress(data[0].address);
-            }
-          }
-        })
-        .catch((err) => console.error('Failed to load client lookup list:', err));
-    }
-  }, [isOpen]);
+    if (!isOpen) return;
+    let isMounted = true;
+    setError(null);
+    setNotes('');
+    setDate(defaultDate || new Date().toISOString().slice(0, 10));
+    setTime(defaultTime || '09:00');
+    setDurationMinutes(defaultDurationMinutes || 60);
+
+    fetch('/api/clients/lookup')
+      .then((res) => res.json())
+      .then((data: ClientLookupItem[]) => {
+        if (!isMounted) return;
+        setClients(data);
+        const targetClient = defaultClientId
+          ? data.find((c) => c.id === defaultClientId)
+          : data[0];
+        if (targetClient) {
+          setSelectedClientId(targetClient.id);
+          setLocationName("Client's Home");
+          setLocationAddress(targetClient.address || '');
+        } else if (defaultClientId) {
+          setSelectedClientId(defaultClientId);
+        }
+      })
+      .catch((err) => console.error('Failed to load client lookup list:', err));
+
+    return () => {
+      isMounted = false;
+    };
+  }, [isOpen, defaultClientId, defaultDate, defaultTime, defaultDurationMinutes]);
 
   const selectedClient = clients.find((c) => c.id === selectedClientId);
 
@@ -81,6 +101,7 @@ export const ScheduleSessionModal: React.FC<ScheduleSessionModalProps> = ({
           clientId: selectedClientId,
           startDatetime: startLocal.toISOString(),
           endDatetime: endLocal.toISOString(),
+          durationMinutes,
           location: locationName.trim(),
           locationAddress: locationAddress.trim() || undefined,
           notes: notes.trim() || undefined,
@@ -102,7 +123,7 @@ export const ScheduleSessionModal: React.FC<ScheduleSessionModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm">
+    <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm">
       <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-lg shadow-2xl overflow-hidden">
         {/* Header */}
         <div className="p-4 border-b border-slate-800 flex items-center justify-between">

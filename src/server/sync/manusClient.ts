@@ -299,19 +299,34 @@ function timingSafeStringMatch(a: string, b: string): boolean {
   return crypto.timingSafeEqual(digestA, digestB);
 }
 
+function scryptAsync(password: string, salt: string, keylen: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(password, salt, keylen, (err, derivedKey) => {
+      if (err) reject(err);
+      else resolve(derivedKey);
+    });
+  });
+}
+
 export function hashLocalAdminPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
   const derived = crypto.scryptSync(password, salt, 64).toString('hex');
   return `scrypt:${salt}:${derived}`;
 }
 
-function verifyHashedLocalPassword(candidate: string, stored: string): boolean {
+async function hashLocalAdminPasswordAsync(password: string): Promise<string> {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = (await scryptAsync(password, salt, 64)).toString('hex');
+  return `scrypt:${salt}:${derived}`;
+}
+
+async function verifyHashedLocalPasswordAsync(candidate: string, stored: string): Promise<boolean> {
   const parts = stored.split(':');
   if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
   const [, salt, expectedHex] = parts;
   if (!salt || !expectedHex) return false;
   try {
-    const derived = crypto.scryptSync(candidate, salt, 64);
+    const derived = await scryptAsync(candidate, salt, 64);
     const expected = Buffer.from(expectedHex, 'hex');
     if (derived.length !== expected.length) return false;
     return crypto.timingSafeEqual(derived, expected);
@@ -366,7 +381,7 @@ export async function setLocalAdminPassword(
   if (database === db) {
     await ensureLiveSyncSchema();
   }
-  const hashed = hashLocalAdminPassword(trimmed);
+  const hashed = await hashLocalAdminPasswordAsync(trimmed);
   await setSyncStateValue(SYNC_KEYS.LOCAL_ADMIN_PASSWORD_HASH, hashed, database);
   const appSessionToken = await ensureAppSessionToken(database);
   const envPass = (process.env.MYNY_ADMIN_PASSWORD || '').trim();
@@ -399,7 +414,7 @@ export async function verifyLocalAdminPassword(
   const storedHash = (
     (await getSyncStateValue(SYNC_KEYS.LOCAL_ADMIN_PASSWORD_HASH, database).catch(() => null)) || ''
   ).trim();
-  if (storedHash && verifyHashedLocalPassword(trimmed, storedHash)) {
+  if (storedHash && (await verifyHashedLocalPasswordAsync(trimmed, storedHash))) {
     return true;
   }
 
@@ -484,7 +499,7 @@ export async function verifyAppRequestAuth(req: IncomingMessage): Promise<boolea
   if (!provided) return false;
 
   const envSecret = (process.env.MYNY_APP_SECRET || '').trim();
-  if (envSecret && provided === envSecret) {
+  if (envSecret && timingSafeStringMatch(provided, envSecret)) {
     return true;
   }
 
@@ -493,10 +508,10 @@ export async function verifyAppRequestAuth(req: IncomingMessage): Promise<boolea
     getSyncStateValue(SYNC_KEYS.LIVE_ADMIN_TOKEN),
   ]);
 
-  if (appToken && provided === appToken) {
+  if (appToken && timingSafeStringMatch(provided, appToken)) {
     return true;
   }
-  if (liveToken && provided === liveToken) {
+  if (liveToken && timingSafeStringMatch(provided, liveToken)) {
     return true;
   }
 

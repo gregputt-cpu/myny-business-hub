@@ -1,5 +1,5 @@
 import { eq, isNull, isNotNull, or, desc, and, gte, lte, ne, inArray, sql } from 'drizzle-orm';
-import { db } from './index.js';
+import { db, runInDbTransaction } from './index.js';
 import * as schema from './schema.js';
 import {
   ensureLiveSyncSchema,
@@ -340,7 +340,6 @@ export async function getFinancialOverview(
   database = db,
   period: string = 'ALL'
 ): Promise<FinancialOverview> {
-  await autoReconcileKeywordCharityTransactions(database).catch(() => {});
   const allClients = await getAllClientsWithLedgers(database);
   // Single-pass query for payments
   const allPayments = await database
@@ -637,7 +636,6 @@ export async function getUkTaxYearReport(
   endDate = '2027-04-05',
   database = db
 ): Promise<UkTaxYearReport> {
-  await autoReconcileKeywordCharityTransactions(database).catch(() => {});
   const charityMeta = await getCharityPaymentCampaignNames(database);
 
   const txRows = await database
@@ -2055,6 +2053,29 @@ export async function reconcileMonzoTransaction(
     feeWriteOffReason?: string;
   },
   database = db
+) {
+  await ensureLiveSyncSchema();
+  return runInDbTransaction(database, (tx) => reconcileMonzoTransactionInTx(data, tx));
+}
+
+async function reconcileMonzoTransactionInTx(
+  data: {
+    paymentId: string;
+    clientId: string;
+    allocationCategory:
+      | 'PT_CREDIT_OR_SESSION'
+      | 'SINGLE_CLASS'
+      | 'WEEKLY_CLASS_BUNDLE'
+      | 'HISTORICAL_ARCHIVE';
+    saveAlias?: boolean;
+    notes?: string;
+    linkedClassAttendanceId?: string | null;
+    linkedClassAttendanceIds?: string[] | null;
+    linkedPtSessionIds?: string[] | null;
+    autoWriteOffFeePence?: number;
+    feeWriteOffReason?: string;
+  },
+  database = db
 ): Promise<
   schema.Payment & {
     linkedClassAttendanceId?: string | null;
@@ -2308,6 +2329,14 @@ export async function updatePaymentRecord(
   database = db
 ) {
   await ensureLiveSyncSchema();
+  return runInDbTransaction(database, (tx) => updatePaymentRecordInTx(paymentId, patch, tx));
+}
+
+async function updatePaymentRecordInTx(
+  paymentId: string,
+  patch: UpdatePaymentInput,
+  database = db
+) {
   const [existing] = await database
     .select()
     .from(schema.payments)
@@ -2500,6 +2529,10 @@ export async function updatePaymentRecord(
  */
 export async function deletePaymentRecord(paymentId: string, database = db) {
   await ensureLiveSyncSchema();
+  return runInDbTransaction(database, (tx) => deletePaymentRecordInTx(paymentId, tx));
+}
+
+async function deletePaymentRecordInTx(paymentId: string, database = db) {
   const [existing] = await database
     .select()
     .from(schema.payments)
@@ -2699,7 +2732,13 @@ export async function splitMonzoTransaction(
   database = db
 ) {
   await ensureLiveSyncSchema();
+  return runInDbTransaction(database, (tx) => splitMonzoTransactionInTx(input, tx));
+}
 
+async function splitMonzoTransactionInTx(
+  input: SplitMonzoTransactionInput,
+  database = db
+) {
   if (!Array.isArray(input.splits) || input.splits.length < 2) {
     throw new Error('At least 2 client splits are required');
   }
