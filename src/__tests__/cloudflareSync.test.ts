@@ -15,6 +15,7 @@ import {
   pushCloudflareClassSnapshot,
   receiveCloudflareBooking,
   receiveCloudflareClientEmailUpdate,
+  receiveCloudflareProfileParqUpdate,
 } from '../server/sync/cloudflareWebsiteSync.js';
 
 describe('Cloudflare Website Two-Way Sync Engine', () => {
@@ -153,6 +154,21 @@ describe('Cloudflare Website Two-Way Sync Engine', () => {
         session_id TEXT NOT NULL REFERENCES pt_sessions(id) ON DELETE CASCADE,
         client_id TEXT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
         allocated_pence INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL
+      );
+
+      CREATE TABLE parq_submissions (
+        id TEXT PRIMARY KEY,
+        client_id TEXT REFERENCES clients(id) ON DELETE SET NULL,
+        client_name TEXT NOT NULL,
+        email TEXT,
+        completed_at TEXT NOT NULL,
+        response_url TEXT,
+        review_status TEXT NOT NULL DEFAULT 'NEEDS_REVIEW',
+        review_notes TEXT,
+        follow_up_at TEXT,
+        reviewed_at TEXT,
+        reviewed_by_name TEXT,
         created_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL
       );
     `);
@@ -846,6 +862,7 @@ describe('Cloudflare Website Two-Way Sync Engine', () => {
       },
     ]);
 
+    const tomorrowYmd = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
     await testDb.insert(schema.groupClasses).values([
       {
         id: 'gc-virtual-unpaid',
@@ -859,8 +876,8 @@ describe('Cloudflare Website Two-Way Sync Engine', () => {
       {
         id: 'gc-virtual-prefill',
         title: 'Virtual HIIT & Strength',
-        startDatetime: '2026-12-14T07:00:00Z',
-        endDatetime: '2026-12-14T07:30:00Z',
+        startDatetime: `${tomorrowYmd}T07:00:00Z`,
+        endDatetime: `${tomorrowYmd}T07:30:00Z`,
         isoWeekKey: '2026-W51',
         singleClassPricePence: 400,
       },
@@ -1029,5 +1046,136 @@ describe('Cloudflare Website Two-Way Sync Engine', () => {
       .where(eq(schema.clients.id, 'c-sarah-email'))
       .limit(1);
     expect(updatedClient[0]?.email).toBe('sarahjanecrabb@sky.com');
+  });
+
+  it('includes address, emergencyContact, and parqStatus in snapshot and handles profile-only and PAR-Q updates', async () => {
+    await testDb.insert(schema.clients).values({
+      id: 'c-parq-existing',
+      fullName: 'Tracy Thomas',
+      email: 'tracy@example.com',
+      phone: '07700900111',
+      address: '10 High Street, Weybridge KT13 8AA',
+      emergencyContact: 'Sam Thomas (Partner) - 07700900222',
+      parqStatus: 'REVIEW_RECORDED',
+      parqReviewedAt: '2026-12-01T10:00:00.000Z',
+      serviceType: 'CLASSES_ONLY',
+      isWeybridgeClassAttendee: true,
+    });
+
+    const initialSnapshot = await buildCloudflareClassSnapshot(testDb);
+    const tracySnap = initialSnapshot.clients.find((c) => c.id === 'c-parq-existing');
+    expect(tracySnap).toMatchObject({
+      address: '10 High Street, Weybridge KT13 8AA',
+      emergencyContact: 'Sam Thomas (Partner) - 07700900222',
+      parqStatus: 'REVIEW_RECORDED',
+      parqReviewedAt: '2026-12-01T10:00:00.000Z',
+    });
+
+    // Profile-only update should update contact/address fields without creating a PAR-Q submission
+    const profileOnly = await receiveCloudflareProfileParqUpdate(
+      {
+        mynyClientId: 'c-parq-existing',
+        userEmail: 'tracy@example.com',
+        phone: '07700900333',
+        addressLine1: '22 Bridge Road',
+        townCity: 'Weybridge',
+        postcode: 'KT13 8XX',
+        emergencyContactName: 'Sam Thomas',
+        emergencyContactRelation: 'Spouse',
+        emergencyContactPhone: '07700900444',
+      },
+      testDb
+    );
+    expect(profileOnly).toMatchObject({
+      ok: true,
+      clientId: 'c-parq-existing',
+      createdClient: false,
+      parqSubmissionId: null,
+      parqStatus: 'REVIEW_RECORDED',
+    });
+
+    const parqCountAfterProfile = await testDb.select().from(schema.parqSubmissions);
+    expect(parqCountAfterProfile).toHaveLength(0);
+
+    // Full PAR-Q submission with a flagged "Yes" answer updates medicalNotes & inserts NEEDS_REVIEW submission
+    const parqRes = await receiveCloudflareProfileParqUpdate(
+      {
+        mynyClientId: 'c-parq-existing',
+        userEmail: 'tracy@example.com',
+        emergencyContactName: 'Sam Thomas',
+        emergencyContactRelation: 'Spouse',
+        emergencyContactPhone: '07700900444',
+        parq: {
+          submissionId: 'parq-sub-1',
+          formVersion: 'UK-PARQ-PLUS-v1',
+          answers: { q1: false, q2: false, q3: false, q4: false, q5: false, q6: true, q7: false },
+          anyYes: true,
+          medicalDetails: 'Mild left knee soreness on deep squats',
+          signedName: 'Tracy Thomas',
+          submittedAt: '2026-12-15T12:00:00.000Z',
+        },
+      },
+      testDb
+    );
+    expect(parqRes).toMatchObject({
+      ok: true,
+      clientId: 'c-parq-existing',
+      parqSubmissionId: 'parq-sub-1',
+      parqStatus: 'NEEDS_REVIEW',
+    });
+
+    const [updatedTracy] = await testDb
+      .select()
+      .from(schema.clients)
+      .where(eq(schema.clients.id, 'c-parq-existing'))
+      .limit(1);
+    expect(updatedTracy?.phone).toBe('07700900333');
+    expect(updatedTracy?.address).toBe('22 Bridge Road, Weybridge, KT13 8XX');
+    expect(updatedTracy?.emergencyContact).toBe('Sam Thomas (Spouse) - 07700900444');
+    expect(updatedTracy?.parqStatus).toBe('NEEDS_REVIEW');
+    expect(updatedTracy?.medicalNotes).toContain('YES ANSWERS FLAGGED');
+    expect(updatedTracy?.medicalNotes).toContain('Mild left knee soreness on deep squats');
+
+    const subs = await testDb.select().from(schema.parqSubmissions);
+    expect(subs).toHaveLength(1);
+    expect(subs[0]).toMatchObject({
+      id: 'parq-sub-1',
+      clientId: 'c-parq-existing',
+      reviewStatus: 'NEEDS_REVIEW',
+    });
+
+    // Unlinked website user automatically creates a CLASSES_ONLY client
+    const newClientRes = await receiveCloudflareProfileParqUpdate(
+      {
+        userName: 'Jordan New',
+        userEmail: 'jordan.new@example.com',
+        phone: '07700900999',
+        postcode: 'KT13 9ZZ',
+        parq: {
+          submissionId: 'parq-sub-2',
+          answers: { q1: false, q2: false, q3: false, q4: false, q5: false, q6: false, q7: false },
+          anyYes: false,
+          signedName: 'Jordan New',
+        },
+      },
+      testDb
+    );
+    expect(newClientRes).toMatchObject({
+      ok: true,
+      createdClient: true,
+      parqSubmissionId: 'parq-sub-2',
+      parqStatus: 'NEEDS_REVIEW',
+    });
+    const [newClientRow] = await testDb
+      .select()
+      .from(schema.clients)
+      .where(eq(schema.clients.id, newClientRes.clientId!))
+      .limit(1);
+    expect(newClientRow).toMatchObject({
+      fullName: 'Jordan New',
+      email: 'jordan.new@example.com',
+      serviceType: 'CLASSES_ONLY',
+      parqStatus: 'NEEDS_REVIEW',
+    });
   });
 });

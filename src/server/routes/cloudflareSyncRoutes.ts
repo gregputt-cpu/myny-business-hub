@@ -8,6 +8,7 @@ import {
   pushRecentMonzoTransactionsToCloudflare,
   receiveCloudflareBooking,
   receiveCloudflareClientEmailUpdate,
+  receiveCloudflareProfileParqUpdate,
   verifyCloudflareSyncSecret,
 } from '../sync/cloudflareWebsiteSync.js';
 import {
@@ -162,6 +163,23 @@ export async function handleCloudflareSyncRoutes(
     if (!result.ok) {
       const status = result.error === 'Client not found' ? 404 : 400;
       return sendJson(res, status, result);
+    }
+    return sendJson(res, 200, result);
+  }
+
+  if (pathname === '/api/cloudflare-sync/profile-parq' && method === 'POST') {
+    if (!verifyCloudflareSyncSecret(req)) {
+      return sendJson(res, 401, { error: 'Invalid Cloudflare sync secret' });
+    }
+    const body = await parseJsonBody(req);
+    const hasClientId = Boolean(String(body?.mynyClientId || '').trim());
+    const hasEmail = Boolean(String(body?.userEmail || '').trim().includes('@'));
+    if (!hasClientId && !hasEmail) {
+      return sendJson(res, 400, { error: 'Valid mynyClientId or userEmail is required' });
+    }
+    const result = await receiveCloudflareProfileParqUpdate(body);
+    if (!result.ok) {
+      return sendJson(res, 400, result);
     }
     return sendJson(res, 200, result);
   }

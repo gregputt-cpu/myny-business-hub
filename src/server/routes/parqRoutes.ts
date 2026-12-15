@@ -4,6 +4,7 @@ import {
   updateParqReview,
 } from '../../db/manusExtendedQueries.js';
 import { syncParqReviewToManus } from '../sync/manusOutboundBridge.js';
+import { enqueueBackgroundCloudflarePush } from '../sync/cloudflareWebsiteSync.js';
 import { parseJsonBody, sendJson } from '../utils.js';
 
 export async function handleParqRoutes(
@@ -30,6 +31,7 @@ export async function handleParqRoutes(
       reviewedByName: body.reviewedByName,
     });
     await syncParqReviewToManus(submissionId).catch(() => {});
+    enqueueBackgroundCloudflarePush();
     return sendJson(res, 200, { success: true });
   }
 

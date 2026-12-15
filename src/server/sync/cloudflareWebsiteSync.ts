@@ -50,6 +50,10 @@ export interface CloudflareClientSnapshot {
   email: string;
   secondaryEmail: string;
   phone: string;
+  address: string;
+  emergencyContact: string;
+  parqStatus: string;
+  parqReviewedAt: string;
   serviceType: 'PT_ONLY' | 'CLASSES_ONLY' | 'BOTH';
   ptEnabled: boolean;
   ptRatePence: number;
@@ -735,6 +739,10 @@ export async function buildCloudflareClassSnapshot(
       email,
       secondaryEmail,
       phone: client.phone || '',
+      address: client.address || '',
+      emergencyContact: client.emergencyContact || '',
+      parqStatus: client.parqStatus || 'NOT_RECORDED',
+      parqReviewedAt: client.parqReviewedAt || '',
       serviceType: client.serviceType,
       ptEnabled: isDirectPtClient,
       ptRatePence: isDirectPtClient ? Number(client.ptRatePence || 0) : 0,
@@ -1499,5 +1507,254 @@ export async function receiveCloudflareClientEmailUpdate(
     field: 'both_populated',
     clientId: client.id,
     fullName: client.fullName,
+  };
+}
+
+export interface IncomingCloudflareParqPayload {
+  submissionId?: string;
+  formVersion?: string;
+  answers: Record<string, boolean>;
+  anyYes: boolean;
+  medicalDetails?: string;
+  signedName?: string;
+  submittedAt?: string | number;
+}
+
+export interface IncomingCloudflareProfileParqPayload {
+  mynyClientId?: string;
+  userName?: string;
+  userEmail?: string;
+  phone?: string;
+  address?: string;
+  addressLine1?: string;
+  addressLine2?: string;
+  townCity?: string;
+  postcode?: string;
+  dateOfBirth?: string;
+  emergencyContact?: string;
+  emergencyContactName?: string;
+  emergencyContactRelation?: string;
+  emergencyContactPhone?: string;
+  parq?: IncomingCloudflareParqPayload | null;
+}
+
+const PARQ_QUESTION_SHORT_LABELS: Record<string, string> = {
+  q1: 'Q1 Heart condition / high blood pressure',
+  q2: 'Q2 Chest pain at rest or during activity',
+  q3: 'Q3 Dizziness, loss of balance, or loss of consciousness',
+  q4: 'Q4 Diagnosed chronic medical condition',
+  q5: 'Q5 Prescribed medications for a chronic condition',
+  q6: 'Q6 Bone, joint, or soft tissue problem',
+  q7: 'Q7 Doctor-recommended medically supervised activity only',
+};
+
+function buildFormattedWebsiteAddress(payload: IncomingCloudflareProfileParqPayload): string {
+  const direct = String(payload.address || '').trim();
+  if (direct) return direct;
+  return [
+    payload.addressLine1,
+    payload.addressLine2,
+    payload.townCity,
+    payload.postcode,
+  ]
+    .map((part) => String(part || '').trim())
+    .filter(Boolean)
+    .join(', ');
+}
+
+function buildFormattedEmergencyContact(
+  payload: IncomingCloudflareProfileParqPayload
+): string {
+  const direct = String(payload.emergencyContact || '').trim();
+  if (direct) return direct;
+  const name = String(payload.emergencyContactName || '').trim();
+  const rel = String(payload.emergencyContactRelation || '').trim();
+  const phone = String(payload.emergencyContactPhone || '').trim();
+  if (!name && !phone && !rel) return '';
+  return [name, rel ? `(${rel})` : '', phone ? `- ${phone}` : '']
+    .filter(Boolean)
+    .join(' ');
+}
+
+function mergeWebsiteParqMedicalNotes(
+  existingNotes: string | null | undefined,
+  websiteBlock: string
+): string {
+  const cleanExisting = String(existingNotes || '').trim();
+  const markerStart = '[Website PAR-Q';
+  if (!cleanExisting) return websiteBlock;
+
+  const idx = cleanExisting.indexOf(markerStart);
+  if (idx === -1) {
+    return `${cleanExisting}\n\n${websiteBlock}`;
+  }
+  const before = cleanExisting.slice(0, idx).trim();
+  return before ? `${before}\n\n${websiteBlock}` : websiteBlock;
+}
+
+/**
+ * Receives a client's contact/emergency profile update and/or digital PAR-Q
+ * submission from the Cloudflare member portal, updating `clients` and
+ * creating an immutable `parq_submissions` record when a PAR-Q is included.
+ */
+export async function receiveCloudflareProfileParqUpdate(
+  payload: IncomingCloudflareProfileParqPayload,
+  database = db
+): Promise<{
+  ok: boolean;
+  clientId?: string;
+  createdClient?: boolean;
+  parqSubmissionId?: string | null;
+  parqStatus?: string;
+  error?: string;
+}> {
+  const cleanClientId = String(payload?.mynyClientId || '').trim();
+  const emailLower = String(payload?.userEmail || '').trim().toLowerCase();
+  const hasValidEmail = Boolean(emailLower && emailLower.includes('@'));
+
+  if (!cleanClientId && !hasValidEmail) {
+    return { ok: false, error: 'Valid mynyClientId or userEmail is required' };
+  }
+
+  let client: schema.Client | undefined;
+  if (cleanClientId) {
+    const [byId] = await database
+      .select()
+      .from(schema.clients)
+      .where(eq(schema.clients.id, cleanClientId))
+      .limit(1);
+    client = byId;
+  }
+
+  if (!client && hasValidEmail) {
+    const allClients = await database.select().from(schema.clients);
+    client = allClients.find(
+      (c) =>
+        c.status !== 'Archived' &&
+        (String(c.email || '').trim().toLowerCase() === emailLower ||
+          String(c.secondaryEmail || '').trim().toLowerCase() === emailLower)
+    );
+  }
+
+  let createdClient = false;
+  if (!client) {
+    const fallbackName = emailLower.split('@')[0] || 'Website Member';
+    const fullName = String(payload?.userName || fallbackName).trim() || fallbackName;
+    const [inserted] = await database
+      .insert(schema.clients)
+      .values({
+        fullName,
+        email: hasValidEmail ? emailLower : null,
+        serviceType: 'CLASSES_ONLY',
+        isWeybridgeClassAttendee: true,
+        status: 'Active',
+        notes: 'Created automatically from website Member Portal details/PAR-Q',
+      })
+      .returning();
+    client = inserted;
+    createdClient = true;
+  }
+
+  const nowIso = new Date().toISOString();
+  const phone = String(payload?.phone || '').trim();
+  const address = buildFormattedWebsiteAddress(payload || {});
+  const emergencyContact = buildFormattedEmergencyContact(payload || {});
+  const dateOfBirth = String(payload?.dateOfBirth || '').trim();
+
+  const clientUpdates: Partial<typeof schema.clients.$inferInsert> = {
+    updatedAt: nowIso,
+  };
+  if (phone) clientUpdates.phone = phone;
+  if (address) clientUpdates.address = address;
+  if (emergencyContact) clientUpdates.emergencyContact = emergencyContact;
+  if (!client.email && hasValidEmail) {
+    clientUpdates.email = emailLower;
+  }
+
+  let parqSubmissionId: string | null = null;
+  let resultingParqStatus = client.parqStatus;
+
+  if (payload?.parq && typeof payload.parq === 'object') {
+    const parq = payload.parq;
+    const answers = parq.answers && typeof parq.answers === 'object' ? parq.answers : {};
+    const yesKeys = Object.keys(PARQ_QUESTION_SHORT_LABELS).filter((k) =>
+      Boolean(answers[k])
+    );
+    const anyYes = Boolean(parq.anyYes || yesKeys.length > 0);
+    const medicalDetails = String(parq.medicalDetails || '').trim();
+    const signedName = String(
+      parq.signedName || payload.userName || client.fullName || 'Member'
+    ).trim();
+
+    let completedIso = nowIso;
+    if (parq.submittedAt !== undefined && parq.submittedAt !== null && parq.submittedAt !== '') {
+      const parsedDate =
+        typeof parq.submittedAt === 'number'
+          ? new Date(parq.submittedAt)
+          : new Date(parq.submittedAt);
+      if (!Number.isNaN(parsedDate.getTime())) {
+        completedIso = parsedDate.toISOString();
+      }
+    }
+
+    const submittedDateUk = completedIso.slice(0, 10);
+    const summaryLines: string[] = [
+      `[Website PAR-Q ${submittedDateUk} — ${parq.formVersion || 'UK-PARQ-PLUS-v1'}]`,
+      anyYes
+        ? `⚠ YES ANSWERS FLAGGED (${yesKeys.map((k) => PARQ_QUESTION_SHORT_LABELS[k] || k).join('; ')})`
+        : 'All 7 PAR-Q+ screening questions answered NO.',
+    ];
+    if (medicalDetails) {
+      summaryLines.push(`Details / Conditions / Medications: ${medicalDetails}`);
+    }
+    if (dateOfBirth) {
+      summaryLines.push(`DOB: ${dateOfBirth}`);
+    }
+    if (emergencyContact) {
+      summaryLines.push(`Emergency Contact: ${emergencyContact}`);
+    }
+    summaryLines.push(`Signed digitally by ${signedName} on ${submittedDateUk}`);
+    const summaryText = summaryLines.join('\n');
+
+    parqSubmissionId = String(parq.submissionId || '').trim() || crypto.randomUUID();
+    resultingParqStatus = 'NEEDS_REVIEW';
+    clientUpdates.parqStatus = 'NEEDS_REVIEW';
+    clientUpdates.medicalNotes = mergeWebsiteParqMedicalNotes(
+      client.medicalNotes,
+      summaryText
+    );
+
+    const existingSub = await database
+      .select({ id: schema.parqSubmissions.id })
+      .from(schema.parqSubmissions)
+      .where(eq(schema.parqSubmissions.id, parqSubmissionId))
+      .limit(1);
+
+    if (existingSub.length === 0) {
+      await database.insert(schema.parqSubmissions).values({
+        id: parqSubmissionId,
+        clientId: client.id,
+        clientName: client.fullName,
+        email: client.email || (hasValidEmail ? emailLower : null),
+        completedAt: completedIso,
+        reviewStatus: 'NEEDS_REVIEW',
+        reviewNotes: summaryText,
+      });
+    }
+  }
+
+  await database
+    .update(schema.clients)
+    .set(clientUpdates)
+    .where(eq(schema.clients.id, client.id));
+
+  enqueueBackgroundCloudflarePush();
+
+  return {
+    ok: true,
+    clientId: client.id,
+    createdClient,
+    parqSubmissionId,
+    parqStatus: resultingParqStatus,
   };
 }
