@@ -9,7 +9,7 @@ interface CreateClassModalProps {
 }
 
 const CLASS_PRESETS = [
-  { title: 'Virtual HIIT & Strength', duration: 45, pricePence: 400, location: 'Virtual / Online', address: '' },
+  { title: 'Virtual HIIT & Strength', duration: 30, pricePence: 400, location: 'Virtual / Online', address: '' },
   { title: 'MetaFit', duration: 45, pricePence: 800, location: 'Weybridge Park', address: 'Weybridge Park, Weybridge' },
   { title: 'MetaPWR', duration: 45, pricePence: 800, location: 'Weybridge Park', address: 'Weybridge Park, Weybridge' },
   { title: 'Fall Prevention & Mobility', duration: 45, pricePence: 600, location: 'Community Mobility Hall', address: 'Reigate & Redhill Area' },

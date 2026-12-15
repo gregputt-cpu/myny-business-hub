@@ -5,7 +5,8 @@ import { eq } from 'drizzle-orm';
 import * as schema from '../db/schema.js';
 import { allocateClientPaymentAndCredits } from '../db/queries.js';
 import { getClientUnpaidCharges } from '../db/financeQueries.js';
-import { ensureLiveSyncSchema } from '../db/syncSchemaInit.js';
+import { getClassRegister } from '../db/scheduleQueries.js';
+import { ensureLiveSyncSchema, setSyncStateValue } from '../db/syncSchemaInit.js';
 import {
   GCAL_KEYS,
   syncGoogleCalendarVirtualClasses,
@@ -1311,5 +1312,117 @@ describe('Cloudflare Website Two-Way Sync Engine', () => {
       chargedPence: 400,
       linkedPaymentId: 'pay-manual-400',
     });
+  });
+
+  it('reconciles 45-min Virtual HIIT & Strength to 30-min GCal title + Zoom ID and exposes unlinked £4 credit in getClassRegister', async () => {
+    const wedYmd = '2026-12-16';
+    const nowMs = Date.parse('2026-12-15T12:00:00Z');
+
+    await Promise.all([
+      setSyncStateValue(GCAL_KEYS.CLIENT_ID, 'cid', testDb),
+      setSyncStateValue(GCAL_KEYS.CLIENT_SECRET, 'csec', testDb),
+      setSyncStateValue(GCAL_KEYS.REFRESH_TOKEN, 'ref', testDb),
+      setSyncStateValue(GCAL_KEYS.ACCESS_TOKEN, 'acc', testDb),
+      setSyncStateValue(GCAL_KEYS.TOKEN_EXPIRES_AT, String(Date.now() + 3600000), testDb),
+      setSyncStateValue(GCAL_KEYS.CLASSES_CALENDAR_ID, 'classes-cal-id', testDb),
+    ]);
+
+    // Pre-existing legacy 45-min "Virtual HIIT & Strength" row in MYNY Hub
+    await testDb.insert(schema.groupClasses).values({
+      id: 'gc-legacy-wed',
+      title: 'Virtual HIIT & Strength',
+      startDatetime: `${wedYmd}T07:00:00.000Z`,
+      endDatetime: `${wedYmd}T07:45:00.000Z`,
+      isoWeekKey: '2026-W51',
+      singleClassPricePence: 400,
+      location: 'Virtual / Online',
+      status: 'SCHEDULED',
+    });
+
+    const fakeFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          items: [
+            {
+              id: '67e1e0b0a1n2meadpkbaq6fnvh',
+              status: 'confirmed',
+              summary: 'Wednesday - Virtual HIIT',
+              start: { dateTime: `${wedYmd}T07:00:00Z` },
+              end: { dateTime: `${wedYmd}T07:30:00Z` },
+              conferenceData: {
+                conferenceId: '82180452748',
+                entryPoints: [
+                  {
+                    entryPointType: 'video',
+                    uri: 'https://us05web.zoom.us/j/82180452748?pwd=xyz',
+                    meetingCode: '82180452748',
+                    passcode: 'abc',
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+
+    await syncGoogleCalendarVirtualClasses({
+      database: testDb,
+      fetchFn: fakeFetch,
+      nowMs,
+    });
+
+    const [updatedGc] = await testDb
+      .select()
+      .from(schema.groupClasses)
+      .where(eq(schema.groupClasses.id, 'gc-legacy-wed'))
+      .limit(1);
+    expect(updatedGc).toMatchObject({
+      title: 'Wednesday - Virtual HIIT',
+      startDatetime: `${wedYmd}T07:00:00.000Z`,
+      endDatetime: `${wedYmd}T07:30:00.000Z`,
+      location: 'Virtual / Online · Zoom 82180452748',
+      googleEventId: '67e1e0b0a1n2meadpkbaq6fnvh',
+    });
+
+    await testDb.insert(schema.clients).values({
+      id: 'c-reg-sarah',
+      fullName: 'Sarah Crabb',
+      email: 'sarah@example.com',
+      serviceType: 'CLASSES_ONLY',
+      isWeybridgeClassAttendee: true,
+    });
+    await testDb.insert(schema.classAttendance).values({
+      id: 'att-reg-sarah',
+      classId: 'gc-legacy-wed',
+      clientId: 'c-reg-sarah',
+      attended: false,
+      paymentMode: 'SINGLE_MONZO',
+      chargedPence: 400,
+    });
+    await testDb.insert(schema.payments).values([
+      {
+        id: 'pay-sarah-unlinked-4',
+        clientId: 'c-reg-sarah',
+        amountPence: 400,
+        method: 'MONZO_TRANSFER',
+        allocationCategory: 'PT_CREDIT_OR_SESSION',
+        monzoCounterpartyName: 'Sarah Crabb',
+        paidAt: `${wedYmd}T06:50:00.000Z`,
+      },
+      {
+        id: 'pay-pt-30',
+        clientId: 'c-reg-sarah',
+        amountPence: 3000,
+        method: 'MONZO_TRANSFER',
+        allocationCategory: 'PT_CREDIT_OR_SESSION',
+        paidAt: `${wedYmd}T06:00:00.000Z`,
+      },
+    ]);
+
+    const reg = await getClassRegister('gc-legacy-wed', testDb);
+    expect(reg).not.toBeNull();
+    const candidateIds = reg!.candidateMonzoPayments.map((c) => c.paymentId);
+    expect(candidateIds).toContain('pay-sarah-unlinked-4');
   });
 });

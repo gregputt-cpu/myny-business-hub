@@ -14,7 +14,7 @@ import {
   autoCompletePastScheduledPtSessions,
   resolveRestoredPtSessionRate,
 } from '../../db/scheduleQueries.js';
-import { isVirtualHiitClass } from '../../core/classPricing.js';
+import { formatVirtualZoomLocation, isVirtualHiitClass } from '../../core/classPricing.js';
 import { SYNC_KEYS } from './manusClient.js';
 import {
   dismissCalendarCancellationNotices,
@@ -1638,6 +1638,72 @@ export async function syncGoogleCalendarVirtualClasses(options?: {
     JSON.stringify(virtualClasses),
     database
   ).catch(() => {});
+
+  // Keep matching upcoming Virtual HIIT group_classes rows in sync with Google Calendar
+  // (accurate 30-min duration, exact title like "Wednesday - Virtual HIIT", and Zoom Meeting ID).
+  try {
+    const todayLondonYmd = formatInTimeZone(new Date(nowMs), 'Europe/London', 'yyyy-MM-dd');
+    const existingGroupClasses = await database.select().from(schema.groupClasses);
+    const gcalOwnerByEventId = new Map<string, string>();
+    for (const row of existingGroupClasses) {
+      if (row.googleEventId) {
+        gcalOwnerByEventId.set(row.googleEventId, row.id);
+      }
+    }
+
+    for (const vc of virtualClasses) {
+      if (vc.classDate < todayLondonYmd) continue;
+      const targetRow =
+        existingGroupClasses.find(
+          (gc) => gc.status !== 'CANCELLED' && gc.googleEventId === vc.googleEventId
+        ) ||
+        existingGroupClasses.find((gc) => {
+          if (gc.status === 'CANCELLED' || !isVirtualHiitClass(gc.title)) return false;
+          const gcDate = formatInTimeZone(new Date(gc.startDatetime), 'Europe/London', 'yyyy-MM-dd');
+          return gcDate === vc.classDate;
+        });
+
+      if (!targetRow) continue;
+
+      const startIso = fromZonedTime(`${vc.classDate}T${vc.startTime}:00`, 'Europe/London').toISOString();
+      const endIso = new Date(new Date(startIso).getTime() + vc.durationMinutes * 60000).toISOString();
+      const desiredLocation = formatVirtualZoomLocation(vc.zoomMeetingId);
+      const desiredPricePence = Math.round((vc.priceGbp || 4) * 100);
+      const ownerOfGcalId = gcalOwnerByEventId.get(vc.googleEventId);
+      const canAssignGcalId = !ownerOfGcalId || ownerOfGcalId === targetRow.id;
+      const nextGoogleEventId = canAssignGcalId ? vc.googleEventId : targetRow.googleEventId;
+
+      const needsUpdate =
+        targetRow.title !== vc.title ||
+        targetRow.startDatetime !== startIso ||
+        targetRow.endDatetime !== endIso ||
+        (targetRow.location || '') !== desiredLocation ||
+        targetRow.singleClassPricePence !== desiredPricePence ||
+        (nextGoogleEventId || null) !== (targetRow.googleEventId || null);
+
+      if (!needsUpdate) continue;
+
+      await database
+        .update(schema.groupClasses)
+        .set({
+          title: vc.title,
+          startDatetime: startIso,
+          endDatetime: endIso,
+          location: desiredLocation,
+          singleClassPricePence: desiredPricePence,
+          ...(canAssignGcalId ? { googleEventId: vc.googleEventId } : {}),
+          updatedAt: new Date().toISOString(),
+        })
+        .where(eq(schema.groupClasses.id, targetRow.id))
+        .catch(() => {});
+
+      if (canAssignGcalId) {
+        gcalOwnerByEventId.set(vc.googleEventId, targetRow.id);
+      }
+    }
+  } catch {
+    // Non-fatal reconciliation of existing virtual group_classes rows
+  }
 
   return virtualClasses;
 }

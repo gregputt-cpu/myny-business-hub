@@ -244,11 +244,16 @@ export function getCanonicalFallPreventionStartTime(dayOfWeek: number): string |
   return null;
 }
 
+export function formatVirtualZoomLocation(zoomMeetingId?: string | null): string {
+  const cleanId = String(zoomMeetingId || '').trim();
+  return cleanId ? `Virtual / Online · Zoom ${cleanId}` : 'Virtual / Online';
+}
+
 export const RECURRING_WEEKLY_CLASS_TIMETABLE: RecurringClassSlot[] = [
   {
     dayOfWeek: 1, // Monday
     startTime: '07:00',
-    durationMinutes: 45,
+    durationMinutes: 30,
     title: 'Virtual HIIT & Strength',
     singleClassPricePence: 400,
     location: 'Virtual / Online',
@@ -275,7 +280,7 @@ export const RECURRING_WEEKLY_CLASS_TIMETABLE: RecurringClassSlot[] = [
   {
     dayOfWeek: 3, // Wednesday
     startTime: '07:00',
-    durationMinutes: 45,
+    durationMinutes: 30,
     title: 'Virtual HIIT & Strength',
     singleClassPricePence: 400,
     location: 'Virtual / Online',
@@ -311,7 +316,7 @@ export const RECURRING_WEEKLY_CLASS_TIMETABLE: RecurringClassSlot[] = [
   {
     dayOfWeek: 5, // Friday
     startTime: '07:00',
-    durationMinutes: 45,
+    durationMinutes: 30,
     title: 'Virtual HIIT & Strength',
     singleClassPricePence: 400,
     location: 'Virtual / Online',

@@ -14,6 +14,8 @@ import {
   getClientProfile360,
   applyDirectChargeLinksForPayment,
   recordWriteOffAdjustment,
+  resolveOrCreateBookedClassAttendance,
+  type BookAndLinkClassInput,
 } from './queries.js';
 import { combineBankDateAndTime, toDateKey } from '../core/dates.js';
 import {
@@ -2160,6 +2162,7 @@ export async function reconcileMonzoTransaction(
     linkedClassAttendanceId?: string | null;
     linkedClassAttendanceIds?: string[] | null;
     linkedPtSessionIds?: string[] | null;
+    bookAndLinkClass?: BookAndLinkClassInput | null;
     autoWriteOffFeePence?: number;
     feeWriteOffReason?: string;
   },
@@ -2183,6 +2186,7 @@ async function reconcileMonzoTransactionInTx(
     linkedClassAttendanceId?: string | null;
     linkedClassAttendanceIds?: string[] | null;
     linkedPtSessionIds?: string[] | null;
+    bookAndLinkClass?: BookAndLinkClassInput | null;
     autoWriteOffFeePence?: number;
     feeWriteOffReason?: string;
   },
@@ -2203,9 +2207,34 @@ async function reconcileMonzoTransactionInTx(
   if (!payment) throw new Error('Payment not found');
 
   const nowIso = new Date().toISOString();
+  let effectiveClassIds = Array.isArray(data.linkedClassAttendanceIds)
+    ? [...data.linkedClassAttendanceIds]
+    : undefined;
+  let effectiveSingleClassId = data.linkedClassAttendanceId ?? null;
+
+  if (
+    data.bookAndLinkClass &&
+    (data.bookAndLinkClass.groupClassId || data.bookAndLinkClass.virtualClassDate)
+  ) {
+    const bookedAttendanceId = await resolveOrCreateBookedClassAttendance(
+      {
+        clientId: data.clientId,
+        paymentMethod: payment.method,
+        bookAndLinkClass: data.bookAndLinkClass,
+      },
+      database
+    );
+    effectiveClassIds = Array.from(
+      new Set([...(effectiveClassIds || []), bookedAttendanceId])
+    );
+    if (!effectiveSingleClassId) {
+      effectiveSingleClassId = bookedAttendanceId;
+    }
+  }
+
   const hasAnyClassSelection =
-    Boolean(data.linkedClassAttendanceId) ||
-    (Array.isArray(data.linkedClassAttendanceIds) && data.linkedClassAttendanceIds.length > 0);
+    Boolean(effectiveSingleClassId) ||
+    (Array.isArray(effectiveClassIds) && effectiveClassIds.length > 0);
   const effectiveCategory = hasAnyClassSelection
     ? 'SINGLE_CLASS'
     : data.allocationCategory;
@@ -2215,8 +2244,8 @@ async function reconcileMonzoTransactionInTx(
       clientId: data.clientId,
       payment,
       allocationCategory: effectiveCategory,
-      linkedClassAttendanceId: data.linkedClassAttendanceId,
-      linkedClassAttendanceIds: data.linkedClassAttendanceIds,
+      linkedClassAttendanceId: effectiveSingleClassId,
+      linkedClassAttendanceIds: effectiveClassIds,
       linkedPtSessionIds: data.linkedPtSessionIds,
       autoWriteOffFeePence: data.autoWriteOffFeePence,
     },

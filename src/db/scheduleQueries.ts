@@ -1088,6 +1088,7 @@ export async function getClassRegister(
   }
 
   // 3. Build unlinked candidate Monzo transfers sorted by proximity to class date
+  const clientServiceTypeById = new Map(allClients.map((c) => [c.id, c.serviceType]));
   const monzoCandidatesRaw = await database
     .select()
     .from(schema.payments)
@@ -1097,6 +1098,7 @@ export async function getClassRegister(
         inArray(schema.payments.allocationCategory, [
           'UNASSIGNED',
           'SINGLE_CLASS',
+          'PT_CREDIT_OR_SESSION',
           'HISTORICAL_ARCHIVE',
         ])
       )
@@ -1174,6 +1176,16 @@ export async function getClassRegister(
         !canRemainingCreditCoverClass(p.amountPence - allocatedPence, groupClass.singleClassPricePence)
       ) {
         return false;
+      }
+
+      if (p.allocationCategory === 'PT_CREDIT_OR_SESSION') {
+        if (!p.clientId || !attendeeClientIds.has(p.clientId)) return false;
+        if (allocatedPence > 0 || ptLinkedPaymentIds.has(p.id)) return false;
+        const cService = clientServiceTypeById.get(p.clientId);
+        if (cService !== 'CLASSES_ONLY' && p.amountPence !== groupClass.singleClassPricePence) {
+          return false;
+        }
+        return true;
       }
 
       if (p.allocationCategory === 'HISTORICAL_ARCHIVE') {

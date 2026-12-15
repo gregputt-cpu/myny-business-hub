@@ -437,6 +437,22 @@ export const FastClassRegister: React.FC<FastClassRegisterProps> = ({
   ) => {
     setLinkingPaymentId(paymentId);
     try {
+      let targetAttendanceId = attendeeId;
+      if (attendeeId.startsWith('roster:')) {
+        const ensureRes = await fetch(`/api/classes/${classId}/attendance/${clientId}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ attended: false, paymentMode: 'SINGLE_MONZO' }),
+        });
+        if (!ensureRes.ok) {
+          throw new Error('Failed to create pre-booked class attendance row');
+        }
+        const createdAtt = await ensureRes.json().catch(() => null);
+        if (createdAtt?.id) {
+          targetAttendanceId = createdAtt.id;
+        }
+      }
+
       const res = await fetch('/api/finances/reconcile-monzo', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -444,7 +460,7 @@ export const FastClassRegister: React.FC<FastClassRegisterProps> = ({
           paymentId,
           clientId,
           allocationCategory: 'SINGLE_CLASS',
-          linkedClassAttendanceId: attendeeId,
+          linkedClassAttendanceId: targetAttendanceId,
           saveAlias: true,
           skipOverview: true,
         }),
@@ -1016,15 +1032,27 @@ export const FastClassRegister: React.FC<FastClassRegisterProps> = ({
                       </div>
 
                       <div className="text-xs text-slate-400 mt-0.5 flex items-center space-x-2">
-                        <span>Status: {attendee.attended ? 'Present' : 'Not Arrived'}</span>
+                        <span>
+                          Status:{' '}
+                          {attendee.attended
+                            ? 'Present'
+                            : attendee.linkedPaymentId
+                            ? 'Pre-Booked & Paid ✓'
+                            : !attendee.id.startsWith('roster:')
+                            ? 'Pre-Booked'
+                            : 'Not Arrived'}
+                        </span>
                         <span className="text-slate-600">·</span>
                         <span className={`font-mono ${attendee.chargedPence === 0 ? 'text-emerald-400 font-bold' : 'text-slate-300'}`}>
                           Charge: £{(attendee.chargedPence / 100).toFixed(2)}
                         </span>
                       </div>
 
-                      {/* Under Status & Charge: Monzo linking strip if attended && SINGLE_MONZO */}
-                      {attendee.attended && attendee.paymentMode === 'SINGLE_MONZO' && (
+                      {/* Under Status & Charge: Monzo linking strip if attended or pre-booked on register */}
+                      {attendee.paymentMode === 'SINGLE_MONZO' &&
+                        (attendee.attended ||
+                          Boolean(attendee.linkedPaymentId) ||
+                          !attendee.id.startsWith('roster:')) && (
                         <>
                           {attendee.linkedPaymentId && attendee.linkedPaymentSummary ? (
                             <div className="mt-1.5 flex items-center flex-wrap gap-2">

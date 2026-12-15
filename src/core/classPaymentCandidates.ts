@@ -117,8 +117,13 @@ export function filterEligibleClientClassCreditCandidates(params: {
   const unpaidClassDatesMs: number[] = [];
 
   for (const { attendance, groupClass } of pastClasses || []) {
-    if (!attendance.attended) continue;
     const clsMs = toNoonUtcMs(groupClass.startDatetime);
+    const isUpcomingLinked =
+      !attendance.attended &&
+      Boolean(attendance.linkedPaymentId) &&
+      Number.isFinite(clsMs) &&
+      clsMs >= Date.now() - 86400000;
+    if (!attendance.attended && !isUpcomingLinked) continue;
     if (attendance.linkedPaymentId) {
       linkedClassPenceByPaymentId.set(
         attendance.linkedPaymentId,

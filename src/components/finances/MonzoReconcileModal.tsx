@@ -14,6 +14,12 @@ import {
   Users,
 } from 'lucide-react';
 import { SplitMonzoPayoutPanel } from './SplitMonzoPayoutPanel';
+import {
+  BookAndAssignClassPicker,
+  buildBookAndLinkClassPayload,
+  getDefaultBookableVirtualDateYmd,
+  type BookClassPickerMode,
+} from './BookAndAssignClassPicker';
 import { formatPence } from '../../core/ledger';
 import { formatDateUK } from '../../core/dates';
 import { isFacilityContractTransaction } from '../../core/classPricing';
@@ -86,6 +92,11 @@ export const MonzoReconcileModal: React.FC<MonzoReconcileModalProps> = ({
   const [applyCardFeeSplit, setApplyCardFeeSplit] = useState<boolean>(true);
   const [cardFeeReason, setCardFeeReason] = useState<string>(
     'SumUp / card reader processing fee shortfall'
+  );
+  const [bookClassMode, setBookClassMode] = useState<BookClassPickerMode>('none');
+  const [selectedUpcomingKey, setSelectedUpcomingKey] = useState<string>('');
+  const [customVirtualDate, setCustomVirtualDate] = useState<string>(
+    getDefaultBookableVirtualDateYmd
   );
 
   // Load charity campaigns whenever modal opens
@@ -204,6 +215,9 @@ export const MonzoReconcileModal: React.FC<MonzoReconcileModalProps> = ({
       setUnpaidCharges(null);
       setLinkedClassAttendanceIds([]);
       setLinkedPtSessionIds([]);
+      setBookClassMode('none');
+      setSelectedUpcomingKey('');
+      setCustomVirtualDate(getDefaultBookableVirtualDateYmd());
       return;
     }
 
@@ -432,19 +446,27 @@ export const MonzoReconcileModal: React.FC<MonzoReconcileModalProps> = ({
     setError(null);
 
     try {
+      const bookAndLinkClass = buildBookAndLinkClassPayload({
+        mode: bookClassMode,
+        selectedUpcomingKey,
+        customVirtualDate,
+        upcomingClasses: unpaidCharges?.upcomingBookableClasses,
+        paymentAmountPence: payment.amountPence,
+      });
       const res = await fetch('/api/finances/reconcile-monzo', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           paymentId: payment.id,
           clientId: selectedClientId,
-          allocationCategory,
+          allocationCategory: bookAndLinkClass ? 'SINGLE_CLASS' : allocationCategory,
           saveAlias,
           notes: notes.trim(),
           linkedClassAttendanceId: linkedClassAttendanceIds[0] || null,
           linkedClassAttendanceIds:
             linkedClassAttendanceIds.length > 0 ? linkedClassAttendanceIds : undefined,
           linkedPtSessionIds: linkedPtSessionIds.length > 0 ? linkedPtSessionIds : undefined,
+          ...(bookAndLinkClass ? { bookAndLinkClass } : {}),
           autoWriteOffFeePence:
             applyCardFeeSplit && cardFeeShortfall ? cardFeeShortfall.shortfallPence : undefined,
           feeWriteOffReason:
@@ -1269,6 +1291,22 @@ export const MonzoReconcileModal: React.FC<MonzoReconcileModalProps> = ({
               </div>
             )}
           </div>
+
+          <BookAndAssignClassPicker
+            upcomingClasses={unpaidCharges?.upcomingBookableClasses}
+            mode={bookClassMode}
+            selectedUpcomingKey={selectedUpcomingKey}
+            customVirtualDate={customVirtualDate}
+            onSelectClass={(nextMode, nextKey) => {
+              setBookClassMode(nextMode);
+              setSelectedUpcomingKey(nextKey);
+              if (nextMode !== 'none') {
+                setLinkedPtSessionIds([]);
+                setAllocationCategory('SINGLE_CLASS');
+              }
+            }}
+            onCustomDateChange={setCustomVirtualDate}
+          />
 
           {/* SumUp / Card-Reader Processing Fee Shortfall Auto-Split */}
           {cardFeeShortfall && (

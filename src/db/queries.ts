@@ -4,7 +4,7 @@ import { db } from './index.js';
 import * as schema from './schema.js';
 import { calculateClientLedger, formatPence, type ClientLedgerSummary } from '../core/ledger.js';
 import { formatDateUK, getISOWeekKey, toDateKey } from '../core/dates.js';
-import { isVirtualHiitClass } from '../core/classPricing.js';
+import { formatVirtualZoomLocation, isVirtualHiitClass } from '../core/classPricing.js';
 import { suggestClassAttendanceIdsForAmount } from '../core/cardFeeHelper.js';
 import { getSyncStateValue, setSyncStateValue } from './syncSchemaInit.js';
 
@@ -1102,6 +1102,7 @@ interface CachedVirtualClassRef {
   startTime?: string;
   durationMinutes?: number;
   priceGbp?: number;
+  zoomMeetingId?: string;
 }
 
 function getLondonYmdSafe(dateInput: Date | string): string {
@@ -1185,12 +1186,56 @@ export async function ensureVirtualHiitGroupClass(
       getLondonYmdSafe(gc.startDatetime) === dateKey
   );
   if (byDateVirtual) {
-    if (!byDateVirtual.googleEventId && cachedMatch?.googleEventId) {
-      await database
+    const targetDurationMinutes = Math.max(
+      15,
+      Number(opts.durationMinutes || cachedMatch?.durationMinutes || 30)
+    );
+    const desiredTitle =
+      String(cachedMatch?.title || opts.title || '').trim() || byDateVirtual.title;
+    const startTimeRaw = String(opts.startTime || cachedMatch?.startTime || '').trim();
+    const desiredStartIso = /^\d{2}:\d{2}$/.test(startTimeRaw)
+      ? fromZonedTime(`${dateKey}T${startTimeRaw}:00`, 'Europe/London').toISOString()
+      : byDateVirtual.startDatetime;
+    const desiredEndIso = new Date(
+      new Date(desiredStartIso).getTime() + targetDurationMinutes * 60000
+    ).toISOString();
+    const desiredLocation = cachedMatch?.zoomMeetingId
+      ? formatVirtualZoomLocation(cachedMatch.zoomMeetingId)
+      : byDateVirtual.location || 'Virtual / Online';
+    const candidateGoogleEventId = cachedMatch?.googleEventId
+      ? String(cachedMatch.googleEventId).trim()
+      : cleanGcalId && rawClassId.startsWith('gcal_')
+      ? cleanGcalId
+      : null;
+    const canSetGoogleEventId =
+      Boolean(candidateGoogleEventId) &&
+      !allGroupClasses.some(
+        (gc) => gc.id !== byDateVirtual.id && gc.googleEventId === candidateGoogleEventId
+      );
+
+    const needsSync =
+      (desiredTitle && desiredTitle !== byDateVirtual.title) ||
+      desiredEndIso !== byDateVirtual.endDatetime ||
+      desiredLocation !== (byDateVirtual.location || '') ||
+      (canSetGoogleEventId && !byDateVirtual.googleEventId);
+
+    if (needsSync) {
+      const [updatedRow] = await database
         .update(schema.groupClasses)
-        .set({ googleEventId: cachedMatch.googleEventId, updatedAt: new Date().toISOString() })
+        .set({
+          title: desiredTitle,
+          startDatetime: desiredStartIso,
+          endDatetime: desiredEndIso,
+          location: desiredLocation,
+          ...(canSetGoogleEventId && !byDateVirtual.googleEventId
+            ? { googleEventId: candidateGoogleEventId }
+            : {}),
+          updatedAt: new Date().toISOString(),
+        })
         .where(eq(schema.groupClasses.id, byDateVirtual.id))
-        .catch(() => {});
+        .returning()
+        .catch(() => [byDateVirtual]);
+      return updatedRow || byDateVirtual;
     }
     return byDateVirtual;
   }
@@ -1217,6 +1262,7 @@ export async function ensureVirtualHiitGroupClass(
     : cleanGcalId && rawClassId.startsWith('gcal_')
     ? cleanGcalId
     : null;
+  const location = formatVirtualZoomLocation(cachedMatch?.zoomMeetingId);
 
   const [inserted] = await database
     .insert(schema.groupClasses)
@@ -1226,7 +1272,7 @@ export async function ensureVirtualHiitGroupClass(
       endDatetime: end.toISOString(),
       isoWeekKey,
       singleClassPricePence: pricePence,
-      location: 'Virtual / Online',
+      location,
       googleEventId,
       status: start.getTime() < Date.now() ? 'COMPLETED' : 'SCHEDULED',
     })

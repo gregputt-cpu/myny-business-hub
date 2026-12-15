@@ -195,6 +195,10 @@ export async function handleFinanceRoutes(
     const reconciled = await reconcileMonzoTransaction({
       ...body,
       linkedClassAttendanceIds,
+      bookAndLinkClass:
+        body?.bookAndLinkClass && typeof body.bookAndLinkClass === 'object'
+          ? body.bookAndLinkClass
+          : null,
       autoWriteOffFeePence: body?.autoWriteOffFeePence ? Number(body.autoWriteOffFeePence) : undefined,
       feeWriteOffReason: body?.feeWriteOffReason ? String(body.feeWriteOffReason) : undefined,
     });
