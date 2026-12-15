@@ -312,9 +312,15 @@ export const FastClassRegister: React.FC<FastClassRegisterProps> = ({
   }, [classId]);
 
   const handleSetAttendance = async (clientId: string, nextAttended: boolean) => {
-    const prevAttended =
-      data?.attendees.find((attendee) => attendee.clientId === clientId)?.attended ??
-      !nextAttended;
+    const prevAttendee = data?.attendees.find((attendee) => attendee.clientId === clientId);
+    const prevAttended = prevAttendee?.attended ?? !nextAttended;
+    const prevPaymentMode = prevAttendee?.paymentMode;
+    const shouldDefaultFallPreventionToCash =
+      nextAttended &&
+      isStaySteadyOrFallPreventionClass(data?.groupClass.title || '') &&
+      !prevAttendee?.attended &&
+      prevAttendee?.paymentMode === 'ACCOUNT_CREDIT' &&
+      !prevAttendee?.linkedPaymentId;
 
     setData((prev) =>
       prev
@@ -322,7 +328,11 @@ export const FastClassRegister: React.FC<FastClassRegisterProps> = ({
             ...prev,
             attendees: prev.attendees.map((attendee) =>
               attendee.clientId === clientId
-                ? { ...attendee, attended: nextAttended }
+                ? {
+                    ...attendee,
+                    attended: nextAttended,
+                    ...(shouldDefaultFallPreventionToCash ? { paymentMode: 'SINGLE_CASH' } : {}),
+                  }
                 : attendee
             ),
           }
@@ -346,7 +356,11 @@ export const FastClassRegister: React.FC<FastClassRegisterProps> = ({
               ...prev,
               attendees: prev.attendees.map((attendee) =>
                 attendee.clientId === clientId
-                  ? { ...attendee, attended: prevAttended }
+                  ? {
+                      ...attendee,
+                      attended: prevAttended,
+                      ...(prevPaymentMode !== undefined ? { paymentMode: prevPaymentMode } : {}),
+                    }
                   : attendee
               ),
             }

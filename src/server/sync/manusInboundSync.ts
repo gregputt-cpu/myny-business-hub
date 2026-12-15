@@ -25,6 +25,7 @@ import { getISOWeekKey, toDateKey } from '../../core/dates.js';
 import {
   computeClassAttendanceChargePence,
   getCanonicalFallPreventionStartTime,
+  hasCashDiscountForClass,
   isSameClassFamily,
   isStaySteadyOrFallPreventionClass,
   normalizeCanonicalClassTitle,
@@ -1755,7 +1756,9 @@ export async function applyInboundManusPayloads(
         const isPending =
           att.paymentStatus === 'pending' ||
           (!att.paymentMethod && att.paymentStatus !== 'paid');
-        const isCredit = att.paymentMethod === 'class_credit' || isPending;
+        const classIsCashDefault = hasCashDiscountForClass(classTitle);
+        const isExplicitCredit = att.paymentMethod === 'class_credit';
+        const isCredit = isExplicitCredit || (!classIsCashDefault && isPending);
 
         const attKey = `${localClassId}:${localClientId}`;
         const existingAtt = existingAttByKey.get(attKey);
@@ -1769,8 +1772,11 @@ export async function applyInboundManusPayloads(
 
         const paymentMode: ClassPaymentMode =
           rawPaymentMode === 'ACCOUNT_CREDIT' &&
-          existingAtt?.linkedPaymentId &&
-          (existingAtt.paymentMode === 'SINGLE_MONZO' || existingAtt.paymentMode === 'SINGLE_CASH')
+          ((existingAtt?.linkedPaymentId &&
+            (existingAtt.paymentMode === 'SINGLE_MONZO' || existingAtt.paymentMode === 'SINGLE_CASH')) ||
+            (classIsCashDefault &&
+              existingAtt?.paymentMode === 'SINGLE_CASH' &&
+              !isExplicitCredit))
             ? existingAtt.paymentMode
             : rawPaymentMode;
 

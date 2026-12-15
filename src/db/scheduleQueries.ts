@@ -1,6 +1,6 @@
-import { eq, and, gte, lte, asc, inArray, desc, like } from 'drizzle-orm';
+import { eq, and, gte, lte, asc, inArray, desc, like, isNull } from 'drizzle-orm';
 import { fromZonedTime, formatInTimeZone } from 'date-fns-tz';
-import { db } from './index.js';
+import { db, runInDbTransaction } from './index.js';
 import * as schema from './schema.js';
 import {
   combineBankDateAndTime,
@@ -12,6 +12,7 @@ import { generateSessionsForDateRange } from '../core/recurring.js';
 import {
   computeClassAttendanceChargePence,
   getCanonicalFallPreventionStartTime,
+  getClassCashPricePence,
   hasCashDiscountForClass,
   isSameClassFamily,
   isStaySteadyOrFallPreventionClass,
@@ -1016,14 +1017,25 @@ export async function getClassRegister(
     const ledgerData = ledgerMap.get(client.id);
     const runningBalancePence = ledgerData ? ledgerData.ledger.runningBalancePence : 0;
     const balanceFormatted = ledgerData ? ledgerData.ledger.balanceFormatted : '£0.00';
+    const shouldDisplayCashDefault =
+      isStaySteadyClass &&
+      !attendance.attended &&
+      attendance.paymentMode === 'ACCOUNT_CREDIT' &&
+      !attendance.linkedPaymentId;
+    const effectiveDisplayMode = shouldDisplayCashDefault
+      ? 'SINGLE_CASH'
+      : attendance.paymentMode;
+    const effectiveDisplayCharge = shouldDisplayCashDefault
+      ? getClassCashPricePence(groupClass.title, groupClass.singleClassPricePence)
+      : attendance.chargedPence;
 
     attendees.push({
       id: attendance.id,
       clientId: client.id,
       clientName: client.fullName,
       attended: attendance.attended,
-      paymentMode: attendance.paymentMode as any,
-      chargedPence: attendance.chargedPence,
+      paymentMode: effectiveDisplayMode as any,
+      chargedPence: effectiveDisplayCharge,
       weeklyBundleId: attendance.weeklyBundleId,
       linkedPaymentId: attendance.linkedPaymentId ?? null,
       linkedPaymentSummary: attendance.linkedPaymentId
@@ -1310,9 +1322,17 @@ export async function updateAttendeePaymentAndAttendance(
   const isoWeekKey = groupClass.isoWeekKey;
   const finalAttended = data.attended ?? existingAttendance?.attended ?? true;
   const classHasCashDiscount = hasCashDiscountForClass(groupClass.title);
+  const existingMode = existingAttendance?.paymentMode as ClassPaymentMode | undefined;
+  const shouldUpgradeUnattendedCreditToCash =
+    classHasCashDiscount &&
+    data.paymentMode === undefined &&
+    finalAttended &&
+    !existingAttendance?.attended &&
+    existingMode === 'ACCOUNT_CREDIT' &&
+    !existingAttendance?.linkedPaymentId;
   let paymentMode: ClassPaymentMode =
     data.paymentMode ??
-    (existingAttendance?.paymentMode as ClassPaymentMode | undefined) ??
+    (shouldUpgradeUnattendedCreditToCash ? 'SINGLE_CASH' : existingMode) ??
     (classHasCashDiscount ? 'SINGLE_CASH' : 'SINGLE_MONZO');
   let weeklyBundleId: string | null = null;
 
@@ -2109,6 +2129,229 @@ export async function deduplicateDuplicateGroupClasses(database = db): Promise<n
 
   if (database === db && removedCount > 0) clearMaterializedWindowCache();
   return removedCount;
+}
+
+export const FALL_PREVENTION_CREDIT_TO_CASH_MIGRATION_KEY =
+  'migration_fall_prevention_credit_to_cash_v1';
+
+export interface FallPreventionBackdateResult {
+  alreadyRan: boolean;
+  attendedConverted: number;
+  unattendedConverted: number;
+  cashPaymentsCreated: number;
+  cashPaymentsReused: number;
+}
+
+/**
+ * One-time idempotent backdate converting Fall Prevention / Stay Steady attendance rows
+ * left as ACCOUNT_CREDIT (with no linked payment) to SINGLE_CASH (£5 cash tariff) and
+ * creating/linking matching CASH payment rows for attended sessions.
+ */
+export async function backdateFallPreventionCreditToCash(
+  database = db
+): Promise<FallPreventionBackdateResult> {
+  const existingState = await getSyncStateValue(
+    FALL_PREVENTION_CREDIT_TO_CASH_MIGRATION_KEY,
+    database
+  );
+  if (existingState) {
+    return {
+      alreadyRan: true,
+      attendedConverted: 0,
+      unattendedConverted: 0,
+      cashPaymentsCreated: 0,
+      cashPaymentsReused: 0,
+    };
+  }
+
+  return runInDbTransaction(database, async (tx) => {
+    const stateInTx = await getSyncStateValue(
+      FALL_PREVENTION_CREDIT_TO_CASH_MIGRATION_KEY,
+      tx
+    );
+    if (stateInTx) {
+      return {
+        alreadyRan: true,
+        attendedConverted: 0,
+        unattendedConverted: 0,
+        cashPaymentsCreated: 0,
+        cashPaymentsReused: 0,
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const allClasses = await tx.select().from(schema.groupClasses);
+    const fpClasses = allClasses.filter((gc) =>
+      isStaySteadyOrFallPreventionClass(gc.title)
+    );
+
+    if (fpClasses.length === 0) {
+      await setSyncStateValue(
+        FALL_PREVENTION_CREDIT_TO_CASH_MIGRATION_KEY,
+        JSON.stringify({
+          completedAt: nowIso,
+          attendedConverted: 0,
+          unattendedConverted: 0,
+          cashPaymentsCreated: 0,
+          cashPaymentsReused: 0,
+        }),
+        tx
+      );
+      return {
+        alreadyRan: false,
+        attendedConverted: 0,
+        unattendedConverted: 0,
+        cashPaymentsCreated: 0,
+        cashPaymentsReused: 0,
+      };
+    }
+
+    const fpClassById = new Map(fpClasses.map((gc) => [gc.id, gc]));
+    const fpClassIds = fpClasses.map((gc) => gc.id);
+
+    const candidateAttendances = await tx
+      .select()
+      .from(schema.classAttendance)
+      .where(
+        and(
+          inArray(schema.classAttendance.classId, fpClassIds),
+          eq(schema.classAttendance.paymentMode, 'ACCOUNT_CREDIT'),
+          isNull(schema.classAttendance.linkedPaymentId)
+        )
+      );
+
+    let attendedConverted = 0;
+    let unattendedConverted = 0;
+    let cashPaymentsCreated = 0;
+    let cashPaymentsReused = 0;
+
+    if (candidateAttendances.length > 0) {
+      const clientIds = Array.from(
+        new Set(candidateAttendances.map((att) => att.clientId))
+      );
+
+      const claimedPaymentIds = new Set<string>();
+      const clientAttendances = await tx
+        .select({ linkedPaymentId: schema.classAttendance.linkedPaymentId })
+        .from(schema.classAttendance)
+        .where(inArray(schema.classAttendance.clientId, clientIds));
+      for (const row of clientAttendances) {
+        if (row.linkedPaymentId) {
+          claimedPaymentIds.add(row.linkedPaymentId);
+        }
+      }
+
+      const clientCashPayments = await tx
+        .select()
+        .from(schema.payments)
+        .where(
+          and(
+            inArray(schema.payments.clientId, clientIds),
+            eq(schema.payments.method, 'CASH'),
+            eq(schema.payments.allocationCategory, 'SINGLE_CLASS')
+          )
+        );
+
+      const cashPaymentsByClientDateAmount = new Map<string, schema.Payment[]>();
+      for (const pay of clientCashPayments) {
+        if (claimedPaymentIds.has(pay.id)) continue;
+        const payYmd = formatInTimeZone(pay.paidAt, 'Europe/London', 'yyyy-MM-dd');
+        const key = `${pay.clientId}:${payYmd}:${pay.amountPence}`;
+        const list = cashPaymentsByClientDateAmount.get(key) || [];
+        list.push(pay);
+        cashPaymentsByClientDateAmount.set(key, list);
+      }
+
+      for (const att of candidateAttendances) {
+        const gc = fpClassById.get(att.classId);
+        if (!gc) continue;
+
+        const cashPricePence = getClassCashPricePence(
+          gc.title,
+          gc.singleClassPricePence
+        );
+
+        if (att.attended) {
+          let linkedPaymentId: string | null = null;
+          if (cashPricePence > 0) {
+            const classYmd = formatInTimeZone(
+              gc.startDatetime,
+              'Europe/London',
+              'yyyy-MM-dd'
+            );
+            const lookupKey = `${att.clientId}:${classYmd}:${cashPricePence}`;
+            const candidates = cashPaymentsByClientDateAmount.get(lookupKey) || [];
+            const reusable = candidates.find((p) => !claimedPaymentIds.has(p.id));
+
+            if (reusable) {
+              claimedPaymentIds.add(reusable.id);
+              linkedPaymentId = reusable.id;
+              cashPaymentsReused++;
+            } else {
+              const [insertedPayment] = await tx
+                .insert(schema.payments)
+                .values({
+                  clientId: att.clientId,
+                  amountPence: cashPricePence,
+                  method: 'CASH',
+                  allocationCategory: 'SINGLE_CLASS',
+                  paidAt: gc.startDatetime,
+                  reconciledAt: gc.startDatetime,
+                  notes: `${gc.title} Cash`,
+                })
+                .returning();
+              linkedPaymentId = insertedPayment?.id || null;
+              if (linkedPaymentId) {
+                claimedPaymentIds.add(linkedPaymentId);
+              }
+              cashPaymentsCreated++;
+            }
+          }
+
+          await tx
+            .update(schema.classAttendance)
+            .set({
+              paymentMode: 'SINGLE_CASH',
+              chargedPence: cashPricePence,
+              linkedPaymentId,
+              updatedAt: nowIso,
+            })
+            .where(eq(schema.classAttendance.id, att.id));
+          attendedConverted++;
+        } else {
+          await tx
+            .update(schema.classAttendance)
+            .set({
+              paymentMode: 'SINGLE_CASH',
+              chargedPence: cashPricePence,
+              updatedAt: nowIso,
+            })
+            .where(eq(schema.classAttendance.id, att.id));
+          unattendedConverted++;
+        }
+      }
+    }
+
+    await setSyncStateValue(
+      FALL_PREVENTION_CREDIT_TO_CASH_MIGRATION_KEY,
+      JSON.stringify({
+        completedAt: nowIso,
+        attendedConverted,
+        unattendedConverted,
+        cashPaymentsCreated,
+        cashPaymentsReused,
+      }),
+      tx
+    );
+
+    return {
+      alreadyRan: false,
+      attendedConverted,
+      unattendedConverted,
+      cashPaymentsCreated,
+      cashPaymentsReused,
+    };
+  });
 }
 
 

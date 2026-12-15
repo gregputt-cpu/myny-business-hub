@@ -15,7 +15,9 @@ import {
 } from '../core/classPricing.js';
 import { evaluateClassAttendanceCharge } from '../core/weeklyBundle.js';
 import {
+  backdateFallPreventionCreditToCash,
   createGroupClass,
+  FALL_PREVENTION_CREDIT_TO_CASH_MIGRATION_KEY,
   getClassRegister,
   getScheduleEvents,
   syncRecurringGroupClassesForWindow,
@@ -154,6 +156,12 @@ describe('Class Pricing Tariffs, Cash Discounts & Saturday Bootcamp Schedule', (
         created_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL,
         updated_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL,
         UNIQUE(class_id, client_id)
+      );
+
+      CREATE TABLE sync_state (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL
       );
     `);
   });
@@ -641,5 +649,297 @@ describe('Class Pricing Tariffs, Cash Discounts & Saturday Bootcamp Schedule', (
       expect(cls.location).toBe('Xcel Leisure Centre');
       expect(cls.locationAddress).toBe('Xcel Leisure Centre');
     }
+  });
+
+  it('defaults unattended Fall Prevention ACCOUNT_CREDIT rows to SINGLE_CASH when ticked Present while honoring explicit modes', async () => {
+    const [cashDefaultClient] = await testDb
+      .insert(schema.clients)
+      .values({ fullName: 'Jeanette Cash', serviceType: 'CLASSES_ONLY', isStaySteadyAttendee: true })
+      .returning();
+    const [explicitMonzoClient] = await testDb
+      .insert(schema.clients)
+      .values({ fullName: 'Marion Monzo', serviceType: 'CLASSES_ONLY', isStaySteadyAttendee: true })
+      .returning();
+    const [explicitCreditClient] = await testDb
+      .insert(schema.clients)
+      .values({ fullName: 'Arthur Credit', serviceType: 'CLASSES_ONLY', isStaySteadyAttendee: true })
+      .returning();
+
+    const fpClass = await createGroupClass(
+      {
+        title: 'Fall Prevention & Mobility',
+        startDatetime: '2026-12-15T12:00:00.000Z',
+        singleClassPricePence: 600,
+      },
+      testDb
+    );
+
+    // Pre-existing unattended ACCOUNT_CREDIT rows (matching legacy Manus pre-populated rows)
+    await testDb.insert(schema.classAttendance).values([
+      {
+        classId: fpClass.id,
+        clientId: cashDefaultClient.id,
+        attended: false,
+        paymentMode: 'ACCOUNT_CREDIT',
+        chargedPence: 600,
+      },
+      {
+        classId: fpClass.id,
+        clientId: explicitMonzoClient.id,
+        attended: false,
+        paymentMode: 'ACCOUNT_CREDIT',
+        chargedPence: 600,
+      },
+      {
+        classId: fpClass.id,
+        clientId: explicitCreditClient.id,
+        attended: false,
+        paymentMode: 'ACCOUNT_CREDIT',
+        chargedPence: 600,
+      },
+    ]);
+
+    // Register preview should display Cash (£5) default for unattended Fall Prevention credit rows
+    const regBefore = await getClassRegister(fpClass.id, testDb);
+    const jeanettePreview = regBefore?.attendees.find((a) => a.clientId === cashDefaultClient.id);
+    expect(jeanettePreview?.paymentMode).toBe('SINGLE_CASH');
+    expect(jeanettePreview?.chargedPence).toBe(500);
+
+    // 1. Tapping Present without paymentMode upgrades Fall Prevention row to SINGLE_CASH (£5) + CASH payment
+    const markedPresent = await updateAttendeePaymentAndAttendance(
+      fpClass.id,
+      cashDefaultClient.id,
+      { attended: true },
+      testDb
+    );
+    expect(markedPresent.attended).toBe(true);
+    expect(markedPresent.paymentMode).toBe('SINGLE_CASH');
+    expect(markedPresent.chargedPence).toBe(500);
+    expect(markedPresent.linkedPaymentId).toBeTruthy();
+
+    const [createdCashPay] = await testDb
+      .select()
+      .from(schema.payments)
+      .where(eq(schema.payments.id, markedPresent.linkedPaymentId!));
+    expect(createdCashPay.method).toBe('CASH');
+    expect(createdCashPay.amountPence).toBe(500);
+
+    // 2. Explicit SINGLE_MONZO still uses SINGLE_MONZO (£6)
+    const markedMonzo = await updateAttendeePaymentAndAttendance(
+      fpClass.id,
+      explicitMonzoClient.id,
+      { attended: true, paymentMode: 'SINGLE_MONZO' },
+      testDb
+    );
+    expect(markedMonzo.paymentMode).toBe('SINGLE_MONZO');
+    expect(markedMonzo.chargedPence).toBe(600);
+    expect(markedMonzo.linkedPaymentId).toBeNull();
+
+    // 3. Explicit ACCOUNT_CREDIT still uses ACCOUNT_CREDIT (£6)
+    const markedCredit = await updateAttendeePaymentAndAttendance(
+      fpClass.id,
+      explicitCreditClient.id,
+      { attended: true, paymentMode: 'ACCOUNT_CREDIT' },
+      testDb
+    );
+    expect(markedCredit.paymentMode).toBe('ACCOUNT_CREDIT');
+    expect(markedCredit.chargedPence).toBe(600);
+    expect(markedCredit.linkedPaymentId).toBeNull();
+  });
+
+  it('backdateFallPreventionCreditToCash converts legacy Fall Prevention ACCOUNT_CREDIT rows cleanly and idempotently', async () => {
+    const [attendedClient] = await testDb
+      .insert(schema.clients)
+      .values({ fullName: 'Pamela Cash', serviceType: 'CLASSES_ONLY', isStaySteadyAttendee: true })
+      .returning();
+    const [reusedCashClient] = await testDb
+      .insert(schema.clients)
+      .values({ fullName: 'Brian ExistingCash', serviceType: 'CLASSES_ONLY', isStaySteadyAttendee: true })
+      .returning();
+    const [unattendedClient] = await testDb
+      .insert(schema.clients)
+      .values({ fullName: 'Doris Unattended', serviceType: 'CLASSES_ONLY', isStaySteadyAttendee: true })
+      .returning();
+    const [monzoClient] = await testDb
+      .insert(schema.clients)
+      .values({ fullName: 'Valerie Monzo', serviceType: 'CLASSES_ONLY', isStaySteadyAttendee: true })
+      .returning();
+    const [bundleClient] = await testDb
+      .insert(schema.clients)
+      .values({ fullName: 'Trevor Bundle', serviceType: 'CLASSES_ONLY', isStaySteadyAttendee: true })
+      .returning();
+
+    const fpClass = await createGroupClass(
+      {
+        title: 'Fall Prevention & Mobility',
+        startDatetime: '2026-12-03T11:00:00.000Z',
+        singleClassPricePence: 600,
+      },
+      testDb
+    );
+    const metaClass = await createGroupClass(
+      {
+        title: 'MetaFit',
+        startDatetime: '2026-12-01T07:30:00.000Z',
+        singleClassPricePence: 800,
+      },
+      testDb
+    );
+
+    const existingCashPayId = 'pay-existing-cash-500';
+    await testDb.insert(schema.payments).values({
+      id: existingCashPayId,
+      clientId: reusedCashClient.id,
+      amountPence: 500,
+      method: 'CASH',
+      allocationCategory: 'SINGLE_CLASS',
+      paidAt: '2026-12-03T11:00:00.000Z',
+      notes: 'Manual cash entry',
+    });
+
+    const [monzoPay] = await testDb
+      .insert(schema.payments)
+      .values({
+        clientId: monzoClient.id,
+        amountPence: 600,
+        method: 'MONZO_TRANSFER',
+        allocationCategory: 'SINGLE_CLASS',
+        paidAt: '2026-12-03T11:05:00.000Z',
+        notes: 'Fall Prevention Monzo',
+      })
+      .returning();
+
+    await testDb.insert(schema.classAttendance).values([
+      {
+        id: 'att-fp-attended-credit',
+        classId: fpClass.id,
+        clientId: attendedClient.id,
+        attended: true,
+        paymentMode: 'ACCOUNT_CREDIT',
+        chargedPence: 600,
+      },
+      {
+        id: 'att-fp-reused-cash',
+        classId: fpClass.id,
+        clientId: reusedCashClient.id,
+        attended: true,
+        paymentMode: 'ACCOUNT_CREDIT',
+        chargedPence: 600,
+      },
+      {
+        id: 'att-fp-unattended-credit',
+        classId: fpClass.id,
+        clientId: unattendedClient.id,
+        attended: false,
+        paymentMode: 'ACCOUNT_CREDIT',
+        chargedPence: 600,
+      },
+      {
+        id: 'att-fp-monzo',
+        classId: fpClass.id,
+        clientId: monzoClient.id,
+        attended: true,
+        paymentMode: 'SINGLE_MONZO',
+        chargedPence: 600,
+        linkedPaymentId: monzoPay.id,
+      },
+      {
+        id: 'att-fp-bundle',
+        classId: fpClass.id,
+        clientId: bundleClient.id,
+        attended: true,
+        paymentMode: 'WEEKLY_BUNDLE',
+        chargedPence: 0,
+      },
+      {
+        id: 'att-meta-credit',
+        classId: metaClass.id,
+        clientId: attendedClient.id,
+        attended: true,
+        paymentMode: 'ACCOUNT_CREDIT',
+        chargedPence: 800,
+      },
+    ]);
+
+    const firstRun = await backdateFallPreventionCreditToCash(testDb);
+    expect(firstRun).toEqual({
+      alreadyRan: false,
+      attendedConverted: 2,
+      unattendedConverted: 1,
+      cashPaymentsCreated: 1,
+      cashPaymentsReused: 1,
+    });
+
+    const [pamelaAtt] = await testDb
+      .select()
+      .from(schema.classAttendance)
+      .where(eq(schema.classAttendance.id, 'att-fp-attended-credit'));
+    expect(pamelaAtt.paymentMode).toBe('SINGLE_CASH');
+    expect(pamelaAtt.chargedPence).toBe(500);
+    expect(pamelaAtt.linkedPaymentId).toBeTruthy();
+
+    const [pamelaPay] = await testDb
+      .select()
+      .from(schema.payments)
+      .where(eq(schema.payments.id, pamelaAtt.linkedPaymentId!));
+    expect(pamelaPay.method).toBe('CASH');
+    expect(pamelaPay.amountPence).toBe(500);
+    expect(pamelaPay.paidAt).toBe('2026-12-03T11:00:00.000Z');
+    expect(pamelaPay.reconciledAt).toBe('2026-12-03T11:00:00.000Z');
+
+    // Reused same-day cash payment without creating duplicate
+    const [brianAtt] = await testDb
+      .select()
+      .from(schema.classAttendance)
+      .where(eq(schema.classAttendance.id, 'att-fp-reused-cash'));
+    expect(brianAtt.paymentMode).toBe('SINGLE_CASH');
+    expect(brianAtt.chargedPence).toBe(500);
+    expect(brianAtt.linkedPaymentId).toBe(existingCashPayId);
+
+    // Unattended row converted to SINGLE_CASH without creating payment
+    const [dorisAtt] = await testDb
+      .select()
+      .from(schema.classAttendance)
+      .where(eq(schema.classAttendance.id, 'att-fp-unattended-credit'));
+    expect(dorisAtt.paymentMode).toBe('SINGLE_CASH');
+    expect(dorisAtt.chargedPence).toBe(500);
+    expect(dorisAtt.linkedPaymentId).toBeNull();
+
+    // Monzo, Weekly Bundle, and MetaFit remain untouched
+    const [valerieAtt] = await testDb
+      .select()
+      .from(schema.classAttendance)
+      .where(eq(schema.classAttendance.id, 'att-fp-monzo'));
+    expect(valerieAtt.paymentMode).toBe('SINGLE_MONZO');
+    expect(valerieAtt.chargedPence).toBe(600);
+
+    const [trevorAtt] = await testDb
+      .select()
+      .from(schema.classAttendance)
+      .where(eq(schema.classAttendance.id, 'att-fp-bundle'));
+    expect(trevorAtt.paymentMode).toBe('WEEKLY_BUNDLE');
+
+    const [metaAtt] = await testDb
+      .select()
+      .from(schema.classAttendance)
+      .where(eq(schema.classAttendance.id, 'att-meta-credit'));
+    expect(metaAtt.paymentMode).toBe('ACCOUNT_CREDIT');
+    expect(metaAtt.chargedPence).toBe(800);
+
+    const [syncRow] = await testDb
+      .select()
+      .from(schema.syncState)
+      .where(eq(schema.syncState.key, FALL_PREVENTION_CREDIT_TO_CASH_MIGRATION_KEY));
+    expect(syncRow).toBeDefined();
+
+    // Second run is a no-op
+    const secondRun = await backdateFallPreventionCreditToCash(testDb);
+    expect(secondRun).toEqual({
+      alreadyRan: true,
+      attendedConverted: 0,
+      unattendedConverted: 0,
+      cashPaymentsCreated: 0,
+      cashPaymentsReused: 0,
+    });
   });
 });

@@ -4,7 +4,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { handleApiRequest } from './apiHandler.js';
 import { ensureLiveSyncSchema } from '../db/syncSchemaInit.js';
-import { deduplicateDuplicateGroupClasses } from '../db/scheduleQueries.js';
+import {
+  backdateFallPreventionCreditToCash,
+  deduplicateDuplicateGroupClasses,
+} from '../db/scheduleQueries.js';
 import { autoArchivePreCutoffMonzoTransactions } from '../db/financeQueries.js';
 import { cleanupDuplicateUnmatchedMonzoSheetRows } from './sync/monzoSheetDirect.js';
 import { ensureBackgroundSyncStarted } from './sync/liveSyncScheduler.js';
@@ -134,6 +137,15 @@ process.on('SIGINT', () => shutdown('SIGINT', 0));
 server.listen(port, '0.0.0.0', async () => {
   await ensureLiveSyncSchema().catch(() => {});
   await deduplicateDuplicateGroupClasses().catch(() => {});
+  const fpBackdate = await backdateFallPreventionCreditToCash().catch((err) => {
+    console.error('[Migration] Fall Prevention credit->cash backdate failed:', err);
+    return null;
+  });
+  if (fpBackdate && !fpBackdate.alreadyRan) {
+    console.log(
+      `[Migration] Fall Prevention credit->cash backdate complete: ${fpBackdate.attendedConverted} attended + ${fpBackdate.unattendedConverted} unattended converted to SINGLE_CASH (${fpBackdate.cashPaymentsCreated} cash payments created, ${fpBackdate.cashPaymentsReused} reused)`
+    );
+  }
   const autoArchived = await autoArchivePreCutoffMonzoTransactions().catch(() => null);
   if (autoArchived && autoArchived.archivedCount > 0) {
     console.log(
