@@ -41,6 +41,12 @@ import {
 import { getClassCashPricePence, isScheduleOnlyClass } from '../../core/classPricing';
 import { ClientSoapNotesTab } from './drawer/ClientSoapNotesTab';
 import { ClientParqTab } from './drawer/ClientParqTab';
+import {
+  BookAndAssignClassPicker,
+  buildBookAndLinkClassPayload,
+  getDefaultBookableVirtualDateYmd,
+  type BookClassPickerMode,
+} from '../finances/BookAndAssignClassPicker';
 import { ClientDriveTab } from './drawer/ClientDriveTab';
 import { ClientSessionsTab } from './drawer/ClientSessionsTab';
 
@@ -169,6 +175,11 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
   const [modalUnpaidCharges, setModalUnpaidCharges] = useState<ClientUnpaidChargesResult | null>(null);
   const [loadingModalCharges, setLoadingModalCharges] = useState<boolean>(false);
   const [isSubmittingModalAlloc, setIsSubmittingModalAlloc] = useState<boolean>(false);
+  const [modalBookClassMode, setModalBookClassMode] = useState<BookClassPickerMode>('none');
+  const [modalSelectedUpcomingKey, setModalSelectedUpcomingKey] = useState<string>('');
+  const [modalCustomVirtualDate, setModalCustomVirtualDate] = useState<string>(
+    getDefaultBookableVirtualDateYmd
+  );
 
   // SOAP Clinical Notes State inside Drawer
   const [soapNotes, setSoapNotes] = useState<SoapNote[]>([]);
@@ -972,6 +983,9 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
     setModalAutoWriteOff(true);
     setModalLinkedClassIds([]);
     setModalLinkedPtIds([]);
+    setModalBookClassMode('none');
+    setModalSelectedUpcomingKey('');
+    setModalCustomVirtualDate(getDefaultBookableVirtualDateYmd());
 
     if (unpaidCharges) {
       setModalUnpaidCharges(unpaidCharges);
@@ -1024,9 +1038,16 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
     if (!clientId || !allocatingTx || isSubmittingModalAlloc) return;
     setIsSubmittingModalAlloc(true);
     try {
+      const bookAndLinkClass = buildBookAndLinkClassPayload({
+        mode: modalBookClassMode,
+        selectedUpcomingKey: modalSelectedUpcomingKey,
+        customVirtualDate: modalCustomVirtualDate,
+        upcomingClasses: (modalUnpaidCharges || unpaidCharges)?.upcomingBookableClasses,
+        paymentAmountPence: allocatingTx.amountPence,
+      });
       const payload: any = {
         paymentId: allocatingTx.id,
-        allocationCategory: modalAllocationCategory,
+        allocationCategory: bookAndLinkClass ? 'SINGLE_CLASS' : modalAllocationCategory,
         linkedClassAttendanceId: modalLinkedClassIds[0] || null,
         linkedClassAttendanceIds:
           modalAllocationCategory === 'SINGLE_CLASS'
@@ -1035,6 +1056,7 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
             ? modalLinkedClassIds
             : undefined,
         linkedPtSessionIds: modalLinkedPtIds.length > 0 ? modalLinkedPtIds : undefined,
+        ...(bookAndLinkClass ? { bookAndLinkClass } : {}),
       };
       if (modalFeeShortfallMatch && modalAutoWriteOff) {
         payload.autoWriteOffFeePence = modalFeeShortfallMatch.shortfallPence;
@@ -1057,6 +1079,8 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
       setAllocatingTx(null);
       setModalLinkedClassIds([]);
       setModalLinkedPtIds([]);
+      setModalBookClassMode('none');
+      setModalSelectedUpcomingKey('');
       // Re-fetch client unpaid charges so triage and subsequent modals stay fresh
       fetch(`/api/clients/${clientId}/unpaid-charges`)
         .then((r) => (r.ok ? r.json() : null))
@@ -3771,6 +3795,11 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
                                           Already Linked
                                         </span>
                                       )}
+                                      {cls.isUpcoming && (
+                                        <span className="text-[9px] font-bold px-1.5 py-0.2 rounded bg-cyan-950/80 text-cyan-300 border border-cyan-700/60 shrink-0">
+                                          Upcoming
+                                        </span>
+                                      )}
                                       {cls.paymentMode === 'SINGLE_MONZO' ? (
                                         <span className="text-[9px] font-semibold px-1.5 py-0.2 rounded bg-blue-950/80 text-blue-300 border border-blue-800/60 shrink-0">
                                           Marked Monzo
@@ -3953,6 +3982,24 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
                 </div>
               );
             })()}
+
+            <BookAndAssignClassPicker
+              upcomingClasses={
+                (modalUnpaidCharges || unpaidCharges)?.upcomingBookableClasses
+              }
+              mode={modalBookClassMode}
+              selectedUpcomingKey={modalSelectedUpcomingKey}
+              customVirtualDate={modalCustomVirtualDate}
+              onSelectClass={(nextMode, nextKey) => {
+                setModalBookClassMode(nextMode);
+                setModalSelectedUpcomingKey(nextKey);
+                if (nextMode !== 'none') {
+                  setModalLinkedPtIds([]);
+                  setModalAllocationCategory('SINGLE_CLASS');
+                }
+              }}
+              onCustomDateChange={setModalCustomVirtualDate}
+            />
 
             {/* Card Fee Shortfall Toggle (Split SumUp/card fee shortfall) */}
             {modalFeeShortfallMatch && (

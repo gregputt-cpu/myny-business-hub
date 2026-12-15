@@ -1,8 +1,10 @@
 import { and, eq, asc, inArray, ne, sql } from 'drizzle-orm';
+import { formatInTimeZone, fromZonedTime } from 'date-fns-tz';
 import { db } from './index.js';
 import * as schema from './schema.js';
 import { calculateClientLedger, formatPence, type ClientLedgerSummary } from '../core/ledger.js';
-import { formatDateUK, toDateKey } from '../core/dates.js';
+import { formatDateUK, getISOWeekKey, toDateKey } from '../core/dates.js';
+import { isVirtualHiitClass } from '../core/classPricing.js';
 import { suggestClassAttendanceIdsForAmount } from '../core/cardFeeHelper.js';
 import { getSyncStateValue, setSyncStateValue } from './syncSchemaInit.js';
 
@@ -1084,6 +1086,245 @@ export async function getClientProfile360(clientId: string, database = db): Prom
   };
 }
 
+export interface BookAndLinkClassInput {
+  groupClassId?: string | null;
+  virtualClassDate?: string | null;
+  title?: string | null;
+  startTime?: string | null;
+  chargedPence?: number | null;
+}
+
+interface CachedVirtualClassRef {
+  id?: string;
+  googleEventId?: string;
+  title?: string;
+  classDate?: string;
+  startTime?: string;
+  durationMinutes?: number;
+  priceGbp?: number;
+}
+
+function getLondonYmdSafe(dateInput: Date | string): string {
+  const d = typeof dateInput === 'string' ? new Date(dateInput) : dateInput;
+  if (Number.isNaN(d.getTime())) return toDateKey(dateInput);
+  return formatInTimeZone(d, 'Europe/London', 'yyyy-MM-dd');
+}
+
+function getDefaultVirtualTitleForDate(dateKey: string): string {
+  const dt = new Date(`${dateKey}T12:00:00Z`);
+  if (!Number.isNaN(dt.getTime())) {
+    const weekday = formatInTimeZone(dt, 'Europe/London', 'EEEE');
+    if (weekday) return `${weekday} - Virtual HIIT`;
+  }
+  return 'Virtual HIIT & Strength';
+}
+
+/**
+ * Resolves or creates a `group_classes` row for a Virtual HIIT & Strength session
+ * on a given date or Google Calendar event ID (`gcal_...`).
+ */
+export async function ensureVirtualHiitGroupClass(
+  opts: {
+    classId?: string | null;
+    dateKey?: string | null;
+    title?: string | null;
+    startTime?: string | null;
+    durationMinutes?: number | null;
+    pricePence?: number | null;
+  },
+  database = db
+): Promise<schema.GroupClass> {
+  const rawClassId = String(opts.classId || '').trim();
+  const cleanGcalId = rawClassId.startsWith('gcal_') ? rawClassId.slice(5) : rawClassId;
+
+  let cachedVirtuals: CachedVirtualClassRef[] = [];
+  try {
+    const rawJson = await getSyncStateValue('gcal_virtual_classes_json', database);
+    if (rawJson) {
+      const parsed = JSON.parse(rawJson);
+      if (Array.isArray(parsed)) cachedVirtuals = parsed;
+    }
+  } catch {
+    cachedVirtuals = [];
+  }
+
+  const allGroupClasses = await database.select().from(schema.groupClasses);
+  if (rawClassId) {
+    const byIdOrGcal = allGroupClasses.find(
+      (gc) =>
+        gc.status !== 'CANCELLED' &&
+        (gc.id === rawClassId || (cleanGcalId && gc.googleEventId === cleanGcalId))
+    );
+    if (byIdOrGcal) return byIdOrGcal;
+  }
+
+  let dateKey = String(opts.dateKey || '').trim();
+  const cachedMatch =
+    cachedVirtuals.find(
+      (vc) =>
+        (rawClassId && vc.id === rawClassId) ||
+        (cleanGcalId && vc.googleEventId === cleanGcalId)
+    ) ||
+    (dateKey ? cachedVirtuals.find((vc) => vc.classDate === dateKey) : undefined);
+
+  if (!dateKey && cachedMatch?.classDate) {
+    dateKey = String(cachedMatch.classDate).trim();
+  }
+  if (!dateKey && rawClassId) {
+    const m = rawClassId.match(/(\d{4}-\d{2}-\d{2})/);
+    if (m) dateKey = m[1];
+  }
+  if (!dateKey || !/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) {
+    throw new Error(`Could not determine Virtual HIIT date for classId "${rawClassId}"`);
+  }
+
+  const byDateVirtual = allGroupClasses.find(
+    (gc) =>
+      gc.status !== 'CANCELLED' &&
+      isVirtualHiitClass(gc.title) &&
+      getLondonYmdSafe(gc.startDatetime) === dateKey
+  );
+  if (byDateVirtual) {
+    if (!byDateVirtual.googleEventId && cachedMatch?.googleEventId) {
+      await database
+        .update(schema.groupClasses)
+        .set({ googleEventId: cachedMatch.googleEventId, updatedAt: new Date().toISOString() })
+        .where(eq(schema.groupClasses.id, byDateVirtual.id))
+        .catch(() => {});
+    }
+    return byDateVirtual;
+  }
+
+  const startTimeRaw = String(opts.startTime || cachedMatch?.startTime || '07:00').trim();
+  const startTime = /^\d{2}:\d{2}$/.test(startTimeRaw) ? startTimeRaw : '07:00';
+  const durationMinutes = Math.max(
+    15,
+    Number(opts.durationMinutes || cachedMatch?.durationMinutes || 30)
+  );
+  const title =
+    String(opts.title || cachedMatch?.title || '').trim() ||
+    getDefaultVirtualTitleForDate(dateKey);
+  const pricePence =
+    Number.isFinite(Number(opts.pricePence)) && Number(opts.pricePence) > 0
+      ? Math.round(Number(opts.pricePence))
+      : Math.round(Number(cachedMatch?.priceGbp ?? 4) * 100);
+
+  const start = fromZonedTime(`${dateKey}T${startTime}:00`, 'Europe/London');
+  const end = new Date(start.getTime() + durationMinutes * 60000);
+  const isoWeekKey = getISOWeekKey(new Date(`${dateKey}T12:00:00Z`));
+  const googleEventId = cachedMatch?.googleEventId
+    ? String(cachedMatch.googleEventId).trim()
+    : cleanGcalId && rawClassId.startsWith('gcal_')
+    ? cleanGcalId
+    : null;
+
+  const [inserted] = await database
+    .insert(schema.groupClasses)
+    .values({
+      title,
+      startDatetime: start.toISOString(),
+      endDatetime: end.toISOString(),
+      isoWeekKey,
+      singleClassPricePence: pricePence,
+      location: 'Virtual / Online',
+      googleEventId,
+      status: start.getTime() < Date.now() ? 'COMPLETED' : 'SCHEDULED',
+    })
+    .returning();
+
+  return inserted;
+}
+
+/**
+ * Books/ensures a client's `class_attendance` row for an existing group class or
+ * a Virtual HIIT date so a Monzo/Cash payment can be linked directly to it.
+ */
+export async function resolveOrCreateBookedClassAttendance(
+  params: {
+    clientId: string;
+    paymentMethod?: string | null;
+    bookAndLinkClass: BookAndLinkClassInput;
+  },
+  database = db
+): Promise<string> {
+  const { bookAndLinkClass } = params;
+  let gc: schema.GroupClass | undefined;
+
+  const groupClassId = String(bookAndLinkClass.groupClassId || '').trim();
+  if (groupClassId) {
+    const [found] = await database
+      .select()
+      .from(schema.groupClasses)
+      .where(eq(schema.groupClasses.id, groupClassId))
+      .limit(1);
+    gc = found;
+  }
+
+  if (!gc) {
+    const dateKey = String(bookAndLinkClass.virtualClassDate || '').trim();
+    if (!dateKey) {
+      throw new Error('Select a class or Virtual HIIT date to assign this payment.');
+    }
+    gc = await ensureVirtualHiitGroupClass(
+      {
+        dateKey,
+        title: bookAndLinkClass.title,
+        startTime: bookAndLinkClass.startTime || '07:00',
+        pricePence:
+          bookAndLinkClass.chargedPence && bookAndLinkClass.chargedPence > 0
+            ? bookAndLinkClass.chargedPence
+            : 400,
+      },
+      database
+    );
+  }
+
+  const [existingAtt] = await database
+    .select()
+    .from(schema.classAttendance)
+    .where(
+      and(
+        eq(schema.classAttendance.classId, gc.id),
+        eq(schema.classAttendance.clientId, params.clientId)
+      )
+    )
+    .limit(1);
+
+  const paymentMode =
+    params.paymentMethod === 'CASH' ? ('SINGLE_CASH' as const) : ('SINGLE_MONZO' as const);
+  const desiredCharge =
+    Number.isFinite(Number(bookAndLinkClass.chargedPence)) &&
+    Number(bookAndLinkClass.chargedPence) > 0
+      ? Math.round(Number(bookAndLinkClass.chargedPence))
+      : gc.singleClassPricePence;
+
+  if (existingAtt) {
+    await database
+      .update(schema.classAttendance)
+      .set({
+        paymentMode,
+        chargedPence: desiredCharge > 0 ? desiredCharge : existingAtt.chargedPence,
+        updatedAt: new Date().toISOString(),
+      })
+      .where(eq(schema.classAttendance.id, existingAtt.id));
+    return existingAtt.id;
+  }
+
+  const isPastClass = new Date(gc.startDatetime).getTime() < Date.now();
+  const [insertedAtt] = await database
+    .insert(schema.classAttendance)
+    .values({
+      classId: gc.id,
+      clientId: params.clientId,
+      attended: isPastClass,
+      paymentMode,
+      chargedPence: desiredCharge,
+    })
+    .returning();
+
+  return insertedAtt.id;
+}
+
 /**
  * Shared helper: links a payment to one or more unpaid class attendance rows (explicitly chosen,
  * appended incrementally from the class register, or auto-matched) and/or annotates linked PT sessions.
@@ -1582,6 +1823,7 @@ export async function allocateClientPaymentAndCredits(
     linkedClassAttendanceId?: string | null;
     linkedClassAttendanceIds?: string[];
     linkedPtSessionIds?: string[];
+    bookAndLinkClass?: BookAndLinkClassInput | null;
     autoWriteOffFeePence?: number;
     feeWriteOffReason?: string;
   },
@@ -1612,9 +1854,34 @@ export async function allocateClientPaymentAndCredits(
     throw new Error('Payment not found for this client');
   }
 
+  let effectiveClassIds = Array.isArray(input.linkedClassAttendanceIds)
+    ? [...input.linkedClassAttendanceIds]
+    : undefined;
+  let effectiveSingleClassId = input.linkedClassAttendanceId;
+
+  if (
+    input.bookAndLinkClass &&
+    (input.bookAndLinkClass.groupClassId || input.bookAndLinkClass.virtualClassDate)
+  ) {
+    const bookedAttendanceId = await resolveOrCreateBookedClassAttendance(
+      {
+        clientId: input.clientId,
+        paymentMethod: existing.method,
+        bookAndLinkClass: input.bookAndLinkClass,
+      },
+      database
+    );
+    effectiveClassIds = Array.from(
+      new Set([...(effectiveClassIds || []), bookedAttendanceId])
+    );
+    if (!effectiveSingleClassId) {
+      effectiveSingleClassId = bookedAttendanceId;
+    }
+  }
+
   const nextCategory =
-    input.linkedClassAttendanceId ||
-    (Array.isArray(input.linkedClassAttendanceIds) && input.linkedClassAttendanceIds.length > 0)
+    effectiveSingleClassId ||
+    (Array.isArray(effectiveClassIds) && effectiveClassIds.length > 0)
       ? 'SINGLE_CLASS'
       : input.allocationCategory || 'PT_CREDIT_OR_SESSION';
   const nowIso = new Date().toISOString();
@@ -1624,8 +1891,8 @@ export async function allocateClientPaymentAndCredits(
       clientId: input.clientId,
       payment: existing,
       allocationCategory: nextCategory,
-      linkedClassAttendanceId: input.linkedClassAttendanceId,
-      linkedClassAttendanceIds: input.linkedClassAttendanceIds,
+      linkedClassAttendanceId: effectiveSingleClassId,
+      linkedClassAttendanceIds: effectiveClassIds,
       linkedPtSessionIds: input.linkedPtSessionIds,
       autoWriteOffFeePence: input.autoWriteOffFeePence,
     },

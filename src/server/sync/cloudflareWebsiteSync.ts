@@ -4,6 +4,7 @@ import { and, desc, eq, gt, gte } from 'drizzle-orm';
 import { formatInTimeZone, fromZonedTime } from 'date-fns-tz';
 import { db, runInDbTransaction } from '../../db/index.js';
 import * as schema from '../../db/schema.js';
+import { ensureVirtualHiitGroupClass } from '../../db/queries.js';
 import {
   getSyncStateValue,
   setSyncStateValue,
@@ -103,8 +104,11 @@ export interface IncomingCloudflareBookingPayload {
   mynyClientId?: string;
   userName?: string;
   userEmail: string;
-  itemType: 'inperson' | 'bundle' | 'class_balance' | 'pt_topup';
+  itemType: 'inperson' | 'bundle' | 'virtual' | 'pass' | 'class_balance' | 'pt_topup';
   classId?: string;
+  classDate?: string;
+  classTitle?: string;
+  classTime?: string;
   targetAttendanceId?: string;
   amountGbp?: number;
   amountPence?: number;
@@ -350,8 +354,12 @@ export async function buildCloudflareClassSnapshot(
       (sum, p) => sum + Math.max(0, p.amountPence),
       0
     );
+    const todayLondonYmd = getLondonYmd(new Date());
     const explicitlyLinkedSingleClassPence = clientAllAttendances.reduce((sum, a) => {
-      if (!a.attended || !a.linkedPaymentId) return sum;
+      if (!a.linkedPaymentId) return sum;
+      const gc = websiteClassMap.get(a.classId);
+      const isUpcoming = Boolean(gc && getLondonYmd(gc.startDatetime) >= todayLondonYmd);
+      if (!a.attended && !isUpcoming) return sum;
       const p = paymentById.get(a.linkedPaymentId);
       if (!p || p.allocationCategory !== 'SINGLE_CLASS') return sum;
       if (classLiveFrom && p.paidAt && toDateKey(p.paidAt) < classLiveFrom) return sum;
@@ -375,7 +383,6 @@ export async function buildCloudflareClassSnapshot(
     const clientAttRows: CloudflareAttendanceSnapshot[] = [];
     let outstandingClassPence = 0;
     let unpaidCount = 0;
-    const todayLondonYmd = getLondonYmd(new Date());
 
     for (const a of sortedWebsiteAttendances) {
       const gc = websiteClassMap.get(a.classId);
@@ -776,13 +783,14 @@ export async function buildCloudflareClassSnapshot(
 
 export async function pushCloudflareClassSnapshot(
   database = db,
-  options: { force?: boolean; fetchFn?: typeof fetch } = {}
+  options: { force?: boolean; fetchFn?: typeof fetch; _isFollowUp?: boolean } = {}
 ): Promise<{
   skipped?: boolean;
   unchanged?: boolean;
   clientsSynced?: number;
   attendancesSynced?: number;
   virtualClassesSynced?: number;
+  pendingVirtualIngested?: number;
   error?: string;
 }> {
   if (!isCloudflareSyncConfigured()) {
@@ -847,6 +855,19 @@ export async function pushCloudflareClassSnapshot(
       return { error: errText };
     }
 
+    const resJson: any = await res.json().catch(() => null);
+    let pendingVirtualIngested = 0;
+    const pendingVirtual = Array.isArray(resJson?.pendingVirtualBookings)
+      ? resJson.pendingVirtualBookings
+      : [];
+    for (const item of pendingVirtual) {
+      if (!item || !item.userEmail) continue;
+      const ingestRes = await receiveCloudflareBooking(item, database).catch(() => null);
+      if (ingestRes?.ok && !ingestRes.duplicate) {
+        pendingVirtualIngested += 1;
+      }
+    }
+
     await Promise.all([
       setSyncStateValue(
         CLOUDFLARE_SYNC_KEYS.LAST_PUSH_AT,
@@ -863,9 +884,18 @@ export async function pushCloudflareClassSnapshot(
       ).catch(() => {}),
     ]);
 
+    if (pendingVirtualIngested > 0 && !options._isFollowUp) {
+      await pushCloudflareClassSnapshot(database, {
+        force: true,
+        fetchFn: options.fetchFn,
+        _isFollowUp: true,
+      }).catch(() => null);
+    }
+
     return {
       clientsSynced: snapshot.clients.length,
       attendancesSynced: snapshot.attendances.length,
+      pendingVirtualIngested,
     };
   } catch (err: any) {
     const message = err?.message || 'Network error pushing to Cloudflare';
@@ -1010,14 +1040,44 @@ async function insertWebsitePaymentIfPaid(
 ): Promise<string | null> {
   if (amountPence <= 0) return null;
 
+  const nowIso = new Date().toISOString();
   const [existingByTx] = await database
     .select()
     .from(schema.payments)
     .where(eq(schema.payments.monzoTransactionId, txKey))
     .limit(1);
-  if (existingByTx) return existingByTx.id;
 
-  const nowIso = new Date().toISOString();
+  if (existingByTx) {
+    const currentNotes = String(existingByTx.notes || '').trim();
+    const mergedNotes = currentNotes.includes(notes)
+      ? currentNotes
+      : currentNotes
+      ? `${notes} · ${currentNotes}`
+      : notes;
+    await database
+      .update(schema.payments)
+      .set({
+        clientId: existingByTx.clientId || clientId,
+        allocationCategory,
+        reconciledAt: existingByTx.reconciledAt || nowIso,
+        notes: mergedNotes,
+        updatedAt: nowIso,
+      })
+      .where(eq(schema.payments.id, existingByTx.id));
+    try {
+      await database
+        .update(schema.bankTransactions)
+        .set({
+          matchStatus: 'MATCHED',
+          matchedClientId: existingByTx.clientId || clientId,
+        })
+        .where(eq(schema.bankTransactions.transactionId, txKey));
+    } catch {
+      // ignore if bank_transactions is unavailable in lightweight tests
+    }
+    return existingByTx.id;
+  }
+
   const [inserted] = await database
     .insert(schema.payments)
     .values({
@@ -1031,6 +1091,18 @@ async function insertWebsitePaymentIfPaid(
       notes,
     })
     .returning();
+
+  try {
+    await database
+      .update(schema.bankTransactions)
+      .set({
+        matchStatus: 'MATCHED',
+        matchedClientId: clientId,
+      })
+      .where(eq(schema.bankTransactions.transactionId, txKey));
+  } catch {
+    // ignore if bank_transactions is unavailable in lightweight tests
+  }
 
   return inserted?.id || null;
 }
@@ -1301,6 +1373,103 @@ export async function receiveCloudflareBooking(
             })
             .where(eq(schema.classAttendance.id, row.id));
         }
+      }
+    } else if (payload.itemType === 'virtual') {
+      const gc = await ensureVirtualHiitGroupClass(
+        {
+          classId: payload.classId,
+          dateKey: payload.classDate,
+          title: payload.classTitle,
+          startTime: payload.classTime,
+          pricePence: amountPence > 0 ? amountPence : 400,
+        },
+        tx as any
+      );
+      const dateKey = getLondonYmd(gc.startDatetime);
+      const paymentId = isCashOnArrival
+        ? null
+        : await insertWebsitePaymentIfPaid(
+            {
+              clientId: client.id,
+              amountPence,
+              allocationCategory: 'SINGLE_CLASS',
+              txKey,
+              notes: `Website Booking (${paymentMethodLabel}) — ${gc.title} ${dateKey}`,
+            },
+            tx as any
+          );
+
+      const [existingAtt] = await tx
+        .select()
+        .from(schema.classAttendance)
+        .where(
+          and(
+            eq(schema.classAttendance.classId, gc.id),
+            eq(schema.classAttendance.clientId, client.id)
+          )
+        )
+        .limit(1);
+
+      if (existingAtt) {
+        if (!isCashOnArrival) {
+          await tx
+            .update(schema.classAttendance)
+            .set({
+              paymentMode: 'SINGLE_MONZO',
+              chargedPence: amountPence > 0 ? amountPence : existingAtt.chargedPence,
+              linkedPaymentId: paymentId || existingAtt.linkedPaymentId,
+              updatedAt: new Date().toISOString(),
+            })
+            .where(eq(schema.classAttendance.id, existingAtt.id));
+        }
+      } else {
+        await tx.insert(schema.classAttendance).values({
+          classId: gc.id,
+          clientId: client.id,
+          attended: new Date(gc.startDatetime).getTime() < Date.now(),
+          paymentMode: isCashOnArrival ? 'SINGLE_CASH' : 'SINGLE_MONZO',
+          chargedPence: amountPence > 0 ? amountPence : gc.singleClassPricePence,
+          linkedPaymentId: paymentId,
+        });
+      }
+    } else if (payload.itemType === 'pass') {
+      const isoWeekKey = getISOWeekKey(new Date());
+      const paymentId = isCashOnArrival
+        ? null
+        : await insertWebsitePaymentIfPaid(
+            {
+              clientId: client.id,
+              amountPence,
+              allocationCategory: 'WEEKLY_CLASS_BUNDLE',
+              txKey,
+              notes: `Website Virtual Weekly Pass (${paymentMethodLabel}) — ${isoWeekKey}`,
+            },
+            tx as any
+          );
+
+      const [existingBundle] = await tx
+        .select()
+        .from(schema.weeklyClassBundles)
+        .where(
+          and(
+            eq(schema.weeklyClassBundles.clientId, client.id),
+            eq(schema.weeklyClassBundles.isoWeekKey, isoWeekKey)
+          )
+        )
+        .limit(1);
+
+      if (!existingBundle) {
+        await tx.insert(schema.weeklyClassBundles).values({
+          clientId: client.id,
+          isoWeekKey,
+          bundlePricePence: amountPence > 0 ? amountPence : 1200,
+          paymentId,
+        });
+      } else if (paymentId && !existingBundle.paymentId) {
+        await tx
+          .update(schema.weeklyClassBundles)
+          .set({ paymentId })
+          .where(eq(schema.weeklyClassBundles.id, existingBundle.id));
       }
     } else if (payload.itemType === 'pt_topup') {
       await insertWebsitePaymentIfPaid(

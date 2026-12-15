@@ -45,6 +45,10 @@ export async function handleActionCentreRoutes(
         : null,
       linkedClassAttendanceIds,
       linkedPtSessionIds,
+      bookAndLinkClass:
+        body?.bookAndLinkClass && typeof body.bookAndLinkClass === 'object'
+          ? body.bookAndLinkClass
+          : null,
       autoWriteOffFeePence: body?.autoWriteOffFeePence
         ? Number(body.autoWriteOffFeePence)
         : undefined,

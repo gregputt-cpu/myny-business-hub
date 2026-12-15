@@ -3,6 +3,8 @@ import { createClient } from '@libsql/client';
 import { drizzle } from 'drizzle-orm/libsql';
 import { eq } from 'drizzle-orm';
 import * as schema from '../db/schema.js';
+import { allocateClientPaymentAndCredits } from '../db/queries.js';
+import { getClientUnpaidCharges } from '../db/financeQueries.js';
 import { ensureLiveSyncSchema } from '../db/syncSchemaInit.js';
 import {
   GCAL_KEYS,
@@ -1176,6 +1178,138 @@ describe('Cloudflare Website Two-Way Sync Engine', () => {
       email: 'jordan.new@example.com',
       serviceType: 'CLASSES_ONLY',
       parqStatus: 'NEEDS_REVIEW',
+    });
+  });
+
+  it('promotes an existing £4 PT_CREDIT Monzo payment to SINGLE_CLASS and links upcoming Virtual HIIT on receiveCloudflareBooking', async () => {
+    const tomorrowYmd = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+
+    await testDb.insert(schema.clients).values({
+      id: 'c-sarah-virt',
+      fullName: 'Sarah Crabb',
+      email: 'sarahjanecrabb@sky.com',
+      serviceType: 'CLASSES_ONLY',
+      isWeybridgeClassAttendee: true,
+    });
+
+    await testDb.insert(schema.payments).values({
+      id: 'pay-sarah-400',
+      clientId: 'c-sarah-virt',
+      amountPence: 400,
+      method: 'MONZO_TRANSFER',
+      allocationCategory: 'PT_CREDIT_OR_SESSION',
+      monzoTransactionId: 'tx_0000BDTvtP1EAkERURqRZC',
+      paidAt: new Date().toISOString(),
+      reconciledAt: new Date().toISOString(),
+      notes: 'Monzo transfer matched to Sarah Crabb',
+    });
+
+    const bookingRes = await receiveCloudflareBooking(
+      {
+        bookingId: 'usr_sarah_gcal_wed',
+        paymentRef: 'MYNY-DNG729',
+        monzoTxId: 'tx_0000BDTvtP1EAkERURqRZC',
+        mynyClientId: 'c-sarah-virt',
+        userName: 'Sarah Crabb',
+        userEmail: 'sarahjanecrabb@sky.com',
+        itemType: 'virtual',
+        classId: 'gcal_67e1e0b0a1n2meadpkbaq6fnvh',
+        classDate: tomorrowYmd,
+        classTitle: 'Wednesday - Virtual HIIT',
+        classTime: '07:00',
+        amountGbp: 4,
+        amountPence: 400,
+        paymentMethod: 'Monzo Direct',
+      },
+      testDb
+    );
+    expect(bookingRes).toMatchObject({
+      ok: true,
+      clientId: 'c-sarah-virt',
+      itemType: 'virtual',
+    });
+
+    const [updatedPayment] = await testDb
+      .select()
+      .from(schema.payments)
+      .where(eq(schema.payments.id, 'pay-sarah-400'))
+      .limit(1);
+    expect(updatedPayment?.allocationCategory).toBe('SINGLE_CLASS');
+
+    const attRows = await testDb
+      .select()
+      .from(schema.classAttendance)
+      .where(eq(schema.classAttendance.clientId, 'c-sarah-virt'));
+    expect(attRows).toHaveLength(1);
+    expect(attRows[0]).toMatchObject({
+      paymentMode: 'SINGLE_MONZO',
+      chargedPence: 400,
+      linkedPaymentId: 'pay-sarah-400',
+      attended: false,
+    });
+
+    const snapshot = await buildCloudflareClassSnapshot(testDb);
+    const sarahSnap = snapshot.clients.find((c) => c.id === 'c-sarah-virt');
+    expect(sarahSnap?.outstandingClassPence).toBe(0);
+    expect(sarahSnap?.classCreditPence).toBe(0);
+    expect(snapshot.attendances).toHaveLength(1);
+    expect(snapshot.attendances[0]).toMatchObject({
+      classDate: tomorrowYmd,
+      paymentStatus: 'booked',
+      paymentLabel: 'Booked & Paid',
+      owedPence: 0,
+    });
+  });
+
+  it('books an upcoming Virtual HIIT date and links an existing £4 payment via allocateClientPaymentAndCredits', async () => {
+    const tomorrowYmd = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+
+    await testDb.insert(schema.clients).values({
+      id: 'c-manual-virt',
+      fullName: 'Manual Virtual Client',
+      email: 'manual@example.com',
+      serviceType: 'CLASSES_ONLY',
+      isWeybridgeClassAttendee: true,
+    });
+
+    await testDb.insert(schema.payments).values({
+      id: 'pay-manual-400',
+      clientId: 'c-manual-virt',
+      amountPence: 400,
+      method: 'MONZO_TRANSFER',
+      allocationCategory: 'PT_CREDIT_OR_SESSION',
+      paidAt: new Date().toISOString(),
+    });
+
+    const charges = await getClientUnpaidCharges('c-manual-virt', testDb, 'pay-manual-400');
+    expect(charges).not.toBeNull();
+    expect(Array.isArray(charges?.upcomingBookableClasses)).toBe(true);
+
+    const alloc = await allocateClientPaymentAndCredits(
+      {
+        clientId: 'c-manual-virt',
+        paymentId: 'pay-manual-400',
+        allocationCategory: 'SINGLE_CLASS',
+        bookAndLinkClass: {
+          virtualClassDate: tomorrowYmd,
+          chargedPence: 400,
+        },
+      },
+      testDb
+    );
+
+    expect(alloc?.allocationCategory).toBe('SINGLE_CLASS');
+    expect(alloc?.linkedClassAttendanceIds).toHaveLength(1);
+
+    const [att] = await testDb
+      .select()
+      .from(schema.classAttendance)
+      .where(eq(schema.classAttendance.clientId, 'c-manual-virt'))
+      .limit(1);
+    expect(att).toMatchObject({
+      paymentMode: 'SINGLE_MONZO',
+      chargedPence: 400,
+      linkedPaymentId: 'pay-manual-400',
     });
   });
 });

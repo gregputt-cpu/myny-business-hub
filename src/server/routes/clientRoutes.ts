@@ -15,6 +15,7 @@ import {
   syncClientCreditAllocationToManus,
   syncReconciledMonzoWithOptionalAttendance,
 } from '../sync/manusOutboundBridge.js';
+import { enqueueBackgroundCloudflarePush } from '../sync/cloudflareWebsiteSync.js';
 import { parseJsonBody, sendJson } from '../utils.js';
 
 export async function handleClientRoutes(
@@ -74,6 +75,10 @@ export async function handleClientRoutes(
             : null,
           linkedClassAttendanceIds,
           linkedPtSessionIds,
+          bookAndLinkClass:
+            body?.bookAndLinkClass && typeof body.bookAndLinkClass === 'object'
+              ? body.bookAndLinkClass
+              : null,
           autoWriteOffFeePence: body?.autoWriteOffFeePence
             ? Number(body.autoWriteOffFeePence)
             : undefined,
@@ -106,6 +111,7 @@ export async function handleClientRoutes(
     }
 
     const profile = await getClientProfile360(clientId);
+    enqueueBackgroundCloudflarePush();
     if (!profile) {
       return sendJson(res, 404, { error: 'Client not found' });
     }
@@ -122,6 +128,7 @@ export async function handleClientRoutes(
   if (clientMatch && method === 'GET') {
     const clientId = clientMatch[1];
     const profile = await getClientProfile360(clientId);
+    enqueueBackgroundCloudflarePush();
     if (!profile) {
       return sendJson(res, 404, { error: 'Client not found' });
     }

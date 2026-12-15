@@ -30,6 +30,12 @@ import { formatPence } from '../../core/ledger';
 import { formatDateUK } from '../../core/dates';
 import { isFacilityContractTransaction } from '../../core/classPricing';
 import {
+  BookAndAssignClassPicker,
+  buildBookAndLinkClassPayload,
+  getDefaultBookableVirtualDateYmd,
+  type BookClassPickerMode,
+} from '../finances/BookAndAssignClassPicker';
+import {
   detectCardFeeShortfall,
   suggestClassAttendanceIdsForAmount,
   suggestPtSessionIdsForAmount,
@@ -311,6 +317,11 @@ export function ActionCentreWorkspace({
   const [feeSplitReason, setFeeSplitReason] = useState<string>(
     'SumUp / card reader processing fee shortfall'
   );
+  const [acBookClassMode, setAcBookClassMode] = useState<BookClassPickerMode>('none');
+  const [acSelectedUpcomingKey, setAcSelectedUpcomingKey] = useState<string>('');
+  const [acCustomVirtualDate, setAcCustomVirtualDate] = useState<string>(
+    getDefaultBookableVirtualDateYmd
+  );
 
   // Unpaid Charges state for bank matching
   const [unpaidCharges, setUnpaidCharges] = useState<ClientUnpaidChargesResult | null>(null);
@@ -497,6 +508,9 @@ export function ActionCentreWorkspace({
     setMatchingItem(item);
     setLinkedClassAttendanceIds([]);
     setLinkedPtSessionIds([]);
+    setAcBookClassMode('none');
+    setAcSelectedUpcomingKey('');
+    setAcCustomVirtualDate(getDefaultBookableVirtualDateYmd());
     setApplyFeeSplit(true);
     setFeeSplitReason('SumUp / card reader processing fee shortfall');
 
@@ -826,17 +840,25 @@ export function ActionCentreWorkspace({
 
     setIsSubmittingMatch(true);
     try {
+      const bookAndLinkClass = buildBookAndLinkClassPayload({
+        mode: acBookClassMode,
+        selectedUpcomingKey: acSelectedUpcomingKey,
+        customVirtualDate: acCustomVirtualDate,
+        upcomingClasses: unpaidCharges?.upcomingBookableClasses,
+        paymentAmountPence: matchingItem.amountPence ?? 0,
+      });
       const res = await fetch('/api/action-centre/match-bank-tx', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           transactionId: matchingItem.entityId,
           clientId: selectedClientId,
-          allocationCategory: selectedCategory,
+          allocationCategory: bookAndLinkClass ? 'SINGLE_CLASS' : selectedCategory,
           linkedClassAttendanceId: linkedClassAttendanceIds[0] || null,
           linkedClassAttendanceIds:
             linkedClassAttendanceIds.length > 0 ? linkedClassAttendanceIds : undefined,
           linkedPtSessionIds: linkedPtSessionIds.length > 0 ? linkedPtSessionIds : undefined,
+          ...(bookAndLinkClass ? { bookAndLinkClass } : {}),
           autoWriteOffFeePence:
             applyFeeSplit && cardFeeShortfall ? cardFeeShortfall.shortfallPence : undefined,
           feeWriteOffReason:
@@ -2240,6 +2262,22 @@ export function ActionCentreWorkspace({
                       </div>
                     )}
                   </div>
+
+                  <BookAndAssignClassPicker
+                    upcomingClasses={unpaidCharges?.upcomingBookableClasses}
+                    mode={acBookClassMode}
+                    selectedUpcomingKey={acSelectedUpcomingKey}
+                    customVirtualDate={acCustomVirtualDate}
+                    onSelectClass={(nextMode, nextKey) => {
+                      setAcBookClassMode(nextMode);
+                      setAcSelectedUpcomingKey(nextKey);
+                      if (nextMode !== 'none') {
+                        setLinkedPtSessionIds([]);
+                        setSelectedCategory('SINGLE_CLASS');
+                      }
+                    }}
+                    onCustomDateChange={setAcCustomVirtualDate}
+                  />
 
                   {/* SumUp / Card-Reader Processing Fee Shortfall Auto-Split */}
                   {cardFeeShortfall && (

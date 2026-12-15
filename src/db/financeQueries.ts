@@ -16,7 +16,13 @@ import {
   recordWriteOffAdjustment,
 } from './queries.js';
 import { combineBankDateAndTime, toDateKey } from '../core/dates.js';
-import { isFacilityContractTransaction } from '../core/classPricing.js';
+import {
+  isFacilityContractTransaction,
+  isParkinsonsClass,
+  isStaySteadyOrFallPreventionClass,
+  isVirtualHiitClass,
+} from '../core/classPricing.js';
+import { formatInTimeZone, fromZonedTime } from 'date-fns-tz';
 import {
   matchPayeeAndSuggestAllocation,
   normalizePayeeName,
@@ -1069,6 +1075,19 @@ export interface ClientUnpaidClassCharge {
   chargedPence: number;
   paymentMode: string;
   alreadyLinkedToPayment?: boolean;
+  isUpcoming?: boolean;
+}
+
+export interface BookableClassOption {
+  groupClassId?: string | null;
+  virtualClassId?: string | null;
+  title: string;
+  startDatetime: string;
+  classDate: string;
+  startTime: string;
+  defaultPricePence: number;
+  isVirtual: boolean;
+  alreadyBooked: boolean;
 }
 
 export type SelectablePtSessionKind =
@@ -1093,6 +1112,7 @@ export interface ClientUnpaidChargesResult {
   runningBalancePence: number;
   unpaidClasses: ClientUnpaidClassCharge[];
   unpaidPtSessions: ClientUnpaidPtCharge[];
+  upcomingBookableClasses: BookableClassOption[];
   totalUnpaidPence: number;
   recommendedCategory: 'SINGLE_CLASS' | 'PT_CREDIT_OR_SESSION';
 }
@@ -1118,7 +1138,7 @@ export async function getClientUnpaidCharges(
 
   const unpaidClasses: ClientUnpaidClassCharge[] = profile.pastClasses
     .filter(({ attendance, groupClass }) => {
-      if (!attendance.attended) return false;
+      if (groupClass.status === 'CANCELLED') return false;
       if (
         attendance.paymentMode !== 'ACCOUNT_CREDIT' &&
         attendance.paymentMode !== 'SINGLE_MONZO'
@@ -1127,6 +1147,10 @@ export async function getClientUnpaidCharges(
       }
       if (attendance.linkedPaymentId && attendance.linkedPaymentId !== targetPaymentId) {
         return false;
+      }
+      if (!attendance.attended) {
+        const isUpcomingPrebooked = new Date(groupClass.startDatetime).getTime() >= Date.now() - 86_400_000;
+        if (!isUpcomingPrebooked) return false;
       }
       if (classLiveFrom && toDateKey(groupClass.startDatetime) < classLiveFrom) return false;
       return true;
@@ -1141,8 +1165,94 @@ export async function getClientUnpaidCharges(
       alreadyLinkedToPayment: Boolean(
         targetPaymentId && attendance.linkedPaymentId === targetPaymentId
       ),
+      isUpcoming: !attendance.attended,
     }))
     .sort((a, b) => new Date(a.startDatetime).getTime() - new Date(b.startDatetime).getTime());
+
+  // Build upcoming bookable group & Virtual HIIT classes (next 21 days) for manual payment-to-class assignment
+  const upcomingBookableClasses: BookableClassOption[] = [];
+  try {
+    const todayYmd = formatInTimeZone(new Date(), 'Europe/London', 'yyyy-MM-dd');
+    const cutoffPastMs = Date.now() - 24 * 60 * 60 * 1000;
+    const cutoffFutureMs = Date.now() + 21 * 24 * 60 * 60 * 1000;
+
+    const bookedClassIdSet = new Set(profile.pastClasses.map((p) => p.groupClass.id));
+    const bookedVirtualDates = new Set(
+      profile.pastClasses
+        .filter((p) => isVirtualHiitClass(p.groupClass.title) && p.attendance.linkedPaymentId)
+        .map((p) => formatInTimeZone(new Date(p.groupClass.startDatetime), 'Europe/London', 'yyyy-MM-dd'))
+    );
+
+    const allGcRows = await database
+      .select()
+      .from(schema.groupClasses)
+      .where(ne(schema.groupClasses.status, 'CANCELLED'));
+
+    const virtualDatesPresent = new Set<string>();
+    for (const gc of allGcRows) {
+      if (
+        isStaySteadyOrFallPreventionClass(gc.title) ||
+        isParkinsonsClass(gc.title)
+      ) {
+        continue;
+      }
+      const startMs = new Date(gc.startDatetime).getTime();
+      if (Number.isNaN(startMs) || startMs < cutoffPastMs || startMs > cutoffFutureMs) {
+        continue;
+      }
+      const classDate = formatInTimeZone(new Date(startMs), 'Europe/London', 'yyyy-MM-dd');
+      const startTime = formatInTimeZone(new Date(startMs), 'Europe/London', 'HH:mm');
+      const isVirtual = isVirtualHiitClass(gc.title);
+      if (isVirtual) virtualDatesPresent.add(classDate);
+      upcomingBookableClasses.push({
+        groupClassId: gc.id,
+        virtualClassId: null,
+        title: gc.title,
+        startDatetime: gc.startDatetime,
+        classDate,
+        startTime,
+        defaultPricePence: gc.singleClassPricePence,
+        isVirtual,
+        alreadyBooked: bookedClassIdSet.has(gc.id),
+      });
+    }
+
+    const rawGcalVirtuals = await getSyncStateValue('gcal_virtual_classes_json', database).catch(
+      () => null
+    );
+    if (rawGcalVirtuals) {
+      const parsed = JSON.parse(rawGcalVirtuals);
+      if (Array.isArray(parsed)) {
+        for (const vc of parsed) {
+          const classDate = String(vc?.classDate || '').trim();
+          if (!classDate || classDate < todayYmd || virtualDatesPresent.has(classDate)) continue;
+          const startTimeRaw = String(vc?.startTime || '07:00').trim();
+          const startTime = /^\d{2}:\d{2}$/.test(startTimeRaw) ? startTimeRaw : '07:00';
+          const startIso = fromZonedTime(`${classDate}T${startTime}:00`, 'Europe/London').toISOString();
+          const startMs = new Date(startIso).getTime();
+          if (startMs > cutoffFutureMs) continue;
+          virtualDatesPresent.add(classDate);
+          upcomingBookableClasses.push({
+            groupClassId: null,
+            virtualClassId: vc?.id ? String(vc.id) : null,
+            title: String(vc?.title || 'Virtual HIIT & Strength'),
+            startDatetime: startIso,
+            classDate,
+            startTime,
+            defaultPricePence: Math.round(Number(vc?.priceGbp ?? 4) * 100),
+            isVirtual: true,
+            alreadyBooked: bookedVirtualDates.has(classDate),
+          });
+        }
+      }
+    }
+
+    upcomingBookableClasses.sort(
+      (a, b) => new Date(a.startDatetime).getTime() - new Date(b.startDatetime).getTime()
+    );
+  } catch {
+    // Graceful fallback if sync_state is unavailable in minimal unit tests
+  }
 
   // Deduplicate all client PT sessions across past + upcoming
   const ptSessionById = new Map<string, schema.PtSession>();
@@ -1298,7 +1408,7 @@ export async function getClientUnpaidCharges(
   // Future scheduled sessions & classes/PT sessions already linked to targetPaymentId do not represent current unpaid debt
   const totalUnpaidPence =
     unpaidClasses
-      .filter((c) => !c.alreadyLinkedToPayment)
+      .filter((c) => !c.alreadyLinkedToPayment && !c.isUpcoming)
       .reduce((s, c) => s + c.chargedPence, 0) +
     completedOrRmrUnpaid
       .filter((s2) => !s2.alreadyLinkedToPayment)
@@ -1316,6 +1426,7 @@ export async function getClientUnpaidCharges(
     runningBalancePence: profile.ledger.runningBalancePence,
     unpaidClasses,
     unpaidPtSessions,
+    upcomingBookableClasses,
     totalUnpaidPence,
     recommendedCategory,
   };

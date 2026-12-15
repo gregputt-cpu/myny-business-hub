@@ -7,6 +7,8 @@ import {
   getBulkClientLedgersMap,
   applyDirectChargeLinksForPayment,
   recordWriteOffAdjustment,
+  resolveOrCreateBookedClassAttendance,
+  type BookAndLinkClassInput,
 } from './queries.js';
 import {
   buildMatcherClientsWithHistoricalAliases,
@@ -1070,6 +1072,7 @@ export async function reconcileBankTransactionToClient(
     linkedClassAttendanceId?: string | null;
     linkedClassAttendanceIds?: string[] | null;
     linkedPtSessionIds?: string[] | null;
+    bookAndLinkClass?: BookAndLinkClassInput | null;
     autoWriteOffFeePence?: number;
     feeWriteOffReason?: string;
   },
@@ -1105,9 +1108,34 @@ export async function reconcileBankTransactionToClient(
   const rawTx = tx[0];
   const targetClient = client[0];
   const nowIso = new Date().toISOString();
+  let effectiveClassIds = Array.isArray(input.linkedClassAttendanceIds)
+    ? [...input.linkedClassAttendanceIds]
+    : undefined;
+  let effectiveSingleClassId = input.linkedClassAttendanceId ?? null;
+
+  if (
+    input.bookAndLinkClass &&
+    (input.bookAndLinkClass.groupClassId || input.bookAndLinkClass.virtualClassDate)
+  ) {
+    const bookedAttendanceId = await resolveOrCreateBookedClassAttendance(
+      {
+        clientId: input.clientId,
+        paymentMethod: 'MONZO_TRANSFER',
+        bookAndLinkClass: input.bookAndLinkClass,
+      },
+      database
+    );
+    effectiveClassIds = Array.from(
+      new Set([...(effectiveClassIds || []), bookedAttendanceId])
+    );
+    if (!effectiveSingleClassId) {
+      effectiveSingleClassId = bookedAttendanceId;
+    }
+  }
+
   const hasAnyClassSelection =
-    Boolean(input.linkedClassAttendanceId) ||
-    (Array.isArray(input.linkedClassAttendanceIds) && input.linkedClassAttendanceIds.length > 0);
+    Boolean(effectiveSingleClassId) ||
+    (Array.isArray(effectiveClassIds) && effectiveClassIds.length > 0);
   const effectiveCategory = hasAnyClassSelection
     ? 'SINGLE_CLASS'
     : input.allocationCategory || 'PT_CREDIT_OR_SESSION';
@@ -1167,8 +1195,8 @@ export async function reconcileBankTransactionToClient(
       clientId: input.clientId,
       payment: paymentRow,
       allocationCategory: effectiveCategory,
-      linkedClassAttendanceId: input.linkedClassAttendanceId,
-      linkedClassAttendanceIds: input.linkedClassAttendanceIds,
+      linkedClassAttendanceId: effectiveSingleClassId,
+      linkedClassAttendanceIds: effectiveClassIds,
       linkedPtSessionIds: input.linkedPtSessionIds,
       autoWriteOffFeePence: input.autoWriteOffFeePence,
     },
