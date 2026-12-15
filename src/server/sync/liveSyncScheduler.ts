@@ -32,6 +32,8 @@ export function ensureBackgroundSyncStarted(): void {
   if (started || process.env.VITEST) return;
   started = true;
 
+  let isFirstBootTick = true;
+
   const scheduleNext = (delayMs: number) => {
     timer = setTimeout(runTick, delayMs);
     if (typeof timer.unref === 'function') {
@@ -90,7 +92,8 @@ export function ensureBackgroundSyncStarted(): void {
         }
       }
       if (isCloudflareSyncConfigured()) {
-        await pushCloudflareClassSnapshot().catch(() => {});
+        await pushCloudflareClassSnapshot(undefined, { force: isFirstBootTick }).catch(() => {});
+        isFirstBootTick = false;
         const matchRes = await pushRecentMonzoTransactionsToCloudflare().catch(() => null);
         if (matchRes && matchRes.matchedCount > 0) {
           console.log(
