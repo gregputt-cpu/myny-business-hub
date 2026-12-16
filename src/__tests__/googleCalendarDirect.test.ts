@@ -29,6 +29,8 @@ import {
   pushPtSessionDeletedToGoogleCalendar,
   pushRecurringRuleUpdatedToGoogleCalendar,
   saveGoogleCalendarConfig,
+  syncGoogleCalendarVirtualClasses,
+  getCachedGoogleInPersonClasses,
 } from '../server/sync/googleCalendarDirect.js';
 import { handleApiRequest } from '../server/apiHandler.js';
 
@@ -1410,5 +1412,88 @@ describe('Direct Google Calendar API v3 Integration', () => {
     );
     expect(deleteUrls).toHaveLength(1);
     expect(deleteUrls[0]).toContain('live_gcal_series_2');
+  });
+
+  it('syncs Weybridge in-person classes and Stay Steady from the Classes calendar and drops deleted dates', async () => {
+    await setSyncStateValue(GCAL_KEYS.ACCESS_TOKEN, 'valid-tok', testDb as any);
+    await setSyncStateValue(
+      GCAL_KEYS.TOKEN_EXPIRES_AT,
+      String(Date.now() + 3600_000),
+      testDb as any
+    );
+    await setSyncStateValue(GCAL_KEYS.CLASSES_CALENDAR_ID, 'classes-cal-id', testDb as any);
+
+    const mockFetch: typeof fetch = async () =>
+      makeJsonResponse({
+        items: [
+          {
+            id: 'evt_vh_1',
+            status: 'confirmed',
+            summary: 'Monday - Virtual HIIT',
+            start: { dateTime: '2026-12-21T07:00:00Z' },
+            end: { dateTime: '2026-12-21T07:30:00Z' },
+          },
+          {
+            id: 'evt_mf_1',
+            status: 'confirmed',
+            summary: 'Metafit - Tuesday',
+            start: { dateTime: '2026-12-22T07:30:00Z' },
+            end: { dateTime: '2026-12-22T08:15:00Z' },
+          },
+          {
+            id: 'evt_ss_1',
+            status: 'confirmed',
+            summary: 'Stay Steady',
+            start: { dateTime: '2026-12-22T12:00:00Z' },
+            end: { dateTime: '2026-12-22T13:00:00Z' },
+          },
+          {
+            id: 'evt_pk_1',
+            status: 'confirmed',
+            summary: "Parkinson's class",
+            start: { dateTime: '2026-12-24T15:00:00Z' },
+            end: { dateTime: '2026-12-24T16:00:00Z' },
+          },
+          {
+            id: 'evt_bc_cancelled',
+            status: 'cancelled',
+            summary: 'Churchfield Park Bootcamp, Weybridge',
+            start: { dateTime: '2026-12-26T09:00:00Z' },
+            end: { dateTime: '2026-12-26T09:45:00Z' },
+          },
+          {
+            id: 'evt_mp_1',
+            status: 'confirmed',
+            summary: 'MetaPWR - Thursday',
+            start: { dateTime: '2026-12-31T07:30:00Z' },
+            end: { dateTime: '2026-12-31T08:15:00Z' },
+          },
+          {
+            id: 'evt_bc_2',
+            status: 'confirmed',
+            summary: 'Churchfield Park Bootcamp, Weybridge',
+            start: { dateTime: '2027-01-02T09:00:00Z' },
+            end: { dateTime: '2027-01-02T09:45:00Z' },
+          },
+        ],
+      });
+
+    const virtuals = await syncGoogleCalendarVirtualClasses({
+      database: testDb as any,
+      fetchFn: mockFetch,
+      nowMs: Date.parse('2026-12-16T17:00:00.000Z'),
+    });
+    expect(virtuals).toHaveLength(1);
+
+    const cached = await getCachedGoogleInPersonClasses(testDb as any);
+    expect(cached.syncedAt).toBeGreaterThan(0);
+    expect(cached.classes.map((c) => c.id)).toEqual([
+      'inperson-metafit-2026-12-22',
+      'staysteady-2026-12-22-1200',
+      'inperson-metapwr-2026-12-31',
+      'inperson-bootcamp-2027-01-02',
+    ]);
+    expect(cached.classes.find((c) => c.classDate === '2026-12-26')).toBeUndefined();
+    expect(cached.classes.find((c) => c.title.toLowerCase().includes('parkinson'))).toBeUndefined();
   });
 });

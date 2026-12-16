@@ -28,9 +28,11 @@ import {
 } from '../../core/dates.js';
 import { calculateClientLedger } from '../../core/ledger.js';
 import {
+  getCachedGoogleInPersonClasses,
   getCachedGoogleVirtualClasses,
   isDirectGoogleCalendarConnected,
   syncGoogleCalendarVirtualClasses,
+  type SyncedGoogleInPersonClass,
   type SyncedGoogleVirtualClass,
 } from './googleCalendarDirect.js';
 
@@ -105,6 +107,8 @@ export interface CloudflareClassSnapshotPayload {
   clients: CloudflareClientSnapshot[];
   attendances: CloudflareAttendanceSnapshot[];
   virtualClasses: SyncedGoogleVirtualClass[];
+  inPersonClasses: SyncedGoogleInPersonClass[];
+  inPersonCalendarSyncedAt: number;
 }
 
 export interface IncomingCloudflareBookingPayload {
@@ -775,13 +779,18 @@ export async function buildCloudflareClassSnapshot(
     attendancesOut.push(...clientAttRows);
   }
 
-  const virtualClasses = await getCachedGoogleVirtualClasses(database);
+  const [virtualClasses, inPersonCalendar] = await Promise.all([
+    getCachedGoogleVirtualClasses(database),
+    getCachedGoogleInPersonClasses(database),
+  ]);
 
   return {
     syncedAt: Date.now(),
     clients: clientsOut,
     attendances: attendancesOut,
     virtualClasses,
+    inPersonClasses: inPersonCalendar.classes,
+    inPersonCalendarSyncedAt: inPersonCalendar.syncedAt,
   };
 }
 
@@ -817,6 +826,8 @@ export async function pushCloudflareClassSnapshot(
         clients: snapshot.clients,
         attendances: snapshot.attendances,
         virtualClasses: snapshot.virtualClasses,
+        inPersonClasses: snapshot.inPersonClasses,
+        inPersonCalendarSyncedAt: snapshot.inPersonCalendarSyncedAt > 0 ? 1 : 0,
       })
     )
     .digest('hex');

@@ -14,7 +14,13 @@ import {
   autoCompletePastScheduledPtSessions,
   resolveRestoredPtSessionRate,
 } from '../../db/scheduleQueries.js';
-import { formatVirtualZoomLocation, isVirtualHiitClass } from '../../core/classPricing.js';
+import {
+  formatVirtualZoomLocation,
+  isBootcampClass,
+  isParkinsonsClass,
+  isStaySteadyOrFallPreventionClass,
+  isVirtualHiitClass,
+} from '../../core/classPricing.js';
 import { SYNC_KEYS } from './manusClient.js';
 import {
   dismissCalendarCancellationNotices,
@@ -38,6 +44,7 @@ export const GCAL_KEYS = {
   GRANTED_SCOPES: 'gcal_granted_scopes',
   CLASSES_CALENDAR_ID: 'gcal_classes_calendar_id',
   VIRTUAL_CLASSES_JSON: 'gcal_virtual_classes_json',
+  INPERSON_CLASSES_JSON: 'gcal_inperson_classes_json',
 } as const;
 
 const GOOGLE_AUTH_ENDPOINT = 'https://accounts.google.com/o/oauth2/v2/auth';
@@ -1459,6 +1466,100 @@ export interface SyncedGoogleVirtualClass {
   zoomPasscode: string;
 }
 
+export interface SyncedGoogleInPersonClass {
+  id: string;
+  googleEventId: string;
+  slot: 'metafit' | 'metapwr' | 'bootcamp' | 'staySteady';
+  title: string;
+  classDate: string;
+  startTime: string;
+  durationMinutes: number;
+  priceGbp: number;
+  location: string;
+}
+
+export interface CachedGoogleInPersonCalendar {
+  syncedAt: number;
+  classes: SyncedGoogleInPersonClass[];
+}
+
+export function classifyGoogleInPersonClassEvent(summary: string): {
+  slot: SyncedGoogleInPersonClass['slot'];
+  title: string;
+  priceGbp: number;
+  location: string;
+} | null {
+  const s = String(summary || '').trim();
+  if (!s) return null;
+  if (isVirtualHiitClass(s) || isParkinsonsClass(s)) return null;
+  const lower = s.toLowerCase();
+  if (lower.includes('metafit')) {
+    return {
+      slot: 'metafit',
+      title: 'Metafit',
+      priceGbp: 8,
+      location: 'Churchfields Recreation Ground, Weybridge',
+    };
+  }
+  if (lower.includes('metapwr') || lower.includes('meta pwr')) {
+    return {
+      slot: 'metapwr',
+      title: 'MetaPWR',
+      priceGbp: 8,
+      location: 'Churchfields Recreation Ground, Weybridge',
+    };
+  }
+  if (isBootcampClass(s)) {
+    return {
+      slot: 'bootcamp',
+      title: 'Outdoor Bootcamp',
+      priceGbp: 8,
+      location: 'Churchfields Recreation Ground, Weybridge',
+    };
+  }
+  if (isStaySteadyOrFallPreventionClass(s)) {
+    return {
+      slot: 'staySteady',
+      title: 'Stay Steady',
+      priceGbp: 6,
+      location: 'St Marks Church, Woking',
+    };
+  }
+  return null;
+}
+
+export async function getCachedGoogleInPersonClasses(
+  database: typeof db = db
+): Promise<CachedGoogleInPersonCalendar> {
+  try {
+    const raw = await getSyncStateValue(GCAL_KEYS.INPERSON_CLASSES_JSON, database);
+    if (!raw) return { syncedAt: 0, classes: [] };
+    const parsed = JSON.parse(raw);
+    const list = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray(parsed?.classes)
+      ? parsed.classes
+      : [];
+    const syncedAt = Array.isArray(parsed) ? Date.now() : Number(parsed?.syncedAt || 0);
+    const cutoffDate = formatInTimeZone(
+      new Date(Date.now() - 8 * 86400000),
+      'Europe/London',
+      'yyyy-MM-dd'
+    );
+    const classes = list
+      .filter(
+        (c: any): c is SyncedGoogleInPersonClass =>
+          Boolean(c?.id && c?.slot && c?.classDate && c.classDate >= cutoffDate)
+      )
+      .sort((a: SyncedGoogleInPersonClass, b: SyncedGoogleInPersonClass) =>
+        `${a.classDate} ${a.startTime}`.localeCompare(`${b.classDate} ${b.startTime}`)
+      );
+    return { syncedAt, classes };
+  } catch {
+    return { syncedAt: 0, classes: [] };
+  }
+}
+
 export async function getCachedGoogleVirtualClasses(
   database: typeof db = db
 ): Promise<SyncedGoogleVirtualClass[]> {
@@ -1562,7 +1663,7 @@ export async function syncGoogleCalendarVirtualClasses(options?: {
     );
   }
 
-  const timeMin = new Date(nowMs - 2 * 3600000).toISOString();
+  const timeMin = new Date(nowMs - 7 * 86400000).toISOString();
   const timeMax = new Date(nowMs + 90 * 86400000).toISOString();
   const events: any[] = [];
   let pageToken: string | undefined;
@@ -1595,47 +1696,87 @@ export async function syncGoogleCalendarVirtualClasses(options?: {
     pageToken = data?.nextPageToken;
   } while (pageToken);
 
+  const virtualCutoffMs = nowMs - 2 * 3600000;
   const virtualClasses: SyncedGoogleVirtualClass[] = [];
+  const inPersonById = new Map<string, SyncedGoogleInPersonClass>();
   for (const ev of events) {
     if (!ev || ev.status === 'cancelled' || !ev.start?.dateTime) continue;
     const summary = String(ev.summary || '').trim();
-    if (!isVirtualHiitClass(summary)) continue;
-
     const startDate = new Date(ev.start.dateTime);
     if (Number.isNaN(startDate.getTime())) continue;
     const endDate = ev.end?.dateTime ? new Date(ev.end.dateTime) : null;
-    const durationMinutes =
-      endDate && !Number.isNaN(endDate.getTime()) && endDate.getTime() > startDate.getTime()
-        ? Math.max(15, Math.round((endDate.getTime() - startDate.getTime()) / 60000))
-        : 30;
-
-    const { zoomMeetingId, zoomJoinUrl, zoomPasscode } = extractZoomFromGoogleEvent(ev);
     const googleEventId = String(ev.id || '').trim();
     if (!googleEventId) continue;
 
-    virtualClasses.push({
-      id: `gcal_${googleEventId}`,
-      googleEventId,
-      title: summary,
-      classDate: formatInTimeZone(startDate, 'Europe/London', 'yyyy-MM-dd'),
-      startTime: formatInTimeZone(startDate, 'Europe/London', 'HH:mm'),
-      durationMinutes,
-      priceGbp: 4,
-      capacity: 25,
-      timezone: 'Europe/London',
-      zoomMeetingId,
-      zoomJoinUrl,
-      zoomPasscode,
-    });
+    if (isVirtualHiitClass(summary)) {
+      if (startDate.getTime() < virtualCutoffMs) continue;
+      const durationMinutes =
+        endDate && !Number.isNaN(endDate.getTime()) && endDate.getTime() > startDate.getTime()
+          ? Math.max(15, Math.round((endDate.getTime() - startDate.getTime()) / 60000))
+          : 30;
+      const { zoomMeetingId, zoomJoinUrl, zoomPasscode } = extractZoomFromGoogleEvent(ev);
+      virtualClasses.push({
+        id: `gcal_${googleEventId}`,
+        googleEventId,
+        title: summary,
+        classDate: formatInTimeZone(startDate, 'Europe/London', 'yyyy-MM-dd'),
+        startTime: formatInTimeZone(startDate, 'Europe/London', 'HH:mm'),
+        durationMinutes,
+        priceGbp: 4,
+        capacity: 25,
+        timezone: 'Europe/London',
+        zoomMeetingId,
+        zoomJoinUrl,
+        zoomPasscode,
+      });
+      continue;
+    }
+
+    const inPersonInfo = classifyGoogleInPersonClassEvent(summary);
+    if (inPersonInfo) {
+      const classDate = formatInTimeZone(startDate, 'Europe/London', 'yyyy-MM-dd');
+      const startTime = formatInTimeZone(startDate, 'Europe/London', 'HH:mm');
+      const durationMinutes =
+        endDate && !Number.isNaN(endDate.getTime()) && endDate.getTime() > startDate.getTime()
+          ? Math.max(20, Math.round((endDate.getTime() - startDate.getTime()) / 60000))
+          : 45;
+      const id =
+        inPersonInfo.slot === 'staySteady'
+          ? `staysteady-${classDate}-${startTime.replace(':', '')}`
+          : `inperson-${inPersonInfo.slot}-${classDate}`;
+      if (!inPersonById.has(id)) {
+        inPersonById.set(id, {
+          id,
+          googleEventId,
+          slot: inPersonInfo.slot,
+          title: inPersonInfo.title,
+          classDate,
+          startTime,
+          durationMinutes,
+          priceGbp: inPersonInfo.priceGbp,
+          location: inPersonInfo.location,
+        });
+      }
+    }
   }
 
   virtualClasses.sort((a, b) =>
     `${a.classDate} ${a.startTime}`.localeCompare(`${b.classDate} ${b.startTime}`)
   );
 
+  const inPersonClasses = Array.from(inPersonById.values()).sort((a, b) =>
+    `${a.classDate} ${a.startTime}`.localeCompare(`${b.classDate} ${b.startTime}`)
+  );
+
   await setSyncStateValue(
     GCAL_KEYS.VIRTUAL_CLASSES_JSON,
     JSON.stringify(virtualClasses),
+    database
+  ).catch(() => {});
+
+  await setSyncStateValue(
+    GCAL_KEYS.INPERSON_CLASSES_JSON,
+    JSON.stringify({ syncedAt: nowMs, classes: inPersonClasses }),
     database
   ).catch(() => {});
 

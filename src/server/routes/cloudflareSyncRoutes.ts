@@ -16,6 +16,7 @@ import {
   syncMonzoFromGoogleSheet,
 } from '../sync/monzoSheetDirect.js';
 import {
+  getCachedGoogleInPersonClasses,
   getCachedGoogleVirtualClasses,
   isDirectGoogleCalendarConnected,
   syncGoogleCalendarVirtualClasses,
@@ -201,7 +202,13 @@ export async function handleCloudflareSyncRoutes(
     if ((refresh || classes.length === 0) && (await isDirectGoogleCalendarConnected().catch(() => false))) {
       classes = await syncGoogleCalendarVirtualClasses().catch(() => classes);
     }
-    return sendJson(res, 200, { ok: true, classes });
+    const inPersonCalendar = await getCachedGoogleInPersonClasses();
+    return sendJson(res, 200, {
+      ok: true,
+      classes,
+      inPersonClasses: inPersonCalendar.classes,
+      inPersonCalendarSyncedAt: inPersonCalendar.syncedAt,
+    });
   }
 
   return false;
