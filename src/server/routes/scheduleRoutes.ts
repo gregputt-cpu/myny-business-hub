@@ -35,11 +35,13 @@ import {
 } from '../sync/manusOutboundBridge.js';
 import { enqueueBackgroundCloudflarePush } from '../sync/cloudflareWebsiteSync.js';
 import {
+  isDirectGoogleCalendarConnected,
   pushPtSessionCreatedToGoogleCalendar,
   pushPtSessionDeletedToGoogleCalendar,
   pushPtSessionUpdatedToGoogleCalendar,
   pushRecurringRuleCreatedToGoogleCalendar,
   pushRecurringRuleUpdatedToGoogleCalendar,
+  syncGoogleCalendarDirect,
 } from '../sync/googleCalendarDirect.js';
 import { parseJsonBody, sendJson } from '../utils.js';
 
@@ -85,6 +87,13 @@ export async function handleScheduleRoutes(
     const updated = await updateRecurringPtRule(ruleId, body);
     if (updated) {
       await pushRecurringRuleUpdatedToGoogleCalendar(ruleId, false).catch(() => {});
+      if (await isDirectGoogleCalendarConnected().catch(() => false)) {
+        await syncGoogleCalendarDirect({ force: true }).catch(() => {});
+      } else if (updated.active) {
+        const start = new Date().toISOString().slice(0, 10);
+        const end = new Date(Date.now() + 28 * 86400000).toISOString().slice(0, 10);
+        await syncRecurringSessionsForWindow(start, end).catch(() => {});
+      }
       await syncRecurringRuleUpdatedToManus(ruleId, false).catch(() => {});
     }
     return sendJson(res, 200, updated);

@@ -27,6 +27,7 @@ import {
   pushPtSessionCreatedToGoogleCalendar,
   pushPtSessionUpdatedToGoogleCalendar,
   pushPtSessionDeletedToGoogleCalendar,
+  pushRecurringRuleUpdatedToGoogleCalendar,
   saveGoogleCalendarConfig,
 } from '../server/sync/googleCalendarDirect.js';
 import { handleApiRequest } from '../server/apiHandler.js';
@@ -1341,5 +1342,73 @@ describe('Direct Google Calendar API v3 Integration', () => {
     expect(byGid['direct50series_20261221T143000Z'].status).toBe('SCHEDULED');
     expect(byGid['rmr60series_20261228T143000Z'].chargedRatePence).toBe(6000);
     expect(byGid['rmr60series_20261228T143000Z'].medicalPartner).toBe('RMR');
+  });
+
+  it('skips Google Calendar deletion for inactive historical recurring rules and deletes active ones', async () => {
+    await setSyncStateValue(GCAL_KEYS.ACCESS_TOKEN, 'valid-tok', testDb as any);
+    await setSyncStateValue(
+      GCAL_KEYS.TOKEN_EXPIRES_AT,
+      String(Date.now() + 3600_000),
+      testDb as any
+    );
+
+    const clientId = 'client_rule_delete_guard';
+    await testDb.insert(schema.clients).values({
+      id: clientId,
+      fullName: 'Jo Guard Test',
+      ptRatePence: 8000,
+    });
+
+    await testDb.insert(schema.recurringPtRules).values([
+      {
+        id: 'rule_inactive_hist',
+        clientId,
+        frequency: 'WEEKLY',
+        daysOfWeek: [3],
+        startTime: '13:30',
+        durationMinutes: 60,
+        anchorDate: '2026-07-01',
+        googleRecurringEventId: 'hist_gcal_series_1',
+        active: false,
+      },
+      {
+        id: 'rule_active_live',
+        clientId,
+        frequency: 'WEEKLY',
+        daysOfWeek: [3],
+        startTime: '13:00',
+        durationMinutes: 60,
+        anchorDate: '2026-10-28',
+        googleRecurringEventId: 'live_gcal_series_2',
+        active: true,
+      },
+    ]);
+
+    const deleteUrls: string[] = [];
+    const mockFetch = (async (url: string | URL, init?: RequestInit) => {
+      const urlStr = String(url);
+      if (init?.method === 'DELETE') {
+        deleteUrls.push(urlStr);
+        return new Response(null, { status: 204 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as typeof fetch;
+
+    await pushRecurringRuleUpdatedToGoogleCalendar(
+      'rule_inactive_hist',
+      true,
+      testDb as any,
+      mockFetch
+    );
+    expect(deleteUrls).toHaveLength(0);
+
+    await pushRecurringRuleUpdatedToGoogleCalendar(
+      'rule_active_live',
+      true,
+      testDb as any,
+      mockFetch
+    );
+    expect(deleteUrls).toHaveLength(1);
+    expect(deleteUrls[0]).toContain('live_gcal_series_2');
   });
 });

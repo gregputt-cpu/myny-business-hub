@@ -2008,6 +2008,10 @@ export async function pushRecurringRuleUpdatedToGoogleCalendar(
     .limit(1);
   if (!rule) return;
 
+  if (deleted && !rule.active) {
+    return;
+  }
+
   if (deleted || !rule.active) {
     if (rule.googleRecurringEventId) {
       await pushPtSessionDeletedToGoogleCalendar(rule.googleRecurringEventId, database, fetchFn);

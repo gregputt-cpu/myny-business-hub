@@ -3605,6 +3605,10 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
               onMarkClassPaidByCash={handleMarkClassPaidByCash}
               markingCashAttendanceId={markingCashAttendanceId}
               onOpenSchedulePt={() => setIsSchedulePtOpen(true)}
+              onRecurringRuleMutated={async () => {
+                await fetchProfile();
+                onRefreshList();
+              }}
             />
           )}
 
@@ -4277,7 +4281,8 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
 
       {client && (() => {
         const activeRule =
-          profile?.recurringRules?.find((r) => r.active) || profile?.recurringRules?.[0];
+          profile?.recurringRules?.find((r) => Boolean(r.active)) ||
+          profile?.recurringRules?.[0];
         return (
           <ScheduleSessionModal
             isOpen={isSchedulePtOpen}

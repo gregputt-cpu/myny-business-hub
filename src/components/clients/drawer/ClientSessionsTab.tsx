@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   Calendar,
+  Clock,
   EyeOff,
   Eye,
   Trash2,
@@ -12,6 +13,9 @@ import {
   X,
   Banknote,
   Pencil,
+  Pause,
+  Play,
+  Loader2,
 } from 'lucide-react';
 import type { ClientProfile360 } from '../../../db/queries';
 import { formatPence } from '../../../core/ledger';
@@ -45,6 +49,37 @@ function formatClassTime(dateInput?: string | null): string {
   const d = new Date(dateInput);
   if (isNaN(d.getTime())) return '';
   return d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', hour12: false });
+}
+
+const DAYS_OF_WEEK = [
+  { value: 1, label: 'Mon' },
+  { value: 2, label: 'Tue' },
+  { value: 3, label: 'Wed' },
+  { value: 4, label: 'Thu' },
+  { value: 5, label: 'Fri' },
+  { value: 6, label: 'Sat' },
+  { value: 7, label: 'Sun' },
+] as const;
+
+function parseRuleDays(days: unknown): number[] {
+  let raw: unknown[] = [];
+  if (Array.isArray(days)) {
+    raw = days;
+  } else if (typeof days === 'string') {
+    const trimmed = days.trim();
+    if (trimmed) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) raw = parsed;
+      } catch {
+        return [];
+      }
+    }
+  }
+  const valid = raw
+    .map((d) => Number(d))
+    .filter((n) => Number.isInteger(n) && n >= 1 && n <= 7);
+  return Array.from(new Set(valid)).sort((a, b) => a - b);
 }
 
 export interface ClientSessionsTabProps {
@@ -99,6 +134,7 @@ export interface ClientSessionsTabProps {
   }) => Promise<void>;
   markingCashAttendanceId?: string | null;
   onOpenSchedulePt?: () => void;
+  onRecurringRuleMutated?: () => Promise<void> | void;
 }
 
 export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
@@ -116,8 +152,173 @@ export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
   onMarkClassPaidByCash,
   markingCashAttendanceId,
   onOpenSchedulePt,
+  onRecurringRuleMutated,
 }) => {
   const [showCancelled, setShowCancelled] = useState<boolean>(false);
+  const [showInactiveRules, setShowInactiveRules] = useState<boolean>(false);
+  const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
+  const [editRuleDays, setEditRuleDays] = useState<number[]>([1]);
+  const [editRuleTime, setEditRuleTime] = useState<string>('09:00');
+  const [editRuleFrequency, setEditRuleFrequency] = useState<
+    'WEEKLY' | 'FORTNIGHTLY' | 'CUSTOM_MULTI_DAY'
+  >('WEEKLY');
+  const [editRuleDuration, setEditRuleDuration] = useState<number>(60);
+  const [ruleActionBusyId, setRuleActionBusyId] = useState<string | null>(null);
+  const [ruleFeedback, setRuleFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  useEffect(() => {
+    setEditingRuleId(null);
+    setRuleFeedback(null);
+  }, [profile.client.id]);
+
+  const startEditingRule = (rule: ClientProfile360['recurringRules'][number]) => {
+    const parsed = parseRuleDays(rule.daysOfWeek);
+    setEditingRuleId(rule.id);
+    setEditRuleDays(parsed.length > 0 ? parsed : [1]);
+    setEditRuleTime(String(rule.startTime || '09:00').slice(0, 5));
+    setEditRuleFrequency(
+      rule.frequency === 'FORTNIGHTLY' || rule.frequency === 'CUSTOM_MULTI_DAY'
+        ? rule.frequency
+        : 'WEEKLY'
+    );
+    setEditRuleDuration(Number(rule.durationMinutes || 60));
+    setRuleFeedback(null);
+  };
+
+  const handleToggleRuleDay = (dayValue: number) => {
+    setEditRuleDays((prev) => {
+      if (prev.includes(dayValue)) {
+        if (prev.length <= 1) return prev;
+        return prev.filter((d) => d !== dayValue);
+      }
+      return [...prev, dayValue].sort((a, b) => a - b);
+    });
+  };
+
+  const handleSaveRuleEdit = async (ruleId: string) => {
+    setRuleActionBusyId(ruleId);
+    setRuleFeedback(null);
+    try {
+      const res = await fetch(`/api/schedule/recurring/${encodeURIComponent(ruleId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          daysOfWeek: editRuleDays,
+          startTime: editRuleTime,
+          frequency: editRuleFrequency,
+          durationMinutes: editRuleDuration,
+        }),
+      });
+      if (!res.ok) {
+        let errMsg = `Failed to update recurring rule (${res.status})`;
+        try {
+          const data = await res.json();
+          if (data?.error || data?.message) {
+            errMsg = String(data.error || data.message);
+          }
+        } catch {
+          // ignore non-JSON response
+        }
+        throw new Error(errMsg);
+      }
+      setEditingRuleId(null);
+      setRuleFeedback({ ok: true, text: 'Recurring schedule updated.' });
+      await onRecurringRuleMutated?.();
+    } catch (err) {
+      setRuleFeedback({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Failed to update recurring rule.',
+      });
+    } finally {
+      setRuleActionBusyId(null);
+    }
+  };
+
+  const handleToggleRuleActive = async (rule: ClientProfile360['recurringRules'][number]) => {
+    const nextActive = !Boolean(rule.active);
+    setRuleActionBusyId(rule.id);
+    setRuleFeedback(null);
+    try {
+      const res = await fetch(`/api/schedule/recurring/${encodeURIComponent(rule.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ active: nextActive }),
+      });
+      if (!res.ok) {
+        let errMsg = `Failed to ${nextActive ? 'activate' : 'pause'} recurring rule (${res.status})`;
+        try {
+          const data = await res.json();
+          if (data?.error || data?.message) {
+            errMsg = String(data.error || data.message);
+          }
+        } catch {
+          // ignore non-JSON response
+        }
+        throw new Error(errMsg);
+      }
+      if (!nextActive && editingRuleId === rule.id) {
+        setEditingRuleId(null);
+      }
+      setRuleFeedback({
+        ok: true,
+        text: nextActive ? 'Recurring rule activated.' : 'Recurring rule paused.',
+      });
+      await onRecurringRuleMutated?.();
+    } catch (err) {
+      setRuleFeedback({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Failed to update recurring rule status.',
+      });
+    } finally {
+      setRuleActionBusyId(null);
+    }
+  };
+
+  const handleDeleteRule = async (rule: ClientProfile360['recurringRules'][number]) => {
+    const dayLabels = parseRuleDays(rule.daysOfWeek)
+      .map((d) => DAYS_OF_WEEK.find((day) => day.value === d)?.label)
+      .filter(Boolean)
+      .join(', ');
+    const summary = `${dayLabels ? `${dayLabels} · ` : ''}${rule.frequency} at ${rule.startTime}`;
+    if (
+      !window.confirm(
+        `Delete recurring PT rule (${summary})? Past sessions will be preserved.`
+      )
+    ) {
+      return;
+    }
+    setRuleActionBusyId(rule.id);
+    setRuleFeedback(null);
+    try {
+      const res = await fetch(`/api/schedule/recurring/${encodeURIComponent(rule.id)}`, {
+        method: 'DELETE',
+      });
+      if (!res.ok) {
+        let errMsg = `Failed to delete recurring rule (${res.status})`;
+        try {
+          const data = await res.json();
+          if (data?.error || data?.message) {
+            errMsg = String(data.error || data.message);
+          }
+        } catch {
+          // ignore non-JSON response
+        }
+        throw new Error(errMsg);
+      }
+      if (editingRuleId === rule.id) {
+        setEditingRuleId(null);
+      }
+      setRuleFeedback({ ok: true, text: 'Recurring rule deleted.' });
+      await onRecurringRuleMutated?.();
+    } catch (err) {
+      setRuleFeedback({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Failed to delete recurring rule.',
+      });
+    } finally {
+      setRuleActionBusyId(null);
+    }
+  };
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
   const [editRatePounds, setEditRatePounds] = useState<string>('30.00');
   const [editPartner, setEditPartner] = useState<'NONE' | 'RMR' | 'LONGEVITY'>('NONE');
@@ -600,33 +801,287 @@ export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
   return (
     <div className="space-y-6">
       {/* Active Recurring Rules */}
-      <div className="space-y-2">
-        <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wider">
-          Recurring PT Rules
-        </h3>
-        {profile.recurringRules.length === 0 ? (
-          <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-500">
-            No active repeating recurring rule for this client.
-          </div>
-        ) : (
-          profile.recurringRules.map((rule) => (
-            <div
-              key={rule.id}
-              className="p-3 bg-slate-950 border border-slate-800 rounded-xl flex items-center justify-between text-xs"
-            >
-              <div className="flex items-center space-x-2">
-                <Calendar className="w-4 h-4 text-emerald-400" />
-                <span className="font-semibold text-slate-200">
-                  {rule.frequency} at {rule.startTime} (UK Local Time)
-                </span>
-              </div>
-              <span className="px-2 py-0.5 bg-emerald-950 text-emerald-400 border border-emerald-800 rounded font-semibold text-[10px]">
-                Active Rule
-              </span>
+      {(() => {
+        const allRules = profile.recurringRules || [];
+        const activeRules = allRules.filter((r) => Boolean(r.active));
+        const inactiveRules = allRules.filter((r) => !r.active);
+        const visibleRules = showInactiveRules
+          ? [...activeRules, ...inactiveRules]
+          : activeRules;
+
+        return (
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wider">
+                Recurring PT Rules
+              </h3>
+              {inactiveRules.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowInactiveRules((prev) => !prev)}
+                  className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-[11px] font-semibold flex items-center space-x-1.5 transition"
+                >
+                  {showInactiveRules ? (
+                    <EyeOff className="w-3.5 h-3.5 text-slate-400" />
+                  ) : (
+                    <Eye className="w-3.5 h-3.5 text-slate-400" />
+                  )}
+                  <span>
+                    {showInactiveRules
+                      ? `Hide Inactive (${inactiveRules.length})`
+                      : `Show Inactive (${inactiveRules.length})`}
+                  </span>
+                </button>
+              )}
             </div>
-          ))
-        )}
-      </div>
+
+            {ruleFeedback && (
+              <div
+                className={`px-3 py-2 rounded-xl border text-xs flex items-center justify-between gap-2 ${
+                  ruleFeedback.ok
+                    ? 'bg-emerald-950/60 border-emerald-800/80 text-emerald-300'
+                    : 'bg-rose-950/60 border-rose-800/80 text-rose-300'
+                }`}
+              >
+                <span>{ruleFeedback.text}</span>
+                <button
+                  type="button"
+                  onClick={() => setRuleFeedback(null)}
+                  className="text-slate-400 hover:text-slate-200 transition shrink-0"
+                  aria-label="Dismiss message"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            {visibleRules.length === 0 ? (
+              <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-500">
+                No active repeating recurring rule for this client.
+              </div>
+            ) : (
+              visibleRules.map((rule) => {
+                const isActive = Boolean(rule.active);
+                const isBusy = ruleActionBusyId === rule.id;
+                const isEditing = editingRuleId === rule.id;
+                const parsedDays = parseRuleDays(rule.daysOfWeek);
+
+                return (
+                  <div
+                    key={rule.id}
+                    className={`p-3 rounded-xl border text-xs transition ${
+                      isActive
+                        ? 'bg-slate-950 border-slate-800'
+                        : 'bg-slate-950/50 border-slate-800/60 opacity-75'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2 flex-wrap">
+                      <div className="space-y-1.5 min-w-0">
+                        <div className="flex items-center flex-wrap gap-1.5">
+                          <Calendar
+                            className={`w-4 h-4 shrink-0 ${
+                              isActive ? 'text-emerald-400' : 'text-slate-500'
+                            }`}
+                          />
+                          {parsedDays.map((dayVal) => {
+                            const label =
+                              DAYS_OF_WEEK.find((d) => d.value === dayVal)?.label ??
+                              String(dayVal);
+                            return (
+                              <span
+                                key={dayVal}
+                                className={`px-1.5 py-0.5 rounded font-semibold text-[10px] border ${
+                                  isActive
+                                    ? 'bg-slate-900 text-slate-200 border-slate-700'
+                                    : 'bg-slate-900/60 text-slate-400 border-slate-800'
+                                }`}
+                              >
+                                {label}
+                              </span>
+                            );
+                          })}
+                          <span className="font-semibold text-slate-200">
+                            {rule.frequency}
+                          </span>
+                          <span className="inline-flex items-center gap-1 text-slate-300">
+                            <Clock className="w-3 h-3 text-slate-400" />
+                            <span>
+                              at {rule.startTime} ({rule.durationMinutes}m · UK)
+                            </span>
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded font-semibold text-[10px] border ${
+                              isActive
+                                ? 'bg-emerald-950 text-emerald-400 border-emerald-800'
+                                : 'bg-slate-900 text-slate-400 border-slate-700'
+                            }`}
+                          >
+                            {isActive ? 'Active' : 'Inactive'}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() =>
+                            isEditing ? setEditingRuleId(null) : startEditingRule(rule)
+                          }
+                          className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-md text-[11px] font-semibold flex items-center gap-1 transition disabled:opacity-50"
+                          title="Edit recurring rule"
+                        >
+                          <Pencil className="w-3 h-3" />
+                          <span>Edit</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleToggleRuleActive(rule)}
+                          className={`px-2 py-1 rounded-md text-[11px] font-semibold flex items-center gap-1 transition disabled:opacity-50 ${
+                            isActive
+                              ? 'bg-amber-950/70 hover:bg-amber-900/70 text-amber-300 border border-amber-800/60'
+                              : 'bg-emerald-950/70 hover:bg-emerald-900/70 text-emerald-300 border border-emerald-800/60'
+                          }`}
+                          title={isActive ? 'Pause recurring rule' : 'Activate recurring rule'}
+                        >
+                          {isBusy ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : isActive ? (
+                            <Pause className="w-3 h-3" />
+                          ) : (
+                            <Play className="w-3 h-3" />
+                          )}
+                          <span>{isActive ? 'Pause' : 'Activate'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleDeleteRule(rule)}
+                          className="px-2 py-1 bg-rose-950/70 hover:bg-rose-900/70 text-rose-300 border border-rose-800/60 rounded-md text-[11px] font-semibold flex items-center gap-1 transition disabled:opacity-50"
+                          title="Delete recurring rule"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>Delete</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {isEditing && (
+                      <div className="mt-3 pt-3 border-t border-slate-800/80 space-y-2.5">
+                        <div>
+                          <span className="block text-[10px] font-semibold uppercase tracking-wider text-slate-400 mb-1.5">
+                            Days of Week
+                          </span>
+                          <div className="flex flex-wrap gap-1.5">
+                            {DAYS_OF_WEEK.map((day) => {
+                              const selected = editRuleDays.includes(day.value);
+                              return (
+                                <button
+                                  key={day.value}
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => handleToggleRuleDay(day.value)}
+                                  className={`px-2 py-1 rounded-md text-[11px] font-semibold border transition ${
+                                    selected
+                                      ? 'bg-emerald-600/20 border-emerald-500 text-emerald-300'
+                                      : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200'
+                                  }`}
+                                >
+                                  {day.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          <div>
+                            <label className="block text-[10px] text-slate-400 mb-1">
+                              Start Time (UK)
+                            </label>
+                            <input
+                              type="time"
+                              value={editRuleTime}
+                              disabled={isBusy}
+                              onChange={(e) => setEditRuleTime(e.target.value)}
+                              className="w-full bg-slate-900 border border-slate-700 rounded-md px-2 py-1 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-slate-400 mb-1">
+                              Frequency
+                            </label>
+                            <select
+                              value={editRuleFrequency}
+                              disabled={isBusy}
+                              onChange={(e) =>
+                                setEditRuleFrequency(
+                                  e.target.value as 'WEEKLY' | 'FORTNIGHTLY' | 'CUSTOM_MULTI_DAY'
+                                )
+                              }
+                              className="w-full bg-slate-900 border border-slate-700 rounded-md px-2 py-1 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
+                            >
+                              <option value="WEEKLY">Weekly</option>
+                              <option value="FORTNIGHTLY">Fortnightly</option>
+                              <option value="CUSTOM_MULTI_DAY">Custom</option>
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-slate-400 mb-1">
+                              Duration
+                            </label>
+                            <select
+                              value={editRuleDuration}
+                              disabled={isBusy}
+                              onChange={(e) => setEditRuleDuration(Number(e.target.value))}
+                              className="w-full bg-slate-900 border border-slate-700 rounded-md px-2 py-1 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
+                            >
+                              <option value={30}>30 mins</option>
+                              <option value={45}>45 mins</option>
+                              <option value={60}>60 mins</option>
+                              {![30, 45, 60].includes(editRuleDuration) && (
+                                <option value={editRuleDuration}>
+                                  {editRuleDuration} mins
+                                </option>
+                              )}
+                            </select>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-end gap-1.5 pt-1">
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => setEditingRuleId(null)}
+                            className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-md text-[11px] font-semibold flex items-center gap-1 transition disabled:opacity-50"
+                          >
+                            <X className="w-3 h-3" />
+                            <span>Cancel</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleSaveRuleEdit(rule.id)}
+                            className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded-md text-[11px] font-semibold flex items-center gap-1 transition disabled:opacity-50"
+                          >
+                            {isBusy ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <Check className="w-3 h-3" />
+                            )}
+                            <span>Save</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+        );
+      })()}
 
       {/* Upcoming Scheduled Sessions */}
       <div className="space-y-2">
