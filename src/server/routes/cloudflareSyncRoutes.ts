@@ -56,6 +56,13 @@ async function runMonzoMatchNowOnce(): Promise<MonzoMatchNowResult> {
     matched: [] as Array<Record<string, unknown>>,
     error: err?.message || 'Match failed',
   }));
+  for (const item of matchRes.matched || []) {
+    if (item.emailSent === false) {
+      console.warn(
+        `[Cloudflare Monzo Match Email Failed]: ${String(item.refCode || '')} (${String(item.userName || '')} <${String(item.userEmail || '')}>): ${String(item.emailError || 'unknown error')}`
+      );
+    }
+  }
   return {
     ok: !matchRes.error,
     sheetSynced,

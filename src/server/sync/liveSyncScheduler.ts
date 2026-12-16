@@ -99,6 +99,16 @@ export function ensureBackgroundSyncStarted(): void {
           console.log(
             `[Cloudflare Monzo Auto-Match]: Auto-confirmed ${matchRes.matchedCount} website payment(s).`
           );
+          for (const item of matchRes.matched || []) {
+            const label = `${String(item.refCode || '')} (${String(item.userName || '')} <${String(item.userEmail || '')}>)`;
+            if (item.emailSent === false) {
+              console.warn(
+                `[Cloudflare Monzo Auto-Match Email Failed]: ${label}: ${String(item.emailError || 'unknown error')}`
+              );
+            } else {
+              console.log(`[Cloudflare Monzo Auto-Match Email Sent]: ${label}`);
+            }
+          }
         }
         await pushOffsiteBackupToCloudflare({ force: false }).catch(() => {});
       }
