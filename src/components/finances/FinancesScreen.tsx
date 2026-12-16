@@ -567,7 +567,7 @@ export const FinancesScreen: React.FC<FinancesScreenProps> = ({
       item.suggestion.suggestedAllocation === 'WEEKLY_CLASS_BUNDLE'
     ) {
       allocationCategory = item.suggestion.suggestedAllocation;
-    } else if (item.payment.amountPence === 1500) {
+    } else if (item.payment.amountPence === 2000) {
       allocationCategory = 'WEEKLY_CLASS_BUNDLE';
     } else if ([400, 500, 600, 750, 800].includes(item.payment.amountPence)) {
       allocationCategory = 'SINGLE_CLASS';

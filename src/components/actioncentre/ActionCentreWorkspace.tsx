@@ -1937,7 +1937,7 @@ export function ActionCentreWorkspace({
                     >
                       <option value="PT_CREDIT_OR_SESSION">1-on-1 PT Session / Account Credit</option>
                       <option value="SINGLE_CLASS">Group Class(es) — Single or Multi-Class Split</option>
-                      <option value="WEEKLY_CLASS_BUNDLE">Weekly Pass — Virtual (£10) / In-Person (£15)</option>
+                      <option value="WEEKLY_CLASS_BUNDLE">Weekly Pass — Virtual (£10) / In-Person (£20)</option>
                       <option value="HISTORICAL_ARCHIVE">Historical / Settled (Links to Client · £0 Credit)</option>
                     </select>
                   </div>

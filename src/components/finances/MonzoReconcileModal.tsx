@@ -164,7 +164,7 @@ export const MonzoReconcileModal: React.FC<MonzoReconcileModalProps> = ({
           setAllocationCategory(item.suggestion.suggestedAllocation);
         } else {
           // Heuristic fallback based on amount
-          if (item.payment.amountPence === 1500) {
+          if (item.payment.amountPence === 2000) {
             setAllocationCategory('WEEKLY_CLASS_BUNDLE');
           } else if ([400, 500, 600, 750, 800].includes(item.payment.amountPence)) {
             setAllocationCategory('SINGLE_CLASS');
@@ -182,7 +182,7 @@ export const MonzoReconcileModal: React.FC<MonzoReconcileModalProps> = ({
           setAllocationCategory(item.payment.allocationCategory);
         } else {
           // Heuristic fallback based on amount
-          if (item.payment.amountPence === 1500) {
+          if (item.payment.amountPence === 2000) {
             setAllocationCategory('WEEKLY_CLASS_BUNDLE');
           } else if ([400, 500, 600, 750, 800].includes(item.payment.amountPence)) {
             setAllocationCategory('SINGLE_CLASS');
@@ -951,7 +951,7 @@ export const MonzoReconcileModal: React.FC<MonzoReconcileModalProps> = ({
                 }`}
               >
                 <div className="font-bold text-xs">Weekly Bundle</div>
-                <div className="text-[10px] text-slate-400 mt-1">Tue/Thu/Sat pass (£15)</div>
+                <div className="text-[10px] text-slate-400 mt-1">In-Person (£20) · Virtual (£10)</div>
               </button>
 
               <button

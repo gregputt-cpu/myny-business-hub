@@ -147,7 +147,7 @@ export const weeklyClassBundles = sqliteTable('weekly_class_bundles', {
   id: text('id').primaryKey().$defaultFn(() => crypto.randomUUID()),
   clientId: text('client_id').notNull().references(() => clients.id, { onDelete: 'cascade' }),
   isoWeekKey: text('iso_week_key').notNull(), // Strict: valid ONLY for Tue/Thu/Sat in this week
-  bundlePricePence: integer('bundle_price_pence').notNull(), // e.g. 1500 (£15.00)
+  bundlePricePence: integer('bundle_price_pence').notNull(), // e.g. 2000 (£20.00 in-person) / 1000 (£10.00 virtual)
   paymentId: text('payment_id').references(() => payments.id, { onDelete: 'set null' }),
   createdAt: text('created_at').default(sql`CURRENT_TIMESTAMP`).notNull(),
 }, (table) => ({

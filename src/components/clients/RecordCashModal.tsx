@@ -21,7 +21,7 @@ const COMMON_AMOUNTS = [
   { label: '£5 (Fall Prevention)', pence: 500 },
   { label: '£8 (Class)', pence: 800 },
   { label: '£10 (Virtual Weekly)', pence: 1000 },
-  { label: '£15 (In-Person Weekly)', pence: 1500 },
+  { label: '£20 (In-Person Weekly)', pence: 2000 },
 ];
 
 export const RecordCashModal: React.FC<RecordCashModalProps> = ({
@@ -46,7 +46,7 @@ export const RecordCashModal: React.FC<RecordCashModalProps> = ({
     setAmountPence(pence);
     setCustomInput((pence / 100).toFixed(2));
     if ([400, 500, 600, 750, 800].includes(pence)) setAllocationCategory('SINGLE_CLASS');
-    else if (pence === 1000 || pence === 1500) setAllocationCategory('WEEKLY_CLASS_BUNDLE');
+    else if (pence === 1000 || pence === 2000) setAllocationCategory('WEEKLY_CLASS_BUNDLE');
     else setAllocationCategory('PT_CREDIT_OR_SESSION');
   };
 
@@ -189,7 +189,7 @@ export const RecordCashModal: React.FC<RecordCashModalProps> = ({
             >
               <option value="PT_CREDIT_OR_SESSION">Personal Training Credit / Sessions</option>
               <option value="SINGLE_CLASS">Single Group Class (£4 / £5 Fall Prevention / £8)</option>
-              <option value="WEEKLY_CLASS_BUNDLE">Weekly Pass — Virtual (£10) / In-Person (£15)</option>
+              <option value="WEEKLY_CLASS_BUNDLE">Weekly Pass — Virtual (£10) / In-Person (£20)</option>
             </select>
           </div>
 

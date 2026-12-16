@@ -19,7 +19,7 @@ export type ClassPaymentMode =
 
 export type WeeklyBundleKind = 'IN_PERSON' | 'VIRTUAL';
 
-export const IN_PERSON_WEEKLY_BUNDLE_PRICE_PENCE = 1500;
+export const IN_PERSON_WEEKLY_BUNDLE_PRICE_PENCE = 2000;
 export const VIRTUAL_WEEKLY_BUNDLE_PRICE_PENCE = 1000;
 
 export interface WeeklyBundleMeta {
@@ -95,7 +95,7 @@ export function getWeeklyBundleMetaForClass(title: string): WeeklyBundleMeta {
     kind: 'IN_PERSON',
     pricePence: IN_PERSON_WEEKLY_BUNDLE_PRICE_PENCE,
     label: 'In-Person Weekly Pass (Tue/Thu/Sat)',
-    shortLabel: 'Weekly Pass (£15)',
+    shortLabel: 'Weekly Pass (£20)',
     keySuffix: '',
   };
 }

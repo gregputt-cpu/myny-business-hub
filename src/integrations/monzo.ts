@@ -140,7 +140,7 @@ export function matchPayeeAndSuggestAllocation(
     serviceType?: string | null;
     monzoPayeeAliases: string[] | null;
   }>,
-  weeklyBundlePricePence: number = 1500,
+  weeklyBundlePricePence: number = 2000,
   singleClassPricePence: number = 750
 ): PayeeMatchSuggestion | null {
   const normalizedCounterparty = normalizePayeeName(counterpartyName || '');

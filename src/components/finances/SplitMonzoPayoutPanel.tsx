@@ -631,7 +631,7 @@ export const SplitMonzoPayoutPanel: React.FC<SplitMonzoPayoutPanelProps> = ({
                   >
                     <option value="PT_CREDIT_OR_SESSION">1-to-1 PT Session / Credit</option>
                     <option value="SINGLE_CLASS">Single Group Class</option>
-                    <option value="WEEKLY_CLASS_BUNDLE">Weekly Bundle (£15.00)</option>
+                    <option value="WEEKLY_CLASS_BUNDLE">Weekly Pass — Virtual (£10) / In-Person (£20)</option>
                   </select>
                 </div>
 

@@ -1280,7 +1280,7 @@ export const FastClassRegister: React.FC<FastClassRegisterProps> = ({
                       </span>
                     </button>
 
-                    {/* Weekly Pass (Virtual £10 / In-Person £15) */}
+                    {/* Weekly Pass (Virtual £10 / In-Person £20) */}
                     {(() => {
                       const bMeta = getWeeklyBundleMetaForClass(groupClass.title);
                       const passPriceLabel = `£${((attendee.weeklyBundlePricePence ?? bMeta.pricePence) / 100).toFixed(0)}`;

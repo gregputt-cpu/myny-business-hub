@@ -17,11 +17,13 @@ import {
   getClassCashPricePence,
   getWeeklyBundleMetaForClass,
   hasCashDiscountForClass,
+  IN_PERSON_WEEKLY_BUNDLE_PRICE_PENCE,
   isParkinsonsClass,
   isSameClassFamily,
   isStaySteadyOrFallPreventionClass,
   isVirtualHiitClass,
   normalizeCanonicalClassTitle,
+  parseWeeklyBundleKey,
   RECURRING_WEEKLY_CLASS_TIMETABLE,
   resolveClassPricing,
   type ClassPaymentMode,
@@ -1435,7 +1437,7 @@ export async function updateAttendeePaymentAndAttendance(
     if (activeBundle) {
       weeklyBundleId = activeBundle.id;
     } else {
-      // Upsert new weekly bundle pass (£10 Virtual or £15 In-Person)
+      // Upsert new weekly bundle pass (£10 Virtual or £20 In-Person)
       const [newBundle] = await database
         .insert(schema.weeklyClassBundles)
         .values({
@@ -2596,6 +2598,261 @@ export async function settleGuySolwayW51CashBundle(database = db): Promise<{
       alreadyRan: false,
       settled: Boolean(paymentId),
       paymentId,
+    };
+  });
+}
+
+export const BACKDATE_IN_PERSON_WEEKLY_BUNDLES_20_KEY =
+  'migration_in_person_weekly_bundles_20_cash_v1';
+
+export interface InPersonWeeklyBundles20BackdateResult {
+  alreadyRan: boolean;
+  bundlesRepriced: number;
+  bundlesCreated: number;
+  attendancesLinked: number;
+  cashPaymentsRepriced: number;
+  cashPaymentsCreated: number;
+}
+
+/**
+ * One-time idempotent migration across all clients:
+ * - Updates existing In-Person weekly_class_bundles (1500p -> 2000p) and linked £15 cash payments (-> £20).
+ * - Links & creates £20 weekly bundles for historical attended In-Person WEEKLY_BUNDLE attendances
+ *   that previously had weeklyBundleId = NULL.
+ * - Creates and links a £20 CASH (WEEKLY_CLASS_BUNDLE) payment for any unsettled In-Person weekly bundle.
+ */
+export async function backdateInPersonWeeklyBundlesTo20Cash(
+  database = db
+): Promise<InPersonWeeklyBundles20BackdateResult> {
+  const existingState = await getSyncStateValue(
+    BACKDATE_IN_PERSON_WEEKLY_BUNDLES_20_KEY,
+    database
+  );
+  if (existingState) {
+    return {
+      alreadyRan: true,
+      bundlesRepriced: 0,
+      bundlesCreated: 0,
+      attendancesLinked: 0,
+      cashPaymentsRepriced: 0,
+      cashPaymentsCreated: 0,
+    };
+  }
+
+  return runInDbTransaction(database, async (tx) => {
+    const stateInTx = await getSyncStateValue(
+      BACKDATE_IN_PERSON_WEEKLY_BUNDLES_20_KEY,
+      tx
+    );
+    if (stateInTx) {
+      return {
+        alreadyRan: true,
+        bundlesRepriced: 0,
+        bundlesCreated: 0,
+        attendancesLinked: 0,
+        cashPaymentsRepriced: 0,
+        cashPaymentsCreated: 0,
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    let bundlesRepriced = 0;
+    let bundlesCreated = 0;
+    let attendancesLinked = 0;
+    let cashPaymentsRepriced = 0;
+    let cashPaymentsCreated = 0;
+
+    // Phase A: Reprice & settle existing In-Person weekly_class_bundles rows
+    const existingBundles = await tx.select().from(schema.weeklyClassBundles);
+    const inPersonBundles = existingBundles.filter(
+      (b) => parseWeeklyBundleKey(b.isoWeekKey).kind === 'IN_PERSON'
+    );
+
+    for (const bundle of inPersonBundles) {
+      if (bundle.bundlePricePence !== IN_PERSON_WEEKLY_BUNDLE_PRICE_PENCE) {
+        await tx
+          .update(schema.weeklyClassBundles)
+          .set({ bundlePricePence: IN_PERSON_WEEKLY_BUNDLE_PRICE_PENCE })
+          .where(eq(schema.weeklyClassBundles.id, bundle.id));
+        bundlesRepriced++;
+      }
+
+      if (bundle.paymentId) {
+        const [linkedPay] = await tx
+          .select()
+          .from(schema.payments)
+          .where(eq(schema.payments.id, bundle.paymentId))
+          .limit(1);
+        if (
+          linkedPay &&
+          linkedPay.method === 'CASH' &&
+          linkedPay.amountPence !== IN_PERSON_WEEKLY_BUNDLE_PRICE_PENCE
+        ) {
+          await tx
+            .update(schema.payments)
+            .set({
+              amountPence: IN_PERSON_WEEKLY_BUNDLE_PRICE_PENCE,
+              updatedAt: nowIso,
+            })
+            .where(eq(schema.payments.id, linkedPay.id));
+          cashPaymentsRepriced++;
+        } else if (!linkedPay) {
+          await tx
+            .update(schema.weeklyClassBundles)
+            .set({ paymentId: null })
+            .where(eq(schema.weeklyClassBundles.id, bundle.id));
+          await markWeeklyBundlePaidByCash(
+            { clientId: bundle.clientId, bundleId: bundle.id },
+            tx
+          );
+          cashPaymentsCreated++;
+        }
+      } else {
+        await markWeeklyBundlePaidByCash(
+          { clientId: bundle.clientId, bundleId: bundle.id },
+          tx
+        );
+        cashPaymentsCreated++;
+      }
+    }
+
+    // Phase B: Backfill orphan attended In-Person WEEKLY_BUNDLE rows (weeklyBundleId IS NULL)
+    const orphanAttendances = await tx
+      .select({
+        attId: schema.classAttendance.id,
+        clientId: schema.classAttendance.clientId,
+        classTitle: schema.groupClasses.title,
+        isoWeekKey: schema.groupClasses.isoWeekKey,
+        startDatetime: schema.groupClasses.startDatetime,
+      })
+      .from(schema.classAttendance)
+      .innerJoin(
+        schema.groupClasses,
+        eq(schema.classAttendance.classId, schema.groupClasses.id)
+      )
+      .where(
+        and(
+          eq(schema.classAttendance.attended, true),
+          eq(schema.classAttendance.paymentMode, 'WEEKLY_BUNDLE'),
+          isNull(schema.classAttendance.weeklyBundleId)
+        )
+      );
+
+    const orphanByClientWeek = new Map<
+      string,
+      {
+        clientId: string;
+        isoWeekKey: string;
+        attIds: string[];
+        earliestStartDatetime: string;
+      }
+    >();
+
+    for (const row of orphanAttendances) {
+      if (
+        isVirtualHiitClass(row.classTitle) ||
+        isStaySteadyOrFallPreventionClass(row.classTitle) ||
+        isParkinsonsClass(row.classTitle)
+      ) {
+        continue;
+      }
+      const key = `${row.clientId}:${row.isoWeekKey}`;
+      const group = orphanByClientWeek.get(key);
+      if (!group) {
+        orphanByClientWeek.set(key, {
+          clientId: row.clientId,
+          isoWeekKey: row.isoWeekKey,
+          attIds: [row.attId],
+          earliestStartDatetime: row.startDatetime,
+        });
+      } else {
+        group.attIds.push(row.attId);
+        if (
+          new Date(row.startDatetime).getTime() <
+          new Date(group.earliestStartDatetime).getTime()
+        ) {
+          group.earliestStartDatetime = row.startDatetime;
+        }
+      }
+    }
+
+    for (const group of orphanByClientWeek.values()) {
+      let [bundle] = await tx
+        .select()
+        .from(schema.weeklyClassBundles)
+        .where(
+          and(
+            eq(schema.weeklyClassBundles.clientId, group.clientId),
+            eq(schema.weeklyClassBundles.isoWeekKey, group.isoWeekKey)
+          )
+        )
+        .limit(1);
+
+      if (!bundle) {
+        const [insertedBundle] = await tx
+          .insert(schema.weeklyClassBundles)
+          .values({
+            clientId: group.clientId,
+            isoWeekKey: group.isoWeekKey,
+            bundlePricePence: IN_PERSON_WEEKLY_BUNDLE_PRICE_PENCE,
+            paymentId: null,
+          })
+          .returning();
+        bundle = insertedBundle;
+        bundlesCreated++;
+      } else if (bundle.bundlePricePence !== IN_PERSON_WEEKLY_BUNDLE_PRICE_PENCE) {
+        const [updatedBundle] = await tx
+          .update(schema.weeklyClassBundles)
+          .set({ bundlePricePence: IN_PERSON_WEEKLY_BUNDLE_PRICE_PENCE })
+          .where(eq(schema.weeklyClassBundles.id, bundle.id))
+          .returning();
+        if (updatedBundle) bundle = updatedBundle;
+        bundlesRepriced++;
+      }
+
+      await tx
+        .update(schema.classAttendance)
+        .set({
+          weeklyBundleId: bundle.id,
+          chargedPence: 0,
+          updatedAt: nowIso,
+        })
+        .where(inArray(schema.classAttendance.id, group.attIds));
+      attendancesLinked += group.attIds.length;
+
+      if (!bundle.paymentId) {
+        await markWeeklyBundlePaidByCash(
+          {
+            clientId: group.clientId,
+            bundleId: bundle.id,
+            paidAt: group.earliestStartDatetime,
+          },
+          tx
+        );
+        cashPaymentsCreated++;
+      }
+    }
+
+    await setSyncStateValue(
+      BACKDATE_IN_PERSON_WEEKLY_BUNDLES_20_KEY,
+      JSON.stringify({
+        completedAt: nowIso,
+        bundlesRepriced,
+        bundlesCreated,
+        attendancesLinked,
+        cashPaymentsRepriced,
+        cashPaymentsCreated,
+      }),
+      tx
+    );
+
+    return {
+      alreadyRan: false,
+      bundlesRepriced,
+      bundlesCreated,
+      attendancesLinked,
+      cashPaymentsRepriced,
+      cashPaymentsCreated,
     };
   });
 }

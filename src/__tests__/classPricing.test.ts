@@ -15,7 +15,9 @@ import {
 } from '../core/classPricing.js';
 import { evaluateClassAttendanceCharge } from '../core/weeklyBundle.js';
 import {
+  BACKDATE_IN_PERSON_WEEKLY_BUNDLES_20_KEY,
   backdateFallPreventionCreditToCash,
+  backdateInPersonWeeklyBundlesTo20Cash,
   createGroupClass,
   FALL_PREVENTION_CREDIT_TO_CASH_MIGRATION_KEY,
   FIX_GUY_SOLWAY_W51_CASH_BUNDLE_KEY,
@@ -951,7 +953,7 @@ describe('Class Pricing Tariffs, Cash Discounts & Saturday Bootcamp Schedule', (
     });
   });
 
-  it('supports In-Person (£15 Tue/Thu/Sat) and Virtual (£10 Mon/Wed/Fri) Weekly Passes with Cash/Monzo settlement and Guy Solway W51 fix', async () => {
+  it('supports In-Person (£20 Tue/Thu/Sat) and Virtual (£10 Mon/Wed/Fri) Weekly Passes with Cash/Monzo settlement and Guy Solway W51 fix', async () => {
     const guy = await createClientProfile(
       {
         fullName: 'Guy Solway',
@@ -1010,7 +1012,7 @@ describe('Class Pricing Tariffs, Cash Discounts & Saturday Bootcamp Schedule', (
       testDb
     );
 
-    // 1. Mark Guy WEEKLY_BUNDLE with Cash (£15) on Tuesday MetaFit
+    // 1. Mark Guy WEEKLY_BUNDLE with Cash (£20) on Tuesday MetaFit
     const guyTue = await updateAttendeePaymentAndAttendance(
       tueMetaFit.id,
       guy.id,
@@ -1024,7 +1026,7 @@ describe('Class Pricing Tariffs, Cash Discounts & Saturday Bootcamp Schedule', (
     const guyRegRow = regAfterGuyCash?.attendees.find((a) => a.clientId === guy.id);
     expect(guyRegRow?.weeklyBundlePaid).toBe(true);
     expect(guyRegRow?.weeklyBundlePaymentMethod).toBe('CASH');
-    expect(guyRegRow?.weeklyBundlePricePence).toBe(1500);
+    expect(guyRegRow?.weeklyBundlePricePence).toBe(2000);
 
     // Thursday MetaPWR automatically sees Guy's In-Person Weekly Pass (0p), while Wednesday Virtual HIIT does NOT
     const guyThu = await updateAttendeePaymentAndAttendance(
@@ -1055,7 +1057,7 @@ describe('Class Pricing Tariffs, Cash Discounts & Saturday Bootcamp Schedule', (
       .where(eq(schema.weeklyClassBundles.clientId, guy.id));
     expect(guyBundles.map((b) => `${b.isoWeekKey}:${b.bundlePricePence}`).sort()).toEqual([
       '2026-W51-VIRTUAL:1000',
-      '2026-W51:1500',
+      '2026-W51:2000',
     ]);
     const guyAfterBoth = await getClientProfile360(guy.id, testDb);
     expect(guyAfterBoth?.ledger.runningBalancePence).toBe(0);
@@ -1109,12 +1111,12 @@ describe('Class Pricing Tariffs, Cash Discounts & Saturday Bootcamp Schedule', (
       .values({
         clientId: legacyClient.id,
         isoWeekKey: '2026-W49',
-        bundlePricePence: 1500,
+        bundlePricePence: 2000,
         paymentId: null,
       })
       .returning();
     const beforeSettle = await getClientProfile360(legacyClient.id, testDb);
-    expect(beforeSettle?.ledger.runningBalancePence).toBe(-1500);
+    expect(beforeSettle?.ledger.runningBalancePence).toBe(-2000);
 
     await markWeeklyBundlePaidByCash({ clientId: legacyClient.id, bundleId: unpaidBundle.id }, testDb);
     const afterSettle = await getClientProfile360(legacyClient.id, testDb);
@@ -1142,6 +1144,175 @@ describe('Class Pricing Tariffs, Cash Discounts & Saturday Bootcamp Schedule', (
       alreadyRan: true,
       settled: false,
       paymentId: null,
+    });
+  });
+
+  it('backdateInPersonWeeklyBundlesTo20Cash reprices £15 bundles/cash and backfills orphan In-Person weekly attendances across all clients idempotently', async () => {
+    const guy = await createClientProfile(
+      { fullName: 'Guy Solway', serviceType: 'CLASSES_ONLY', isWeybridgeClassAttendee: true },
+      testDb
+    );
+    const lisa = await createClientProfile(
+      { fullName: 'Lisa Williams', serviceType: 'CLASSES_ONLY', isWeybridgeClassAttendee: true },
+      testDb
+    );
+    const nancy = await createClientProfile(
+      { fullName: 'Nancy Hayes', serviceType: 'CLASSES_ONLY' },
+      testDb
+    );
+
+    // 1. Existing £15 cash payment linked to £15 W51 bundle
+    const [cash15Pay] = await testDb
+      .insert(schema.payments)
+      .values({
+        clientId: guy.id,
+        amountPence: 1500,
+        method: 'CASH',
+        allocationCategory: 'WEEKLY_CLASS_BUNDLE',
+        paidAt: '2026-12-15T07:30:00.000Z',
+        reconciledAt: '2026-12-15T07:30:00.000Z',
+        notes: 'In-Person Weekly Pass Cash',
+      })
+      .returning();
+
+    const [bundleW51] = await testDb
+      .insert(schema.weeklyClassBundles)
+      .values({
+        clientId: guy.id,
+        isoWeekKey: '2026-W51',
+        bundlePricePence: 1500,
+        paymentId: cash15Pay.id,
+      })
+      .returning();
+
+    // 2. Existing unpaid £15 W47 bundle
+    const [bundleW47] = await testDb
+      .insert(schema.weeklyClassBundles)
+      .values({
+        clientId: guy.id,
+        isoWeekKey: '2026-W47',
+        bundlePricePence: 1500,
+        paymentId: null,
+      })
+      .returning();
+
+    // 3. Historical orphan WEEKLY_BUNDLE attendances (no weeklyBundleId row)
+    const w38Tue = await createGroupClass(
+      {
+        title: 'MetaFit',
+        startDatetime: '2026-09-15T06:30:00.000Z',
+        singleClassPricePence: 800,
+      },
+      testDb
+    );
+    const w38Thu = await createGroupClass(
+      {
+        title: 'MetaPWR',
+        startDatetime: '2026-09-17T06:30:00.000Z',
+        singleClassPricePence: 800,
+      },
+      testDb
+    );
+    const w39MonVirtual = await createGroupClass(
+      {
+        title: 'Virtual HIIT & Strength',
+        startDatetime: '2026-09-21T06:00:00.000Z',
+        singleClassPricePence: 400,
+      },
+      testDb
+    );
+
+    await testDb.insert(schema.classAttendance).values([
+      {
+        id: 'att-lisa-w38-tue',
+        classId: w38Tue.id,
+        clientId: lisa.id,
+        attended: true,
+        paymentMode: 'WEEKLY_BUNDLE',
+        chargedPence: 0,
+        weeklyBundleId: null,
+      },
+      {
+        id: 'att-lisa-w38-thu',
+        classId: w38Thu.id,
+        clientId: lisa.id,
+        attended: true,
+        paymentMode: 'WEEKLY_BUNDLE',
+        chargedPence: 0,
+        weeklyBundleId: null,
+      },
+      {
+        id: 'att-nancy-w39-virtual',
+        classId: w39MonVirtual.id,
+        clientId: nancy.id,
+        attended: true,
+        paymentMode: 'WEEKLY_BUNDLE',
+        chargedPence: 0,
+        weeklyBundleId: null,
+      },
+    ]);
+
+    const res = await backdateInPersonWeeklyBundlesTo20Cash(testDb);
+    expect(res).toEqual({
+      alreadyRan: false,
+      bundlesRepriced: 2,
+      bundlesCreated: 1,
+      attendancesLinked: 2,
+      cashPaymentsRepriced: 1,
+      cashPaymentsCreated: 2,
+    });
+
+    const [updatedCash15] = await testDb
+      .select()
+      .from(schema.payments)
+      .where(eq(schema.payments.id, cash15Pay.id));
+    expect(updatedCash15.amountPence).toBe(2000);
+
+    const [updatedW51] = await testDb
+      .select()
+      .from(schema.weeklyClassBundles)
+      .where(eq(schema.weeklyClassBundles.id, bundleW51.id));
+    expect(updatedW51.bundlePricePence).toBe(2000);
+
+    const [updatedW47] = await testDb
+      .select()
+      .from(schema.weeklyClassBundles)
+      .where(eq(schema.weeklyClassBundles.id, bundleW47.id));
+    expect(updatedW47.bundlePricePence).toBe(2000);
+    expect(updatedW47.paymentId).toBeTruthy();
+
+    const guyProfile = await getClientProfile360(guy.id, testDb);
+    expect(guyProfile?.ledger.runningBalancePence).toBe(0);
+    expect(guyProfile?.ledger.totalCreditsPence).toBe(4000);
+    expect(guyProfile?.ledger.totalDebitsPence).toBe(4000);
+
+    const lisaProfile = await getClientProfile360(lisa.id, testDb);
+    expect(lisaProfile?.ledger.runningBalancePence).toBe(0);
+    expect(lisaProfile?.ledger.totalCreditsPence).toBe(2000);
+    expect(lisaProfile?.ledger.totalDebitsPence).toBe(2000);
+
+    // Virtual HIIT orphan row remains untouched
+    const [nancyAtt] = await testDb
+      .select()
+      .from(schema.classAttendance)
+      .where(eq(schema.classAttendance.id, 'att-nancy-w39-virtual'));
+    expect(nancyAtt.weeklyBundleId).toBeNull();
+
+    const [stateRow] = await testDb
+      .select()
+      .from(schema.syncState)
+      .where(eq(schema.syncState.key, BACKDATE_IN_PERSON_WEEKLY_BUNDLES_20_KEY));
+    expect(stateRow).toBeDefined();
+
+    // Idempotent second run
+    const second = await backdateInPersonWeeklyBundlesTo20Cash(testDb);
+    expect(second).toEqual({
+      alreadyRan: true,
+      bundlesRepriced: 0,
+      bundlesCreated: 0,
+      attendancesLinked: 0,
+      cashPaymentsRepriced: 0,
+      cashPaymentsCreated: 0,
     });
   });
 });

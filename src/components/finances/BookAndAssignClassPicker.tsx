@@ -48,7 +48,7 @@ export function buildBookAndLinkClassPayload(params: {
     return {
       weeklyBundleKind: kind,
       weeklyBundleWeekKey: weekKey,
-      chargedPence: kind === 'VIRTUAL' ? 1000 : 1500,
+      chargedPence: kind === 'VIRTUAL' ? 1000 : 2000,
     };
   }
 
@@ -164,10 +164,10 @@ export const BookAndAssignClassPicker: React.FC<BookAndAssignClassPickerProps> =
             🎟️ Virtual Weekly Pass — Mon/Wed/Fri (£10.00) · Next Week ({nextWeekKey})
           </option>
           <option value={`weekly:IN_PERSON:${thisWeekKey}`}>
-            🎟️ In-Person Weekly Pass — Tue/Thu/Sat (£15.00) · This Week ({thisWeekKey})
+            🎟️ In-Person Weekly Pass — Tue/Thu/Sat (£20.00) · This Week ({thisWeekKey})
           </option>
           <option value={`weekly:IN_PERSON:${nextWeekKey}`}>
-            🎟️ In-Person Weekly Pass — Tue/Thu/Sat (£15.00) · Next Week ({nextWeekKey})
+            🎟️ In-Person Weekly Pass — Tue/Thu/Sat (£20.00) · Next Week ({nextWeekKey})
           </option>
         </optgroup>
         <optgroup label="Single Classes">

@@ -297,7 +297,7 @@ describe('Schedule, Recurring Engine & Fast Class Register', () => {
       const bundles = await testDb.select().from(schema.weeklyClassBundles);
       expect(bundles).toHaveLength(1);
       expect(bundles[0].isoWeekKey).toBe(isoWeekKey);
-      expect(bundles[0].bundlePricePence).toBe(1500);
+      expect(bundles[0].bundlePricePence).toBe(2000);
 
       // 2. Client attends Thursday MetaPWR (defaults to cash)
       const attendanceThu = await updateAttendeePaymentAndAttendance(

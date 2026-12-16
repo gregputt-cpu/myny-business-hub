@@ -1404,7 +1404,7 @@ export async function applyInboundManusPayloads(
             : locallyAllocatedCategory
             ? locallyAllocatedCategory
             : isLiveClassPurpose && !hasNearbySyntheticClassSettlement(effectiveClientId, txDate)
-            ? amountPence === 1500
+            ? amountPence === 2000 || amountPence === 1000
               ? 'WEEKLY_CLASS_BUNDLE'
               : 'SINGLE_CLASS'
             : 'HISTORICAL_ARCHIVE';

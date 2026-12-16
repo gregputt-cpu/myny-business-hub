@@ -11,7 +11,7 @@ export const DEFAULT_ADMIN_CONFIG: AdminTabConfig = {
   classTitles: ['MetaFit', 'MetaPWR', 'Bootcamp'],
   paymentMethods: ['MONZO_TRANSFER', 'CASH'],
   bundleTariffs: [
-    { title: 'Tue/Thu/Sat Weekly Pass', pricePence: 1500 },
+    { title: 'Tue/Thu/Sat Weekly Pass', pricePence: 2000 },
     { title: 'Single Class Fee', pricePence: 750 },
   ],
   lastRefreshedAt: new Date().toISOString(),

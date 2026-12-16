@@ -6,6 +6,7 @@ import { handleApiRequest } from './apiHandler.js';
 import { ensureLiveSyncSchema } from '../db/syncSchemaInit.js';
 import {
   backdateFallPreventionCreditToCash,
+  backdateInPersonWeeklyBundlesTo20Cash,
   deduplicateDuplicateGroupClasses,
   settleGuySolwayW51CashBundle,
 } from '../db/scheduleQueries.js';
@@ -154,6 +155,15 @@ server.listen(port, '0.0.0.0', async () => {
   if (guyBundleFix && !guyBundleFix.alreadyRan && guyBundleFix.settled) {
     console.log(
       `[Migration] Guy Solway 2026-W51 £15 cash weekly pass settled (payment ${guyBundleFix.paymentId})`
+    );
+  }
+  const bundle20Backdate = await backdateInPersonWeeklyBundlesTo20Cash().catch((err) => {
+    console.error('[Migration] In-person weekly bundles -> £20 cash backdate failed:', err);
+    return null;
+  });
+  if (bundle20Backdate && !bundle20Backdate.alreadyRan) {
+    console.log(
+      `[Migration] In-person weekly bundles -> £20 cash backdate complete: ${bundle20Backdate.bundlesRepriced} repriced, ${bundle20Backdate.bundlesCreated} created, ${bundle20Backdate.attendancesLinked} attendances linked, ${bundle20Backdate.cashPaymentsRepriced} cash payments updated to £20, ${bundle20Backdate.cashPaymentsCreated} new £20 cash payments created`
     );
   }
   const autoArchived = await autoArchivePreCutoffMonzoTransactions().catch(() => null);

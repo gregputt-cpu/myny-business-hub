@@ -200,11 +200,11 @@ describe('Phase 4: Integrations & Financial Reconciliation', () => {
       expect(match?.suggestedReason).toContain('4 sessions');
     });
 
-    it('suggests Tue/Thu/Sat Weekly Bundle when payment matches £15.00', () => {
+    it('suggests Tue/Thu/Sat Weekly Bundle when payment matches £20.00', () => {
       const match = matchPayeeAndSuggestAllocation(
         'Lucy Gange',
         'Fitness',
-        1500, // £15.00
+        2000, // £20.00
         mockClients
       );
 

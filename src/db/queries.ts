@@ -1405,7 +1405,7 @@ export async function resolveOrCreateBookedClassAttendance(
 
 /**
  * Upserts/links a client's weekly pass (`weekly_class_bundles`) to a payment
- * (Virtual £10 Mon/Wed/Fri or In-Person £15 Tue/Thu/Sat) and marks all 3
+ * (Virtual £10 Mon/Wed/Fri or In-Person £20 Tue/Thu/Sat) and marks all 3
  * classes in that ISO week + family as WEEKLY_BUNDLE (0p).
  */
 export async function upsertAndLinkWeeklyBundleForPayment(
