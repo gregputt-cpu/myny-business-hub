@@ -1113,7 +1113,12 @@ export async function reconcileBankTransactionToClient(
     : undefined;
   let effectiveSingleClassId = input.linkedClassAttendanceId ?? null;
 
+  const isWeeklyBundleSelection = Boolean(
+    input.bookAndLinkClass?.weeklyBundleKind || input.bookAndLinkClass?.weeklyBundleId
+  );
+
   if (
+    !isWeeklyBundleSelection &&
     input.bookAndLinkClass &&
     (input.bookAndLinkClass.groupClassId || input.bookAndLinkClass.virtualClassDate)
   ) {
@@ -1136,7 +1141,9 @@ export async function reconcileBankTransactionToClient(
   const hasAnyClassSelection =
     Boolean(effectiveSingleClassId) ||
     (Array.isArray(effectiveClassIds) && effectiveClassIds.length > 0);
-  const effectiveCategory = hasAnyClassSelection
+  const effectiveCategory = isWeeklyBundleSelection
+    ? 'WEEKLY_CLASS_BUNDLE'
+    : hasAnyClassSelection
     ? 'SINGLE_CLASS'
     : input.allocationCategory || 'PT_CREDIT_OR_SESSION';
 
@@ -1198,6 +1205,13 @@ export async function reconcileBankTransactionToClient(
       linkedClassAttendanceId: effectiveSingleClassId,
       linkedClassAttendanceIds: effectiveClassIds,
       linkedPtSessionIds: input.linkedPtSessionIds,
+      weeklyBundleTarget: isWeeklyBundleSelection
+        ? {
+            kind: input.bookAndLinkClass?.weeklyBundleKind ?? null,
+            isoWeekKey: input.bookAndLinkClass?.weeklyBundleWeekKey ?? null,
+            bundleId: input.bookAndLinkClass?.weeklyBundleId ?? null,
+          }
+        : null,
       autoWriteOffFeePence: input.autoWriteOffFeePence,
     },
     database

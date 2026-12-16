@@ -459,7 +459,11 @@ export const MonzoReconcileModal: React.FC<MonzoReconcileModalProps> = ({
         body: JSON.stringify({
           paymentId: payment.id,
           clientId: selectedClientId,
-          allocationCategory: bookAndLinkClass ? 'SINGLE_CLASS' : allocationCategory,
+          allocationCategory: bookAndLinkClass?.weeklyBundleKind
+            ? 'WEEKLY_CLASS_BUNDLE'
+            : bookAndLinkClass
+            ? 'SINGLE_CLASS'
+            : allocationCategory,
           saveAlias,
           notes: notes.trim(),
           linkedClassAttendanceId: linkedClassAttendanceIds[0] || null,
@@ -1300,7 +1304,11 @@ export const MonzoReconcileModal: React.FC<MonzoReconcileModalProps> = ({
             onSelectClass={(nextMode, nextKey) => {
               setBookClassMode(nextMode);
               setSelectedUpcomingKey(nextKey);
-              if (nextMode !== 'none') {
+              if (nextMode === 'weekly_virtual' || nextMode === 'weekly_inperson') {
+                setLinkedClassAttendanceIds([]);
+                setLinkedPtSessionIds([]);
+                setAllocationCategory('WEEKLY_CLASS_BUNDLE');
+              } else if (nextMode !== 'none') {
                 setLinkedPtSessionIds([]);
                 setAllocationCategory('SINGLE_CLASS');
               }

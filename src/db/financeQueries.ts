@@ -19,11 +19,14 @@ import {
 } from './queries.js';
 import { combineBankDateAndTime, toDateKey } from '../core/dates.js';
 import {
+  formatWeeklyBundleLabel,
   isFacilityContractTransaction,
   isParkinsonsClass,
   isStaySteadyOrFallPreventionClass,
   isVirtualHiitClass,
+  parseWeeklyBundleKey,
 } from '../core/classPricing.js';
+import { isoWeekKeyToMondayYmd } from '../core/dates.js';
 import { formatInTimeZone, fromZonedTime } from 'date-fns-tz';
 import {
   matchPayeeAndSuggestAllocation,
@@ -1109,11 +1112,21 @@ export interface ClientUnpaidPtCharge {
   alreadyLinkedToPayment?: boolean;
 }
 
+export interface ClientUnpaidWeeklyBundle {
+  bundleId: string;
+  isoWeekKey: string;
+  kind: 'IN_PERSON' | 'VIRTUAL' | 'STAY_STEADY';
+  label: string;
+  bundlePricePence: number;
+  createdAt: string;
+}
+
 export interface ClientUnpaidChargesResult {
   clientId: string;
   runningBalancePence: number;
   unpaidClasses: ClientUnpaidClassCharge[];
   unpaidPtSessions: ClientUnpaidPtCharge[];
+  unpaidBundles?: ClientUnpaidWeeklyBundle[];
   upcomingBookableClasses: BookableClassOption[];
   totalUnpaidPence: number;
   recommendedCategory: 'SINGLE_CLASS' | 'PT_CREDIT_OR_SESSION';
@@ -1407,6 +1420,41 @@ export async function getClientUnpaidCharges(
     ...upcomingScheduled.slice(0, 12),
   ];
 
+  let unpaidBundles: ClientUnpaidWeeklyBundle[] = [];
+  try {
+    const clientBundles = await database
+      .select()
+      .from(schema.weeklyClassBundles)
+      .where(
+        and(
+          eq(schema.weeklyClassBundles.clientId, clientId),
+          isNull(schema.weeklyClassBundles.paymentId)
+        )
+      );
+    unpaidBundles = clientBundles
+      .filter((b) => {
+        const parsed = parseWeeklyBundleKey(b.isoWeekKey);
+        if (parsed.kind === 'STAY_STEADY') return false;
+        const monYmd = isoWeekKeyToMondayYmd(parsed.baseIsoWeekKey);
+        if (classLiveFrom && monYmd && monYmd < classLiveFrom) return false;
+        return b.bundlePricePence > 0;
+      })
+      .map((b) => {
+        const parsed = parseWeeklyBundleKey(b.isoWeekKey);
+        return {
+          bundleId: b.id,
+          isoWeekKey: b.isoWeekKey,
+          kind: parsed.kind,
+          label: formatWeeklyBundleLabel(b.isoWeekKey, b.bundlePricePence),
+          bundlePricePence: b.bundlePricePence,
+          createdAt: b.createdAt,
+        };
+      })
+      .sort((a, b) => a.isoWeekKey.localeCompare(b.isoWeekKey));
+  } catch {
+    // Ignore if weekly_class_bundles unavailable in minimal test DBs
+  }
+
   // Future scheduled sessions & classes/PT sessions already linked to targetPaymentId do not represent current unpaid debt
   const totalUnpaidPence =
     unpaidClasses
@@ -1414,7 +1462,8 @@ export async function getClientUnpaidCharges(
       .reduce((s, c) => s + c.chargedPence, 0) +
     completedOrRmrUnpaid
       .filter((s2) => !s2.alreadyLinkedToPayment)
-      .reduce((s, s2) => s + s2.remainingPence, 0);
+      .reduce((s, s2) => s + s2.remainingPence, 0) +
+    unpaidBundles.reduce((s, b) => s + b.bundlePricePence, 0);
 
   const recommendedCategory: 'SINGLE_CLASS' | 'PT_CREDIT_OR_SESSION' =
     unpaidClasses.length > 0 && unpaidPtSessions.length === 0
@@ -1428,6 +1477,7 @@ export async function getClientUnpaidCharges(
     runningBalancePence: profile.ledger.runningBalancePence,
     unpaidClasses,
     unpaidPtSessions,
+    unpaidBundles,
     upcomingBookableClasses,
     totalUnpaidPence,
     recommendedCategory,
@@ -2212,7 +2262,12 @@ async function reconcileMonzoTransactionInTx(
     : undefined;
   let effectiveSingleClassId = data.linkedClassAttendanceId ?? null;
 
+  const isWeeklyBundleSelection = Boolean(
+    data.bookAndLinkClass?.weeklyBundleKind || data.bookAndLinkClass?.weeklyBundleId
+  );
+
   if (
+    !isWeeklyBundleSelection &&
     data.bookAndLinkClass &&
     (data.bookAndLinkClass.groupClassId || data.bookAndLinkClass.virtualClassDate)
   ) {
@@ -2235,7 +2290,9 @@ async function reconcileMonzoTransactionInTx(
   const hasAnyClassSelection =
     Boolean(effectiveSingleClassId) ||
     (Array.isArray(effectiveClassIds) && effectiveClassIds.length > 0);
-  const effectiveCategory = hasAnyClassSelection
+  const effectiveCategory = isWeeklyBundleSelection
+    ? 'WEEKLY_CLASS_BUNDLE'
+    : hasAnyClassSelection
     ? 'SINGLE_CLASS'
     : data.allocationCategory;
 
@@ -2247,6 +2304,13 @@ async function reconcileMonzoTransactionInTx(
       linkedClassAttendanceId: effectiveSingleClassId,
       linkedClassAttendanceIds: effectiveClassIds,
       linkedPtSessionIds: data.linkedPtSessionIds,
+      weeklyBundleTarget: isWeeklyBundleSelection
+        ? {
+            kind: data.bookAndLinkClass?.weeklyBundleKind ?? null,
+            isoWeekKey: data.bookAndLinkClass?.weeklyBundleWeekKey ?? null,
+            bundleId: data.bookAndLinkClass?.weeklyBundleId ?? null,
+          }
+        : null,
       autoWriteOffFeePence: data.autoWriteOffFeePence,
     },
     database

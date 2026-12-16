@@ -1,5 +1,11 @@
-import { isWeeklyBundleEligibleDay } from './dates.js';
-import { computeClassAttendanceChargePence } from './classPricing.js';
+import {
+  isVirtualWeeklyBundleEligibleDay,
+  isWeeklyBundleEligibleDay,
+} from './dates.js';
+import {
+  computeClassAttendanceChargePence,
+  isVirtualHiitClass,
+} from './classPricing.js';
 
 export interface WeeklyBundleState {
   id?: string;
@@ -39,7 +45,9 @@ export interface ClassAttendanceResult {
  */
 export function evaluateClassAttendanceCharge(input: ClassAttendanceInput): ClassAttendanceResult {
   const classDate = typeof input.classDatetime === 'string' ? new Date(input.classDatetime) : input.classDatetime;
-  const isEligibleDay = isWeeklyBundleEligibleDay(classDate);
+  const isEligibleDay = isVirtualHiitClass(input.title || '')
+    ? isVirtualWeeklyBundleEligibleDay(classDate)
+    : isWeeklyBundleEligibleDay(classDate);
 
   // If client already has a bundle for this week and it's Tue/Thu/Sat, bundle covers it
   if (input.hasActiveWeeklyBundleForWeek && isEligibleDay) {

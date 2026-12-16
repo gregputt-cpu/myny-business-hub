@@ -78,6 +78,7 @@ export async function handleFinanceRoutes(
     const body = await parseJsonBody(req);
     const payment = await recordCashPayment(body);
     if (
+      payment.allocationCategory === 'WEEKLY_CLASS_BUNDLE' ||
       (Array.isArray(body?.linkedPtSessionIds) && body.linkedPtSessionIds.length > 0) ||
       (Array.isArray(body?.linkedClassAttendanceIds) && body.linkedClassAttendanceIds.length > 0)
     ) {
@@ -85,6 +86,10 @@ export async function handleFinanceRoutes(
         clientId: String(body.clientId),
         payment,
         allocationCategory: payment.allocationCategory || 'PT_CREDIT_OR_SESSION',
+        weeklyBundleTarget:
+          body?.weeklyBundleTarget && typeof body.weeklyBundleTarget === 'object'
+            ? body.weeklyBundleTarget
+            : null,
         linkedPtSessionIds: Array.isArray(body?.linkedPtSessionIds)
           ? body.linkedPtSessionIds.map((id: unknown) => String(id))
           : undefined,

@@ -3,8 +3,26 @@ import { formatInTimeZone, fromZonedTime } from 'date-fns-tz';
 import { db } from './index.js';
 import * as schema from './schema.js';
 import { calculateClientLedger, formatPence, type ClientLedgerSummary } from '../core/ledger.js';
-import { formatDateUK, getISOWeekKey, toDateKey } from '../core/dates.js';
-import { formatVirtualZoomLocation, isVirtualHiitClass } from '../core/classPricing.js';
+import {
+  formatDateUK,
+  getISOWeekKey,
+  getTargetIsoWeekKeyForPaymentDate,
+  isWeeklyBundleEligibleDay,
+  isoWeekKeyToMondayYmd,
+  toDateKey,
+} from '../core/dates.js';
+import {
+  buildWeeklyBundleKey,
+  formatVirtualZoomLocation,
+  formatWeeklyBundleLabel,
+  IN_PERSON_WEEKLY_BUNDLE_PRICE_PENCE,
+  isParkinsonsClass,
+  isStaySteadyOrFallPreventionClass,
+  isVirtualHiitClass,
+  parseWeeklyBundleKey,
+  VIRTUAL_WEEKLY_BUNDLE_PRICE_PENCE,
+  type WeeklyBundleKind,
+} from '../core/classPricing.js';
 import { suggestClassAttendanceIdsForAmount } from '../core/cardFeeHelper.js';
 import { getSyncStateValue, setSyncStateValue } from './syncSchemaInit.js';
 
@@ -67,6 +85,8 @@ export interface LedgerTransaction {
   classTitle?: string;
   classPaymentMode?: schema.ClassAttendance['paymentMode'];
   linkedPaymentId?: string | null;
+  weeklyBundleId?: string | null;
+  isoWeekKey?: string | null;
   longevityPayoutStatus?: 'PAID' | 'AWAITING_PAYOUT' | null;
 }
 
@@ -1006,11 +1026,14 @@ export async function getClientProfile360(clientId: string, database = db): Prom
         id: b.id,
         type: 'WEEKLY_BUNDLE',
         date: b.createdAt,
-        description: `Tue/Thu/Sat Weekly Pass (${b.isoWeekKey})`,
+        description: formatWeeklyBundleLabel(b.isoWeekKey, b.bundlePricePence),
         creditPence: 0,
         debitPence: b.bundlePricePence,
         runningBalancePence: 0,
         isHistoricalPreBaseline: false,
+        linkedPaymentId: b.paymentId ?? null,
+        weeklyBundleId: b.id,
+        isoWeekKey: b.isoWeekKey,
       },
     });
   }
@@ -1092,6 +1115,15 @@ export interface BookAndLinkClassInput {
   title?: string | null;
   startTime?: string | null;
   chargedPence?: number | null;
+  weeklyBundleKind?: WeeklyBundleKind | null;
+  weeklyBundleWeekKey?: string | null;
+  weeklyBundleId?: string | null;
+}
+
+export interface WeeklyBundleTargetInput {
+  kind?: WeeklyBundleKind | null;
+  isoWeekKey?: string | null;
+  bundleId?: string | null;
 }
 
 interface CachedVirtualClassRef {
@@ -1372,6 +1404,318 @@ export async function resolveOrCreateBookedClassAttendance(
 }
 
 /**
+ * Upserts/links a client's weekly pass (`weekly_class_bundles`) to a payment
+ * (Virtual £10 Mon/Wed/Fri or In-Person £15 Tue/Thu/Sat) and marks all 3
+ * classes in that ISO week + family as WEEKLY_BUNDLE (0p).
+ */
+export async function upsertAndLinkWeeklyBundleForPayment(
+  params: {
+    clientId: string;
+    payment: schema.Payment;
+    weeklyBundleTarget?: WeeklyBundleTargetInput | null;
+  },
+  database = db
+): Promise<{
+  bundle: schema.WeeklyClassBundle;
+  label: string;
+  affectedClassesCount: number;
+}> {
+  const target = params.weeklyBundleTarget || {};
+  let bundle: schema.WeeklyClassBundle | undefined;
+
+  if (target.bundleId) {
+    const [foundById] = await database
+      .select()
+      .from(schema.weeklyClassBundles)
+      .where(
+        and(
+          eq(schema.weeklyClassBundles.id, target.bundleId),
+          eq(schema.weeklyClassBundles.clientId, params.clientId)
+        )
+      )
+      .limit(1);
+    bundle = foundById;
+  }
+
+  let resolvedKind: WeeklyBundleKind =
+    target.kind ||
+    (bundle ? (parseWeeklyBundleKey(bundle.isoWeekKey).kind === 'VIRTUAL' ? 'VIRTUAL' : 'IN_PERSON') :
+      params.payment.amountPence <= 1200 ? 'VIRTUAL' : 'IN_PERSON');
+
+  let baseIsoWeekKey = target.isoWeekKey
+    ? parseWeeklyBundleKey(target.isoWeekKey).baseIsoWeekKey
+    : bundle
+    ? parseWeeklyBundleKey(bundle.isoWeekKey).baseIsoWeekKey
+    : getTargetIsoWeekKeyForPaymentDate(params.payment.paidAt);
+
+  if (!bundle && !target.isoWeekKey) {
+    const clientBundles = await database
+      .select()
+      .from(schema.weeklyClassBundles)
+      .where(eq(schema.weeklyClassBundles.clientId, params.clientId));
+    const payMs = new Date(params.payment.paidAt).getTime();
+    const matchingUnpaid = clientBundles
+      .filter((b) => {
+        if (b.paymentId) return false;
+        const parsed = parseWeeklyBundleKey(b.isoWeekKey);
+        if (parsed.kind === 'STAY_STEADY') return false;
+        if (parsed.kind !== resolvedKind) return false;
+        const monYmd = isoWeekKeyToMondayYmd(parsed.baseIsoWeekKey);
+        if (!monYmd || !Number.isFinite(payMs)) return false;
+        const diffDays = Math.abs(new Date(`${monYmd}T12:00:00Z`).getTime() - payMs) / 86400000;
+        return diffDays <= 10;
+      })
+      .sort((a, b) => a.isoWeekKey.localeCompare(b.isoWeekKey));
+    if (matchingUnpaid.length > 0) {
+      bundle = matchingUnpaid[0];
+      baseIsoWeekKey = parseWeeklyBundleKey(bundle.isoWeekKey).baseIsoWeekKey;
+    }
+  }
+
+  const bundleIsoWeekKey = buildWeeklyBundleKey(baseIsoWeekKey, resolvedKind);
+  if (!bundle) {
+    const [existingByWeek] = await database
+      .select()
+      .from(schema.weeklyClassBundles)
+      .where(
+        and(
+          eq(schema.weeklyClassBundles.clientId, params.clientId),
+          eq(schema.weeklyClassBundles.isoWeekKey, bundleIsoWeekKey)
+        )
+      )
+      .limit(1);
+    bundle = existingByWeek;
+  }
+
+  const expectedPricePence =
+    resolvedKind === 'VIRTUAL'
+      ? VIRTUAL_WEEKLY_BUNDLE_PRICE_PENCE
+      : IN_PERSON_WEEKLY_BUNDLE_PRICE_PENCE;
+
+  // Release any previous bundle linked to this payment if switching weeks/bundles
+  await database
+    .update(schema.weeklyClassBundles)
+    .set({ paymentId: null })
+    .where(eq(schema.weeklyClassBundles.paymentId, params.payment.id));
+
+  if (!bundle) {
+    const [insertedBundle] = await database
+      .insert(schema.weeklyClassBundles)
+      .values({
+        clientId: params.clientId,
+        isoWeekKey: bundleIsoWeekKey,
+        bundlePricePence: expectedPricePence,
+        paymentId: params.payment.id,
+      })
+      .returning();
+    bundle = insertedBundle;
+  } else {
+    const [updatedBundle] = await database
+      .update(schema.weeklyClassBundles)
+      .set({
+        paymentId: params.payment.id,
+        ...(bundle.bundlePricePence !== expectedPricePence && !bundle.paymentId
+          ? { bundlePricePence: expectedPricePence }
+          : {}),
+      })
+      .where(eq(schema.weeklyClassBundles.id, bundle.id))
+      .returning();
+    bundle = updatedBundle || bundle;
+  }
+
+  const mondayYmd = isoWeekKeyToMondayYmd(baseIsoWeekKey);
+  const nowIso = new Date().toISOString();
+  let affectedClassesCount = 0;
+
+  if (mondayYmd) {
+    const [my, mm, md] = mondayYmd.split('-').map(Number);
+    const targetClasses: schema.GroupClass[] = [];
+
+    if (resolvedKind === 'VIRTUAL') {
+      for (const offset of [0, 2, 4]) {
+        const d = new Date(Date.UTC(my, mm - 1, md + offset, 12, 0, 0));
+        const dateKey = d.toISOString().slice(0, 10);
+        const gc = await ensureVirtualHiitGroupClass(
+          {
+            dateKey,
+            startTime: '07:00',
+            pricePence: 400,
+          },
+          database
+        );
+        targetClasses.push(gc);
+      }
+    } else {
+      const existingWeekClasses = await database
+        .select()
+        .from(schema.groupClasses)
+        .where(eq(schema.groupClasses.isoWeekKey, baseIsoWeekKey));
+      const inPersonWeekClasses = existingWeekClasses.filter(
+        (gc) =>
+          gc.status !== 'CANCELLED' &&
+          !isVirtualHiitClass(gc.title) &&
+          !isStaySteadyOrFallPreventionClass(gc.title) &&
+          !isParkinsonsClass(gc.title) &&
+          isWeeklyBundleEligibleDay(gc.startDatetime)
+      );
+      targetClasses.push(...inPersonWeekClasses);
+
+      const slots: Array<{ offset: number; startTime: string; title: string }> = [
+        { offset: 1, startTime: '07:30', title: 'MetaFit' },
+        { offset: 3, startTime: '07:30', title: 'MetaPWR' },
+        { offset: 5, startTime: '08:00', title: 'Saturday Bootcamp' },
+      ];
+      for (const slot of slots) {
+        const d = new Date(Date.UTC(my, mm - 1, md + slot.offset, 12, 0, 0));
+        const dateKey = d.toISOString().slice(0, 10);
+        const alreadyExists = targetClasses.some(
+          (gc) => getLondonYmdSafe(gc.startDatetime) === dateKey
+        );
+        if (!alreadyExists) {
+          const start = fromZonedTime(`${dateKey}T${slot.startTime}:00`, 'Europe/London');
+          const end = new Date(start.getTime() + 45 * 60000);
+          const [createdGc] = await database
+            .insert(schema.groupClasses)
+            .values({
+              title: slot.title,
+              startDatetime: start.toISOString(),
+              endDatetime: end.toISOString(),
+              isoWeekKey: baseIsoWeekKey,
+              singleClassPricePence: 800,
+              location: 'Weybridge Park',
+              locationAddress: 'Weybridge Park, Weybridge',
+              status: start.getTime() < Date.now() ? 'COMPLETED' : 'SCHEDULED',
+            })
+            .returning();
+          if (createdGc) targetClasses.push(createdGc);
+        }
+      }
+    }
+
+    for (const gc of targetClasses) {
+      const [existingAtt] = await database
+        .select()
+        .from(schema.classAttendance)
+        .where(
+          and(
+            eq(schema.classAttendance.classId, gc.id),
+            eq(schema.classAttendance.clientId, params.clientId)
+          )
+        )
+        .limit(1);
+
+      if (existingAtt) {
+        await database
+          .update(schema.classAttendance)
+          .set({
+            paymentMode: 'WEEKLY_BUNDLE',
+            chargedPence: 0,
+            weeklyBundleId: bundle.id,
+            updatedAt: nowIso,
+          })
+          .where(eq(schema.classAttendance.id, existingAtt.id));
+      } else {
+        await database.insert(schema.classAttendance).values({
+          classId: gc.id,
+          clientId: params.clientId,
+          attended: false,
+          paymentMode: 'WEEKLY_BUNDLE',
+          chargedPence: 0,
+          weeklyBundleId: bundle.id,
+        });
+      }
+      affectedClassesCount++;
+    }
+  }
+
+  return {
+    bundle,
+    label: formatWeeklyBundleLabel(bundle.isoWeekKey, bundle.bundlePricePence),
+    affectedClassesCount,
+  };
+}
+
+/**
+ * Settles an unpaid weekly_class_bundles row by creating and linking a matching CASH payment.
+ */
+export async function markWeeklyBundlePaidByCash(
+  input: {
+    clientId: string;
+    bundleId: string;
+    paidAt?: string;
+  },
+  database = db
+): Promise<{
+  bundle: schema.WeeklyClassBundle;
+  payment: schema.Payment;
+}> {
+  const [bundle] = await database
+    .select()
+    .from(schema.weeklyClassBundles)
+    .where(
+      and(
+        eq(schema.weeklyClassBundles.id, input.bundleId),
+        eq(schema.weeklyClassBundles.clientId, input.clientId)
+      )
+    )
+    .limit(1);
+
+  if (!bundle) {
+    throw new Error('Weekly pass not found for this client');
+  }
+
+  if (bundle.paymentId) {
+    const [existingPayment] = await database
+      .select()
+      .from(schema.payments)
+      .where(eq(schema.payments.id, bundle.paymentId))
+      .limit(1);
+    if (existingPayment) {
+      return { bundle, payment: existingPayment };
+    }
+  }
+
+  let effectivePaidAt = input.paidAt || null;
+  if (!effectivePaidAt) {
+    const bundleAttendances = await database
+      .select({
+        startDatetime: schema.groupClasses.startDatetime,
+      })
+      .from(schema.classAttendance)
+      .innerJoin(schema.groupClasses, eq(schema.classAttendance.classId, schema.groupClasses.id))
+      .where(eq(schema.classAttendance.weeklyBundleId, bundle.id))
+      .orderBy(asc(schema.groupClasses.startDatetime))
+      .limit(1);
+    effectivePaidAt = bundleAttendances[0]?.startDatetime || bundle.createdAt;
+  }
+
+  const label = formatWeeklyBundleLabel(bundle.isoWeekKey, bundle.bundlePricePence);
+  const [insertedPayment] = await database
+    .insert(schema.payments)
+    .values({
+      clientId: input.clientId,
+      amountPence: bundle.bundlePricePence,
+      method: 'CASH',
+      allocationCategory: 'WEEKLY_CLASS_BUNDLE',
+      paidAt: effectivePaidAt,
+      reconciledAt: effectivePaidAt,
+      notes: `${label} · Paid Cash`,
+    })
+    .returning();
+
+  const [updatedBundle] = await database
+    .update(schema.weeklyClassBundles)
+    .set({ paymentId: insertedPayment.id })
+    .where(eq(schema.weeklyClassBundles.id, bundle.id))
+    .returning();
+
+  return {
+    bundle: updatedBundle || bundle,
+    payment: insertedPayment,
+  };
+}
+
+/**
  * Shared helper: links a payment to one or more unpaid class attendance rows (explicitly chosen,
  * appended incrementally from the class register, or auto-matched) and/or annotates linked PT sessions.
  */
@@ -1383,6 +1727,7 @@ export async function applyDirectChargeLinksForPayment(
     linkedClassAttendanceId?: string | null;
     linkedClassAttendanceIds?: string[] | null;
     linkedPtSessionIds?: string[] | null;
+    weeklyBundleTarget?: WeeklyBundleTargetInput | null;
     autoWriteOffFeePence?: number;
   },
   database = db
@@ -1546,6 +1891,13 @@ export async function applyDirectChargeLinksForPayment(
   }
 
   // Reconcile/detach stale class links on this payment
+  if (input.allocationCategory !== 'WEEKLY_CLASS_BUNDLE') {
+    await database
+      .update(schema.weeklyClassBundles)
+      .set({ paymentId: null })
+      .where(eq(schema.weeklyClassBundles.paymentId, input.payment.id));
+  }
+
   if (input.allocationCategory !== 'SINGLE_CLASS') {
     if (existingLinkedAtts.length > 0) {
       await database
@@ -1576,7 +1928,21 @@ export async function applyDirectChargeLinksForPayment(
   let resolvedClassNote: string | null = null;
   let classAllocationSuffix: string | null = null;
 
-  if (input.allocationCategory === 'SINGLE_CLASS' && requestedClassIds.length > 0) {
+  if (input.allocationCategory === 'WEEKLY_CLASS_BUNDLE') {
+    const bundleRes = await upsertAndLinkWeeklyBundleForPayment(
+      {
+        clientId: input.clientId,
+        payment: input.payment,
+        weeklyBundleTarget: input.weeklyBundleTarget,
+      },
+      database
+    );
+    classAllocationSuffix = `Linked to ${bundleRes.label}`;
+    resolvedClassNote =
+      input.payment.method === 'CASH'
+        ? `${bundleRes.label} · Cash`
+        : `Monzo Weekly Pass · ${classAllocationSuffix}`;
+  } else if (input.allocationCategory === 'SINGLE_CLASS' && requestedClassIds.length > 0) {
     const matchedRows = await database
       .select({
         att: schema.classAttendance,
@@ -1905,7 +2271,12 @@ export async function allocateClientPaymentAndCredits(
     : undefined;
   let effectiveSingleClassId = input.linkedClassAttendanceId;
 
+  const isWeeklyBundleSelection = Boolean(
+    input.bookAndLinkClass?.weeklyBundleKind || input.bookAndLinkClass?.weeklyBundleId
+  );
+
   if (
+    !isWeeklyBundleSelection &&
     input.bookAndLinkClass &&
     (input.bookAndLinkClass.groupClassId || input.bookAndLinkClass.virtualClassDate)
   ) {
@@ -1925,11 +2296,12 @@ export async function allocateClientPaymentAndCredits(
     }
   }
 
-  const nextCategory =
-    effectiveSingleClassId ||
-    (Array.isArray(effectiveClassIds) && effectiveClassIds.length > 0)
-      ? 'SINGLE_CLASS'
-      : input.allocationCategory || 'PT_CREDIT_OR_SESSION';
+  const nextCategory = isWeeklyBundleSelection
+    ? 'WEEKLY_CLASS_BUNDLE'
+    : effectiveSingleClassId ||
+      (Array.isArray(effectiveClassIds) && effectiveClassIds.length > 0)
+    ? 'SINGLE_CLASS'
+    : input.allocationCategory || 'PT_CREDIT_OR_SESSION';
   const nowIso = new Date().toISOString();
 
   const linkResult = await applyDirectChargeLinksForPayment(
@@ -1940,6 +2312,13 @@ export async function allocateClientPaymentAndCredits(
       linkedClassAttendanceId: effectiveSingleClassId,
       linkedClassAttendanceIds: effectiveClassIds,
       linkedPtSessionIds: input.linkedPtSessionIds,
+      weeklyBundleTarget: isWeeklyBundleSelection
+        ? {
+            kind: input.bookAndLinkClass?.weeklyBundleKind ?? null,
+            isoWeekKey: input.bookAndLinkClass?.weeklyBundleWeekKey ?? null,
+            bundleId: input.bookAndLinkClass?.weeklyBundleId ?? null,
+          }
+        : null,
       autoWriteOffFeePence: input.autoWriteOffFeePence,
     },
     database

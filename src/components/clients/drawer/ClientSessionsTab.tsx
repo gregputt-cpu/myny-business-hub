@@ -15,7 +15,11 @@ import {
 } from 'lucide-react';
 import type { ClientProfile360 } from '../../../db/queries';
 import { formatPence } from '../../../core/ledger';
-import { getClassCashPricePence, isScheduleOnlyClass } from '../../../core/classPricing';
+import {
+  getClassCashPricePence,
+  getWeeklyBundleMetaForClass,
+  isScheduleOnlyClass,
+} from '../../../core/classPricing';
 import { filterEligibleClientClassCreditCandidates } from '../../../core/classPaymentCandidates';
 
 function formatUKDateFull(dateInput?: string | null): string {
@@ -68,7 +72,8 @@ export interface ClientSessionsTabProps {
       source: 'QUEUE' | 'CLIENT_CREDIT';
       autoWriteOffFeePence?: number;
       feeWriteOffReason?: string;
-    }
+    },
+    bundlePaymentMethod?: 'CASH' | 'MONZO' | 'UNPAID'
   ) => Promise<void> | void;
   onLinkPaymentToClass?: (
     attendanceId: string,
@@ -223,6 +228,9 @@ export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
   const [selectedPaymentMode, setSelectedPaymentMode] = useState<
     'SINGLE_MONZO' | 'SINGLE_CASH' | 'ACCOUNT_CREDIT' | 'WEEKLY_BUNDLE'
   >(profile.client.defaultPaymentMethod === 'CASH' ? 'SINGLE_CASH' : 'SINGLE_MONZO');
+  const [bundlePaymentMethod, setBundlePaymentMethod] = useState<'CASH' | 'UNPAID'>(
+    profile.client.defaultPaymentMethod === 'CASH' ? 'CASH' : 'UNPAID'
+  );
   const [isAddingToClass, setIsAddingToClass] = useState<boolean>(false);
   const [addClassFeedback, setAddClassFeedback] = useState<string | null>(null);
 
@@ -529,7 +537,12 @@ export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
         };
       }
 
-      await onAddToClass(selectedClassId, selectedPaymentMode, linkPaymentInput);
+      await onAddToClass(
+        selectedClassId,
+        selectedPaymentMode,
+        linkPaymentInput,
+        selectedPaymentMode === 'WEEKLY_BUNDLE' ? bundlePaymentMethod : undefined
+      );
       const addedClass = availableClasses.find((c) => c.id === selectedClassId);
       const feedbackMsg = addedClass
         ? `✓ Added ${profile.client.fullName} to ${addedClass.title}${
@@ -1001,12 +1014,16 @@ export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
                 Payment Mode
               </label>
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
-                {[
-                  { mode: 'SINGLE_MONZO' as const, label: 'Monzo / Bank Transfer' },
-                  { mode: 'ACCOUNT_CREDIT' as const, label: 'Unpaid / Account Credit' },
-                  { mode: 'SINGLE_CASH' as const, label: 'Cash (Auto-Record)' },
-                  { mode: 'WEEKLY_BUNDLE' as const, label: 'Weekly Pass (£15)' },
-                ].map(({ mode, label }) => {
+                {(() => {
+                  const selectedCls = availableClasses.find((c) => c.id === selectedClassId);
+                  const weeklyMeta = getWeeklyBundleMetaForClass(selectedCls?.title || '');
+                  return [
+                    { mode: 'SINGLE_MONZO' as const, label: 'Monzo / Bank Transfer' },
+                    { mode: 'ACCOUNT_CREDIT' as const, label: 'Unpaid / Account Credit' },
+                    { mode: 'SINGLE_CASH' as const, label: 'Cash (Auto-Record)' },
+                    { mode: 'WEEKLY_BUNDLE' as const, label: weeklyMeta.shortLabel },
+                  ];
+                })().map(({ mode, label }) => {
                   const isSelected = selectedPaymentMode === mode;
                   return (
                     <button
@@ -1024,6 +1041,43 @@ export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
                   );
                 })}
               </div>
+
+              {selectedPaymentMode === 'WEEKLY_BUNDLE' && (() => {
+                const selectedCls = availableClasses.find((c) => c.id === selectedClassId);
+                const weeklyMeta = getWeeklyBundleMetaForClass(selectedCls?.title || '');
+                const passPriceStr = formatPence(weeklyMeta.pricePence);
+                return (
+                  <div className="pt-2 flex flex-wrap items-center justify-between gap-2 bg-emerald-950/30 border border-emerald-800/60 rounded-lg px-3 py-2 text-xs">
+                    <span className="text-emerald-200 font-medium">
+                      {weeklyMeta.label} — {passPriceStr}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setBundlePaymentMethod('CASH')}
+                        className={`px-2.5 py-1 rounded-md font-semibold border transition ${
+                          bundlePaymentMethod === 'CASH'
+                            ? 'bg-emerald-600 border-emerald-500 text-white'
+                            : 'bg-slate-900 border-slate-700 text-slate-300 hover:text-white'
+                        }`}
+                      >
+                        Paid Cash ({passPriceStr})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setBundlePaymentMethod('UNPAID')}
+                        className={`px-2.5 py-1 rounded-md font-semibold border transition ${
+                          bundlePaymentMethod === 'UNPAID'
+                            ? 'bg-amber-600 border-amber-500 text-white'
+                            : 'bg-slate-900 border-slate-700 text-slate-300 hover:text-white'
+                        }`}
+                      >
+                        Unpaid / Link Monzo Later
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
 
             {/* Link Payment (Optional) Section */}

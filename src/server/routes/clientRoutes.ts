@@ -6,6 +6,7 @@ import {
   createClientProfile,
   updateClientProfile,
   allocateClientPaymentAndCredits,
+  markWeeklyBundlePaidByCash,
 } from '../../db/queries.js';
 import { getClientUnpaidCharges } from '../../db/financeQueries.js';
 import {
@@ -122,6 +123,28 @@ export async function handleClientRoutes(
       manusAllocation: { queuedInBackground: true },
       profile,
     });
+  }
+
+  const payBundleCashMatch = pathname.match(
+    /^\/api\/clients\/([^/]+)\/weekly-bundles\/([^/]+)\/pay-cash$/
+  );
+  if (payBundleCashMatch && method === 'POST') {
+    const [, clientId, bundleId] = payBundleCashMatch;
+    const body = await parseJsonBody(req);
+    try {
+      const result = await markWeeklyBundlePaidByCash({
+        clientId,
+        bundleId,
+        paidAt: body?.paidAt ? String(body.paidAt) : undefined,
+      });
+      enqueueBackgroundCloudflarePush();
+      const updatedProfile = await getClientProfile360(clientId);
+      return sendJson(res, 200, { ...result, updatedProfile });
+    } catch (err: any) {
+      return sendJson(res, 400, {
+        error: err?.message || 'Failed to mark weekly pass paid by cash',
+      });
+    }
   }
 
   const clientMatch = pathname.match(/^\/api\/clients\/([^/]+)$/);

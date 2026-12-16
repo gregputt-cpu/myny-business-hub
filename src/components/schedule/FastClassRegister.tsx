@@ -17,6 +17,7 @@ import {
 import { type CandidateClassMonzoPayment, type ClassRegisterData } from '../../db/scheduleQueries';
 import {
   getClassCashPricePence,
+  getWeeklyBundleMetaForClass,
   hasCashDiscountForClass,
   isStaySteadyOrFallPreventionClass,
 } from '../../core/classPricing';
@@ -444,15 +445,47 @@ export const FastClassRegister: React.FC<FastClassRegisterProps> = ({
     }
   };
 
+  const handleSetBundlePaymentMethod = async (
+    clientId: string,
+    bundleMethod: 'CASH' | 'MONZO' | 'UNPAID'
+  ) => {
+    setUpdatingClientId(clientId);
+    try {
+      const res = await fetch(`/api/classes/${classId}/attendance/${clientId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          attended: true,
+          paymentMode: 'WEEKLY_BUNDLE',
+          bundlePaymentMethod: bundleMethod,
+        }),
+      });
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => ({}));
+        throw new Error(errJson.error || 'Failed to update weekly pass payment');
+      }
+      if (linkingMonzoClientId === clientId && bundleMethod !== 'MONZO') {
+        setLinkingMonzoClientId(null);
+      }
+      await fetchRegister(true);
+    } catch (err: any) {
+      alert(`Error updating weekly pass payment: ${err.message}`);
+    } finally {
+      setUpdatingClientId(null);
+    }
+  };
+
   const handleLinkMonzoToAttendance = async (
     attendeeId: string,
     clientId: string,
     paymentId: string
   ) => {
+    const attendee = data?.attendees.find((a) => a.clientId === clientId);
+    const isWeeklyBundle = attendee?.paymentMode === 'WEEKLY_BUNDLE';
     setLinkingPaymentId(paymentId);
     try {
       let targetAttendanceId = attendeeId;
-      if (attendeeId.startsWith('roster:')) {
+      if (!isWeeklyBundle && attendeeId.startsWith('roster:')) {
         const ensureRes = await fetch(`/api/classes/${classId}/attendance/${clientId}`, {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
@@ -467,17 +500,33 @@ export const FastClassRegister: React.FC<FastClassRegisterProps> = ({
         }
       }
 
+      const bundleMeta = data ? getWeeklyBundleMetaForClass(data.groupClass.title) : null;
       const res = await fetch('/api/finances/reconcile-monzo', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          paymentId,
-          clientId,
-          allocationCategory: 'SINGLE_CLASS',
-          linkedClassAttendanceId: targetAttendanceId,
-          saveAlias: true,
-          skipOverview: true,
-        }),
+        body: JSON.stringify(
+          isWeeklyBundle && data && bundleMeta
+            ? {
+                paymentId,
+                clientId,
+                allocationCategory: 'WEEKLY_CLASS_BUNDLE',
+                bookAndLinkClass: {
+                  weeklyBundleId: attendee?.weeklyBundleId || null,
+                  weeklyBundleKind: bundleMeta.kind,
+                  weeklyBundleWeekKey: data.groupClass.isoWeekKey,
+                },
+                saveAlias: true,
+                skipOverview: true,
+              }
+            : {
+                paymentId,
+                clientId,
+                allocationCategory: 'SINGLE_CLASS',
+                linkedClassAttendanceId: targetAttendanceId,
+                saveAlias: true,
+                skipOverview: true,
+              }
+        ),
       });
       if (!res.ok) {
         const errJson = await res.json().catch(() => ({}));
@@ -1062,6 +1111,60 @@ export const FastClassRegister: React.FC<FastClassRegisterProps> = ({
                         </span>
                       </div>
 
+                      {/* Weekly Pass Cash / Monzo Settlement Strip */}
+                      {attendee.paymentMode === 'WEEKLY_BUNDLE' && (() => {
+                        const bMeta = getWeeklyBundleMetaForClass(groupClass.title);
+                        const passPricePence = attendee.weeklyBundlePricePence ?? bMeta.pricePence;
+                        const passPriceLabel = `£${(passPricePence / 100).toFixed(2)}`;
+                        if (attendee.weeklyBundlePaid) {
+                          return (
+                            <div className="mt-1.5 flex items-center flex-wrap gap-2">
+                              <span className="px-2 py-0.5 bg-emerald-950/90 text-emerald-300 border border-emerald-700/60 rounded-lg text-[11px] font-medium">
+                                ✓ Weekly Pass Paid ({attendee.weeklyBundlePaymentMethod === 'CASH' ? 'Cash' : 'Monzo'} {passPriceLabel})
+                              </span>
+                              <button
+                                type="button"
+                                disabled={isUpdating}
+                                onClick={() => handleSetBundlePaymentMethod(attendee.clientId, 'UNPAID')}
+                                className="text-[11px] text-slate-400 hover:text-amber-300 underline underline-offset-2 transition disabled:opacity-50"
+                              >
+                                Unlink / Mark Unpaid
+                              </button>
+                            </div>
+                          );
+                        }
+                        return (
+                          <div className="mt-1.5 flex items-center flex-wrap gap-2">
+                            <span className="px-2 py-0.5 bg-amber-950/70 text-amber-300 border border-amber-700/60 rounded-lg text-[11px] font-semibold">
+                              Pass Unpaid ({passPriceLabel} debit)
+                            </span>
+                            <button
+                              type="button"
+                              disabled={isUpdating}
+                              onClick={() => handleSetBundlePaymentMethod(attendee.clientId, 'CASH')}
+                              className="px-2.5 py-0.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-[11px] font-bold flex items-center space-x-1 transition disabled:opacity-50"
+                            >
+                              <Banknote className="w-3 h-3" />
+                              <span>Paid Cash ({passPriceLabel})</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isUpdating}
+                              onClick={() => {
+                                setLinkingMonzoClientId(
+                                  linkingMonzoClientId === attendee.clientId ? null : attendee.clientId
+                                );
+                                setShowAllMonzoCandidates(false);
+                                setMonzoPickerSearch('');
+                              }}
+                              className="px-2.5 py-0.5 bg-blue-950/90 hover:bg-blue-900 text-blue-300 border border-blue-700/60 rounded-lg text-[11px] font-semibold transition disabled:opacity-50"
+                            >
+                              {linkingMonzoClientId === attendee.clientId ? 'Close Picker' : 'Link Monzo…'}
+                            </button>
+                          </div>
+                        );
+                      })()}
+
                       {/* Under Status & Charge: Monzo linking strip if attended or pre-booked on register */}
                       {attendee.paymentMode === 'SINGLE_MONZO' &&
                         (attendee.attended ||
@@ -1177,24 +1280,36 @@ export const FastClassRegister: React.FC<FastClassRegisterProps> = ({
                       </span>
                     </button>
 
-                    {/* Tue/Thu/Sat Weekly Bundle */}
-                    <button
-                      type="button"
-                      onClick={() => handleChangePaymentMode(attendee.clientId, 'WEEKLY_BUNDLE')}
-                      className={`py-1.5 px-3 text-xs font-bold rounded-lg transition min-h-[48px] flex flex-col items-center justify-center leading-tight ${
-                        attendee.paymentMode === 'WEEKLY_BUNDLE'
-                          ? 'bg-emerald-600 text-white shadow-sm'
-                          : 'text-slate-400 hover:text-emerald-400 hover:bg-slate-800/80'
-                      }`}
-                    >
-                      <span className="flex items-center space-x-1">
-                        <Sparkles className="w-3.5 h-3.5 shrink-0" />
-                        <span>Weekly Bundle</span>
-                      </span>
-                      <span className="text-[10px] font-medium opacity-85">
-                        {attendee.hasActiveWeeklyBundle ? 'Pass Active ✓' : 'Weekly Pass'}
-                      </span>
-                    </button>
+                    {/* Weekly Pass (Virtual £10 / In-Person £15) */}
+                    {(() => {
+                      const bMeta = getWeeklyBundleMetaForClass(groupClass.title);
+                      const passPriceLabel = `£${((attendee.weeklyBundlePricePence ?? bMeta.pricePence) / 100).toFixed(0)}`;
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => handleChangePaymentMode(attendee.clientId, 'WEEKLY_BUNDLE')}
+                          className={`py-1.5 px-3 text-xs font-bold rounded-lg transition min-h-[48px] flex flex-col items-center justify-center leading-tight ${
+                            attendee.paymentMode === 'WEEKLY_BUNDLE'
+                              ? 'bg-emerald-600 text-white shadow-sm'
+                              : 'text-slate-400 hover:text-emerald-400 hover:bg-slate-800/80'
+                          }`}
+                        >
+                          <span className="flex items-center space-x-1">
+                            <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                            <span>Weekly ({passPriceLabel})</span>
+                          </span>
+                          <span className="text-[10px] font-medium opacity-85">
+                            {attendee.hasActiveWeeklyBundle
+                              ? attendee.weeklyBundlePaid
+                                ? `Paid ${attendee.weeklyBundlePaymentMethod === 'CASH' ? 'Cash' : 'Monzo'} ✓`
+                                : 'Pass Unpaid'
+                              : bMeta.kind === 'VIRTUAL'
+                              ? 'Mon/Wed/Fri'
+                              : 'Tue/Thu/Sat'}
+                          </span>
+                        </button>
+                      );
+                    })()}
                   </div>
                 </div>
 

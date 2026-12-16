@@ -17,6 +17,19 @@ export type ClassPaymentMode =
   | 'ACCOUNT_CREDIT'
   | 'WEEKLY_BUNDLE';
 
+export type WeeklyBundleKind = 'IN_PERSON' | 'VIRTUAL';
+
+export const IN_PERSON_WEEKLY_BUNDLE_PRICE_PENCE = 1500;
+export const VIRTUAL_WEEKLY_BUNDLE_PRICE_PENCE = 1000;
+
+export interface WeeklyBundleMeta {
+  kind: WeeklyBundleKind;
+  pricePence: number;
+  label: string;
+  shortLabel: string;
+  keySuffix: string;
+}
+
 export interface ResolvedClassPricing {
   canonicalTitle: string;
   standardPricePence: number;
@@ -66,6 +79,75 @@ export function isParkinsonsClass(title: string): boolean {
 
 export function isScheduleOnlyClass(title: string): boolean {
   return isParkinsonsClass(title);
+}
+
+export function getWeeklyBundleMetaForClass(title: string): WeeklyBundleMeta {
+  if (isVirtualHiitClass(title)) {
+    return {
+      kind: 'VIRTUAL',
+      pricePence: VIRTUAL_WEEKLY_BUNDLE_PRICE_PENCE,
+      label: 'Virtual Weekly Pass (Mon/Wed/Fri)',
+      shortLabel: 'Weekly Pass (£10)',
+      keySuffix: '-VIRTUAL',
+    };
+  }
+  return {
+    kind: 'IN_PERSON',
+    pricePence: IN_PERSON_WEEKLY_BUNDLE_PRICE_PENCE,
+    label: 'In-Person Weekly Pass (Tue/Thu/Sat)',
+    shortLabel: 'Weekly Pass (£15)',
+    keySuffix: '',
+  };
+}
+
+export function buildWeeklyBundleKey(
+  isoWeekKey: string,
+  kind: WeeklyBundleKind = 'IN_PERSON'
+): string {
+  const base = String(isoWeekKey || '')
+    .trim()
+    .replace(/-(VIRTUAL|SS)$/i, '');
+  if (kind === 'VIRTUAL') {
+    return `${base}-VIRTUAL`;
+  }
+  return base;
+}
+
+export function parseWeeklyBundleKey(rawKey: string): {
+  baseIsoWeekKey: string;
+  kind: 'IN_PERSON' | 'VIRTUAL' | 'STAY_STEADY';
+} {
+  const clean = String(rawKey || '').trim();
+  if (/-VIRTUAL$/i.test(clean)) {
+    return {
+      baseIsoWeekKey: clean.replace(/-VIRTUAL$/i, ''),
+      kind: 'VIRTUAL',
+    };
+  }
+  if (/-SS$/i.test(clean)) {
+    return {
+      baseIsoWeekKey: clean.replace(/-SS$/i, ''),
+      kind: 'STAY_STEADY',
+    };
+  }
+  return {
+    baseIsoWeekKey: clean,
+    kind: 'IN_PERSON',
+  };
+}
+
+export function formatWeeklyBundleLabel(
+  rawKey: string,
+  _pricePence?: number
+): string {
+  const parsed = parseWeeklyBundleKey(rawKey);
+  if (parsed.kind === 'VIRTUAL') {
+    return `Virtual Weekly Pass (Mon/Wed/Fri · ${parsed.baseIsoWeekKey})`;
+  }
+  if (parsed.kind === 'STAY_STEADY') {
+    return `Stay Steady 3-Class Bundle (${parsed.baseIsoWeekKey})`;
+  }
+  return `In-Person Weekly Pass (Tue/Thu/Sat · ${parsed.baseIsoWeekKey})`;
 }
 
 /**

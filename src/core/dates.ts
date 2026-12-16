@@ -38,6 +38,55 @@ export function isWeeklyBundleEligibleDay(dateInput: Date | string): boolean {
 }
 
 /**
+ * Checks if a class is on Monday, Wednesday, or Friday (the Virtual HIIT weekly pass days).
+ */
+export function isVirtualWeeklyBundleEligibleDay(dateInput: Date | string): boolean {
+  const date = typeof dateInput === 'string' ? new Date(dateInput) : dateInput;
+  const day = date.getDay(); // 1 = Mon, 3 = Wed, 5 = Fri
+  return day === 1 || day === 3 || day === 5;
+}
+
+/**
+ * Resolves the target ISO week key ("YYYY-Www") for a weekly pass payment.
+ * Payments sent on Sunday roll forward +1 day to Monday's upcoming week.
+ */
+export function getTargetIsoWeekKeyForPaymentDate(dateInput: Date | string): string {
+  const date = typeof dateInput === 'string' ? new Date(dateInput) : dateInput;
+  if (Number.isNaN(date.getTime())) {
+    return getISOWeekKey(new Date());
+  }
+  const londonYmd = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Europe/London',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(date);
+  const noonUtc = new Date(`${londonYmd}T12:00:00Z`);
+  if (noonUtc.getUTCDay() === 0) {
+    noonUtc.setUTCDate(noonUtc.getUTCDate() + 1);
+  }
+  return getISOWeekKey(noonUtc);
+}
+
+/**
+ * Returns the Monday "YYYY-MM-DD" date for an ISO week key (e.g. "2026-W51" or "2026-W51-VIRTUAL").
+ */
+export function isoWeekKeyToMondayYmd(isoWeekKey: string): string | null {
+  const m = String(isoWeekKey || '').trim().match(/^(\d{4})-W(\d{2})/);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const weekNum = Number(m[2]);
+  if (!Number.isFinite(year) || !Number.isFinite(weekNum) || weekNum < 1 || weekNum > 53) {
+    return null;
+  }
+  const jan4 = new Date(Date.UTC(year, 0, 4, 12, 0, 0));
+  const jan4IsoDow = (jan4.getUTCDay() + 6) % 7;
+  const week1MondayMs = jan4.getTime() - jan4IsoDow * 86400000;
+  const targetMonday = new Date(week1MondayMs + (weekNum - 1) * 7 * 86400000);
+  return targetMonday.toISOString().slice(0, 10);
+}
+
+/**
  * Checks if a given date matches a recurring fortnightly schedule based on anchorDate.
  */
 export function matchesFortnightlyParity(targetDate: Date | string, anchorDate: Date | string): boolean {

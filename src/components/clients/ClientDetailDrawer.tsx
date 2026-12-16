@@ -145,6 +145,7 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
   const [sessionActionLoading, setSessionActionLoading] = useState<string | null>(null);
   const [markingCashSessionId, setMarkingCashSessionId] = useState<string | null>(null);
   const [markingCashAttendanceId, setMarkingCashAttendanceId] = useState<string | null>(null);
+  const [markingCashBundleId, setMarkingCashBundleId] = useState<string | null>(null);
 
   // Unpaid Charges for Unmatched Monzo & Allocation
   const [unpaidCharges, setUnpaidCharges] = useState<ClientUnpaidChargesResult | null>(null);
@@ -584,6 +585,47 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
     }
   };
 
+  const handleMarkWeeklyBundlePaidByCash = async (item: {
+    bundleId: string;
+    description: string;
+    debitPence: number;
+  }) => {
+    if (!client?.id) return;
+    setMarkingCashBundleId(item.bundleId);
+    try {
+      const res = await apiFetch(
+        `/api/clients/${encodeURIComponent(client.id)}/weekly-bundles/${encodeURIComponent(
+          item.bundleId
+        )}/pay-cash`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        }
+      );
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => ({}));
+        throw new Error(errJson.error || 'Failed to mark weekly pass paid by cash');
+      }
+      await fetchProfile();
+      onRefreshList?.();
+      fetch(`/api/clients/${client.id}/unpaid-charges`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data: ClientUnpaidChargesResult | null) => {
+          if (data) setUnpaidCharges(data);
+        })
+        .catch(() => {});
+
+      const feedbackMsg = `✓ Marked ${item.description} (${formatPence(item.debitPence)}) paid by cash!`;
+      setAllocationFeedback(feedbackMsg);
+      setTimeout(() => setAllocationFeedback((prev) => (prev === feedbackMsg ? null : prev)), 4000);
+    } catch (err: any) {
+      alert(`Error recording weekly pass cash payment: ${err.message}`);
+    } finally {
+      setMarkingCashBundleId(null);
+    }
+  };
+
   const handleLinkPaymentToClassAttendance = async (
     attendanceId: string,
     linkPayment: ClassPaymentLinkInput
@@ -636,13 +678,18 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
   const handleAddClientToClass = async (
     classId: string,
     paymentMode: 'SINGLE_MONZO' | 'SINGLE_CASH' | 'ACCOUNT_CREDIT' | 'WEEKLY_BUNDLE',
-    linkPayment?: ClassPaymentLinkInput
+    linkPayment?: ClassPaymentLinkInput,
+    bundlePaymentMethod?: 'CASH' | 'MONZO' | 'UNPAID'
   ) => {
     if (!clientId) return;
     const res = await apiFetch(`/api/classes/${classId}/attendees`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ clientId, paymentMode }),
+      body: JSON.stringify({
+        clientId,
+        paymentMode,
+        ...(bundlePaymentMethod ? { bundlePaymentMethod } : {}),
+      }),
     });
 
     if (!res.ok) {
@@ -1047,7 +1094,11 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
       });
       const payload: any = {
         paymentId: allocatingTx.id,
-        allocationCategory: bookAndLinkClass ? 'SINGLE_CLASS' : modalAllocationCategory,
+        allocationCategory: bookAndLinkClass?.weeklyBundleKind
+          ? 'WEEKLY_CLASS_BUNDLE'
+          : bookAndLinkClass
+          ? 'SINGLE_CLASS'
+          : modalAllocationCategory,
         linkedClassAttendanceId: modalLinkedClassIds[0] || null,
         linkedClassAttendanceIds:
           modalAllocationCategory === 'SINGLE_CLASS'
@@ -3416,6 +3467,37 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
                                             </button>
                                           );
                                         })()}
+
+                                      {/* Paid by Cash Button / Paid Badge for Weekly Bundles */}
+                                      {tx.type === 'WEEKLY_BUNDLE' && !tx.isHistoricalPreBaseline && (
+                                        tx.linkedPaymentId ? (
+                                          <span className="px-2 py-0.5 text-[10px] font-bold bg-emerald-950/90 text-emerald-300 border border-emerald-700/80 rounded-md inline-flex items-center space-x-1">
+                                            <Check className="w-3 h-3 text-emerald-400" />
+                                            <span>Paid ✓</span>
+                                          </span>
+                                        ) : tx.debitPence > 0 ? (
+                                          <button
+                                            type="button"
+                                            disabled={markingCashBundleId === (tx.weeklyBundleId || tx.id)}
+                                            onClick={() =>
+                                              handleMarkWeeklyBundlePaidByCash({
+                                                bundleId: tx.weeklyBundleId || tx.id,
+                                                description: tx.description,
+                                                debitPence: tx.debitPence,
+                                              })
+                                            }
+                                            className="px-2 py-0.5 text-[10px] font-bold bg-emerald-950/90 hover:bg-emerald-900 text-emerald-300 border border-emerald-700/80 rounded-md transition disabled:opacity-50 inline-flex items-center space-x-1"
+                                            title={`Mark ${tx.description} paid by cash (${formatPence(tx.debitPence)})`}
+                                          >
+                                            <Banknote className="w-3 h-3 text-emerald-400" />
+                                            <span>
+                                              {markingCashBundleId === (tx.weeklyBundleId || tx.id)
+                                                ? 'Recording...'
+                                                : `Paid by Cash (${formatPence(tx.debitPence)})`}
+                                            </span>
+                                          </button>
+                                        ) : null
+                                      )}
                                     </div>
 
                                     {/* PT Payment Allocation Detail Line */}
@@ -3993,7 +4075,11 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
               onSelectClass={(nextMode, nextKey) => {
                 setModalBookClassMode(nextMode);
                 setModalSelectedUpcomingKey(nextKey);
-                if (nextMode !== 'none') {
+                if (nextMode === 'weekly_virtual' || nextMode === 'weekly_inperson') {
+                  setModalLinkedClassIds([]);
+                  setModalLinkedPtIds([]);
+                  setModalAllocationCategory('WEEKLY_CLASS_BUNDLE');
+                } else if (nextMode !== 'none') {
                   setModalLinkedPtIds([]);
                   setModalAllocationCategory('SINGLE_CLASS');
                 }

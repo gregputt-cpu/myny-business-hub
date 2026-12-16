@@ -211,7 +211,13 @@ export async function handleScheduleRoutes(
   if (addAttendeeMatch && method === 'POST') {
     const classId = addAttendeeMatch[1];
     const body = await parseJsonBody(req);
-    const result = await addAttendeeToClass(classId, body.clientId, body.paymentMode);
+    const result = await addAttendeeToClass(
+      classId,
+      body.clientId,
+      body.paymentMode,
+      undefined,
+      body.bundlePaymentMethod
+    );
     enqueueBackgroundManusSync(() => syncWeybridgeAttendanceToManus(classId, body.clientId));
     enqueueBackgroundCloudflarePush();
     return sendJson(res, 201, result);

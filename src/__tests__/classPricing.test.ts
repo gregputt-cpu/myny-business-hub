@@ -18,13 +18,21 @@ import {
   backdateFallPreventionCreditToCash,
   createGroupClass,
   FALL_PREVENTION_CREDIT_TO_CASH_MIGRATION_KEY,
+  FIX_GUY_SOLWAY_W51_CASH_BUNDLE_KEY,
   getClassRegister,
   getScheduleEvents,
+  settleGuySolwayW51CashBundle,
   syncRecurringGroupClassesForWindow,
   updateAttendeePaymentAndAttendance,
   updateGroupClass,
 } from '../db/scheduleQueries.js';
-import { createClientProfile, updateClientProfile } from '../db/queries.js';
+import {
+  allocateClientPaymentAndCredits,
+  createClientProfile,
+  getClientProfile360,
+  markWeeklyBundlePaidByCash,
+  updateClientProfile,
+} from '../db/queries.js';
 import { calculateClientLedger } from '../core/ledger.js';
 
 describe('Class Pricing Tariffs, Cash Discounts & Saturday Bootcamp Schedule', () => {
@@ -940,6 +948,200 @@ describe('Class Pricing Tariffs, Cash Discounts & Saturday Bootcamp Schedule', (
       unattendedConverted: 0,
       cashPaymentsCreated: 0,
       cashPaymentsReused: 0,
+    });
+  });
+
+  it('supports In-Person (£15 Tue/Thu/Sat) and Virtual (£10 Mon/Wed/Fri) Weekly Passes with Cash/Monzo settlement and Guy Solway W51 fix', async () => {
+    const guy = await createClientProfile(
+      {
+        fullName: 'Guy Solway',
+        serviceType: 'CLASSES_ONLY',
+        isWeybridgeClassAttendee: true,
+      },
+      testDb
+    );
+    const alistair = await createClientProfile(
+      {
+        fullName: 'Alistair Lapping',
+        serviceType: 'CLASSES_ONLY',
+      },
+      testDb
+    );
+
+    // 2026-W51 classes (Mon Dec 14 .. Sat Dec 19)
+    const monVirtual = await createGroupClass(
+      {
+        title: 'Monday - Virtual HIIT',
+        startDatetime: '2026-12-14T07:00:00.000Z',
+        singleClassPricePence: 400,
+      },
+      testDb
+    );
+    const tueMetaFit = await createGroupClass(
+      {
+        title: 'MetaFit',
+        startDatetime: '2026-12-15T07:30:00.000Z',
+        singleClassPricePence: 800,
+      },
+      testDb
+    );
+    const wedVirtual = await createGroupClass(
+      {
+        title: 'Wednesday - Virtual HIIT',
+        startDatetime: '2026-12-16T07:00:00.000Z',
+        singleClassPricePence: 400,
+      },
+      testDb
+    );
+    const thuMetaPwr = await createGroupClass(
+      {
+        title: 'MetaPWR',
+        startDatetime: '2026-12-17T07:30:00.000Z',
+        singleClassPricePence: 800,
+      },
+      testDb
+    );
+    const friVirtual = await createGroupClass(
+      {
+        title: 'Friday - Virtual HIIT',
+        startDatetime: '2026-12-18T07:00:00.000Z',
+        singleClassPricePence: 400,
+      },
+      testDb
+    );
+
+    // 1. Mark Guy WEEKLY_BUNDLE with Cash (£15) on Tuesday MetaFit
+    const guyTue = await updateAttendeePaymentAndAttendance(
+      tueMetaFit.id,
+      guy.id,
+      { attended: true, paymentMode: 'WEEKLY_BUNDLE', bundlePaymentMethod: 'CASH' },
+      testDb
+    );
+    expect(guyTue.paymentMode).toBe('WEEKLY_BUNDLE');
+    expect(guyTue.chargedPence).toBe(0);
+
+    const regAfterGuyCash = await getClassRegister(tueMetaFit.id, testDb);
+    const guyRegRow = regAfterGuyCash?.attendees.find((a) => a.clientId === guy.id);
+    expect(guyRegRow?.weeklyBundlePaid).toBe(true);
+    expect(guyRegRow?.weeklyBundlePaymentMethod).toBe('CASH');
+    expect(guyRegRow?.weeklyBundlePricePence).toBe(1500);
+
+    // Thursday MetaPWR automatically sees Guy's In-Person Weekly Pass (0p), while Wednesday Virtual HIIT does NOT
+    const guyThu = await updateAttendeePaymentAndAttendance(
+      thuMetaPwr.id,
+      guy.id,
+      { attended: true },
+      testDb
+    );
+    expect(guyThu.paymentMode).toBe('WEEKLY_BUNDLE');
+    expect(guyThu.chargedPence).toBe(0);
+
+    const guyProfileAfterCash = await getClientProfile360(guy.id, testDb);
+    expect(guyProfileAfterCash?.ledger.runningBalancePence).toBe(0);
+
+    // 2. Guy can ALSO take a £10 Virtual Weekly Pass in the same week without colliding with 2026-W51
+    const guyMonVirtual = await updateAttendeePaymentAndAttendance(
+      monVirtual.id,
+      guy.id,
+      { attended: true, paymentMode: 'WEEKLY_BUNDLE', bundlePaymentMethod: 'CASH' },
+      testDb
+    );
+    expect(guyMonVirtual.paymentMode).toBe('WEEKLY_BUNDLE');
+    expect(guyMonVirtual.chargedPence).toBe(0);
+
+    const guyBundles = await testDb
+      .select()
+      .from(schema.weeklyClassBundles)
+      .where(eq(schema.weeklyClassBundles.clientId, guy.id));
+    expect(guyBundles.map((b) => `${b.isoWeekKey}:${b.bundlePricePence}`).sort()).toEqual([
+      '2026-W51-VIRTUAL:1000',
+      '2026-W51:1500',
+    ]);
+    const guyAfterBoth = await getClientProfile360(guy.id, testDb);
+    expect(guyAfterBoth?.ledger.runningBalancePence).toBe(0);
+
+    // 3. Reconciling a Sunday evening (£10) Monzo payment to Virtual Weekly Pass targets Monday's week (2026-W51-VIRTUAL)
+    const [sundayPay] = await testDb
+      .insert(schema.payments)
+      .values({
+        clientId: alistair.id,
+        amountPence: 1000,
+        method: 'MONZO_TRANSFER',
+        allocationCategory: 'UNASSIGNED',
+        paidAt: '2026-12-13T18:30:00.000Z',
+        notes: 'Monzo transfer from A Lapping (MYNY-TFPQDP)',
+      })
+      .returning();
+
+    await allocateClientPaymentAndCredits(
+      {
+        clientId: alistair.id,
+        paymentId: sundayPay.id,
+        allocationCategory: 'WEEKLY_CLASS_BUNDLE',
+        bookAndLinkClass: {
+          weeklyBundleKind: 'VIRTUAL',
+        },
+      },
+      testDb
+    );
+
+    const alistairProfile = await getClientProfile360(alistair.id, testDb);
+    expect(alistairProfile?.ledger.runningBalancePence).toBe(0);
+    const virtualWeekAtt = await testDb
+      .select()
+      .from(schema.classAttendance)
+      .where(eq(schema.classAttendance.clientId, alistair.id));
+    expect(
+      virtualWeekAtt.filter((a) =>
+        [monVirtual.id, wedVirtual.id, friVirtual.id].includes(a.classId) &&
+        a.paymentMode === 'WEEKLY_BUNDLE' &&
+        a.chargedPence === 0
+      )
+    ).toHaveLength(3);
+
+    // 4. markWeeklyBundlePaidByCash + settleGuySolwayW51CashBundle idempotently settle unpaid 2026-W51 bundles
+    const [legacyClient] = await testDb
+      .insert(schema.clients)
+      .values({ fullName: 'Legacy Cash Client', serviceType: 'CLASSES_ONLY' })
+      .returning();
+    const [unpaidBundle] = await testDb
+      .insert(schema.weeklyClassBundles)
+      .values({
+        clientId: legacyClient.id,
+        isoWeekKey: '2026-W49',
+        bundlePricePence: 1500,
+        paymentId: null,
+      })
+      .returning();
+    const beforeSettle = await getClientProfile360(legacyClient.id, testDb);
+    expect(beforeSettle?.ledger.runningBalancePence).toBe(-1500);
+
+    await markWeeklyBundlePaidByCash({ clientId: legacyClient.id, bundleId: unpaidBundle.id }, testDb);
+    const afterSettle = await getClientProfile360(legacyClient.id, testDb);
+    expect(afterSettle?.ledger.runningBalancePence).toBe(0);
+
+    // Simulate Guy Solway's unpaid W51 bundle scenario
+    await testDb
+      .update(schema.weeklyClassBundles)
+      .set({ paymentId: null })
+      .where(eq(schema.weeklyClassBundles.clientId, guy.id));
+
+    const firstGuyFix = await settleGuySolwayW51CashBundle(testDb);
+    expect(firstGuyFix.alreadyRan).toBe(false);
+    expect(firstGuyFix.settled).toBe(true);
+    expect(firstGuyFix.paymentId).toBeTruthy();
+
+    const [guyStateRow] = await testDb
+      .select()
+      .from(schema.syncState)
+      .where(eq(schema.syncState.key, FIX_GUY_SOLWAY_W51_CASH_BUNDLE_KEY));
+    expect(guyStateRow).toBeDefined();
+
+    const secondGuyFix = await settleGuySolwayW51CashBundle(testDb);
+    expect(secondGuyFix).toEqual({
+      alreadyRan: true,
+      settled: false,
+      paymentId: null,
     });
   });
 });

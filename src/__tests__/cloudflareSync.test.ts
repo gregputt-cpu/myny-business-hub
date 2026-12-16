@@ -446,6 +446,49 @@ describe('Cloudflare Website Two-Way Sync Engine', () => {
     expect(upcomingBooked.filter((a) => a.paymentLabel === 'Weekly Bundle')).toHaveLength(3);
   });
 
+  it('syncs Virtual Weekly Pass (itemType: pass) as £10 YYYY-Www-VIRTUAL bundle covering Mon/Wed/Fri classes', async () => {
+    await testDb.insert(schema.clients).values({
+      id: 'c-vp',
+      fullName: 'Alistair Lapping',
+      email: 'alistair@example.com',
+      serviceType: 'CLASSES_ONLY',
+    });
+
+    const passRes = await receiveCloudflareBooking(
+      {
+        bookingId: 'bk-vpass-1',
+        paymentRef: 'MYNY-VPASS-1',
+        userEmail: 'alistair@example.com',
+        userName: 'Alistair Lapping',
+        itemType: 'pass',
+        classId: 'pass',
+        amountPence: 1000,
+        paymentMethod: 'monzo_direct',
+        expiresAt: '2026-12-20T23:59:59.999Z',
+      },
+      testDb
+    );
+    expect(passRes.ok).toBe(true);
+
+    const vpBundles = await testDb
+      .select()
+      .from(schema.weeklyClassBundles)
+      .where(eq(schema.weeklyClassBundles.clientId, 'c-vp'));
+    expect(vpBundles).toHaveLength(1);
+    expect(vpBundles[0].isoWeekKey).toBe('2026-W51-VIRTUAL');
+    expect(vpBundles[0].bundlePricePence).toBe(1000);
+    expect(vpBundles[0].paymentId).toBeTruthy();
+
+    const vpAtts = await testDb
+      .select()
+      .from(schema.classAttendance)
+      .where(eq(schema.classAttendance.clientId, 'c-vp'));
+    expect(vpAtts).toHaveLength(3);
+    expect(
+      vpAtts.every((a) => a.paymentMode === 'WEEKLY_BUNDLE' && a.chargedPence === 0)
+    ).toBe(true);
+  });
+
   it('skips unchanged snapshot pushes unless force is true', async () => {
     await testDb.insert(schema.clients).values({
       id: 'c-hash',
@@ -636,7 +679,9 @@ describe('Cloudflare Website Two-Way Sync Engine', () => {
   });
 
   it('extracts Virtual HIIT classes and Zoom links from Google Calendar Classes calendar', async () => {
-    const nowMs = Date.UTC(2026, 11, 13, 12, 0, 0);
+    const nowMs = Date.now();
+    const tomorrowYmd = new Date(nowMs + 86400_000).toISOString().slice(0, 10);
+    const dayAfterYmd = new Date(nowMs + 2 * 86400_000).toISOString().slice(0, 10);
     await testDb.insert(schema.syncState).values([
       { key: GCAL_KEYS.ACCESS_TOKEN, value: 'test-access-token' },
       { key: GCAL_KEYS.REFRESH_TOKEN, value: 'test-refresh-token' },
@@ -669,8 +714,8 @@ describe('Cloudflare Website Two-Way Sync Engine', () => {
                 id: 'ev-mon-hiit',
                 status: 'confirmed',
                 summary: 'Monday - Virtual HIIT',
-                start: { dateTime: '2026-12-14T07:00:00Z' },
-                end: { dateTime: '2026-12-14T07:30:00Z' },
+                start: { dateTime: `${tomorrowYmd}T07:00:00Z` },
+                end: { dateTime: `${tomorrowYmd}T07:30:00Z` },
                 conferenceData: {
                   conferenceId: '81623481648',
                   entryPoints: [
@@ -687,8 +732,8 @@ describe('Cloudflare Website Two-Way Sync Engine', () => {
                 id: 'ev-tue-metafit',
                 status: 'confirmed',
                 summary: 'MetaFit',
-                start: { dateTime: '2026-12-15T07:30:00Z' },
-                end: { dateTime: '2026-12-15T08:00:00Z' },
+                start: { dateTime: `${dayAfterYmd}T07:30:00Z` },
+                end: { dateTime: `${dayAfterYmd}T08:00:00Z` },
               },
             ],
           }),
@@ -709,7 +754,7 @@ describe('Cloudflare Website Two-Way Sync Engine', () => {
       id: 'gcal_ev-mon-hiit',
       googleEventId: 'ev-mon-hiit',
       title: 'Monday - Virtual HIIT',
-      classDate: '2026-12-14',
+      classDate: tomorrowYmd,
       startTime: '07:00',
       durationMinutes: 30,
       priceGbp: 4,

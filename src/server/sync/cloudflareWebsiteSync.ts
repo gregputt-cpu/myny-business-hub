@@ -10,12 +10,22 @@ import {
   setSyncStateValue,
 } from '../../db/syncSchemaInit.js';
 import {
+  buildWeeklyBundleKey,
+  IN_PERSON_WEEKLY_BUNDLE_PRICE_PENCE,
   isParkinsonsClass,
   isSameClassFamily,
   isStaySteadyOrFallPreventionClass,
   isVirtualHiitClass,
+  parseWeeklyBundleKey,
+  VIRTUAL_WEEKLY_BUNDLE_PRICE_PENCE,
 } from '../../core/classPricing.js';
-import { formatTimeUK, getISOWeekKey, toDateKey } from '../../core/dates.js';
+import {
+  formatTimeUK,
+  getISOWeekKey,
+  getTargetIsoWeekKeyForPaymentDate,
+  isoWeekKeyToMondayYmd,
+  toDateKey,
+} from '../../core/dates.js';
 import { calculateClientLedger } from '../../core/ledger.js';
 import {
   getCachedGoogleVirtualClasses,
@@ -113,6 +123,7 @@ export interface IncomingCloudflareBookingPayload {
   amountGbp?: number;
   amountPence?: number;
   paymentMethod?: string;
+  expiresAt?: number | string;
 }
 
 export function getCloudflareSyncConfig(): { siteUrl: string; secret: string } {
@@ -200,15 +211,7 @@ function getLondonYmd(isoOrDate: string | Date): string {
 }
 
 function isoWeekToApproxMondayYmd(isoWeekKey: string): string | null {
-  const match = String(isoWeekKey || '').match(/^(\d{4})-W(\d{2})$/);
-  if (!match) return null;
-  const year = Number(match[1]);
-  const week = Number(match[2]);
-  const jan4 = new Date(Date.UTC(year, 0, 4, 12, 0, 0));
-  const day = (jan4.getUTCDay() + 6) % 7;
-  const week1Mon = new Date(jan4.getTime() - day * 86400000);
-  const targetMon = new Date(week1Mon.getTime() + (week - 1) * 7 * 86400000);
-  return targetMon.toISOString().slice(0, 10);
+  return isoWeekKeyToMondayYmd(isoWeekKey);
 }
 
 function describeLinkedPaymentLabel(payment: schema.Payment | undefined): string {
@@ -524,7 +527,8 @@ export async function buildCloudflareClassSnapshot(
       if (!isPaid && !isPreBaselineBundle && (hasAttendedInBundle || isStartedOrPast)) {
         outstandingClassPence += Math.max(0, b.bundlePricePence);
       }
-      if (b.isoWeekKey >= currentIsoWeekKey) {
+      const baseBundleWeek = parseWeeklyBundleKey(b.isoWeekKey).baseIsoWeekKey;
+      if (baseBundleWeek >= currentIsoWeekKey) {
         activeBundles.push({
           isoWeekKey: b.isoWeekKey,
           bundlePricePence: b.bundlePricePence,
@@ -1258,7 +1262,8 @@ export async function receiveCloudflareBooking(
           .values({
             clientId: client.id,
             isoWeekKey,
-            bundlePricePence: amountPence > 0 ? amountPence : 2000,
+            bundlePricePence:
+              amountPence > 0 ? amountPence : IN_PERSON_WEEKLY_BUNDLE_PRICE_PENCE,
             paymentId,
           })
           .returning();
@@ -1433,7 +1438,17 @@ export async function receiveCloudflareBooking(
         });
       }
     } else if (payload.itemType === 'pass') {
-      const isoWeekKey = getISOWeekKey(new Date());
+      let baseIsoWeekKey = getTargetIsoWeekKeyForPaymentDate(new Date());
+      if (payload.expiresAt !== undefined && payload.expiresAt !== null && payload.expiresAt !== '') {
+        const expMs =
+          typeof payload.expiresAt === 'number'
+            ? payload.expiresAt
+            : Date.parse(String(payload.expiresAt));
+        if (Number.isFinite(expMs) && expMs > 0) {
+          baseIsoWeekKey = getISOWeekKey(new Date(expMs - 2 * 86400000));
+        }
+      }
+      const bundleIsoWeekKey = buildWeeklyBundleKey(baseIsoWeekKey, 'VIRTUAL');
       const paymentId = isCashOnArrival
         ? null
         : await insertWebsitePaymentIfPaid(
@@ -1442,7 +1457,7 @@ export async function receiveCloudflareBooking(
               amountPence,
               allocationCategory: 'WEEKLY_CLASS_BUNDLE',
               txKey,
-              notes: `Website Virtual Weekly Pass (${paymentMethodLabel}) — ${isoWeekKey}`,
+              notes: `Website Virtual Weekly Pass (${paymentMethodLabel}) — ${baseIsoWeekKey}`,
             },
             tx as any
           );
@@ -1453,23 +1468,76 @@ export async function receiveCloudflareBooking(
         .where(
           and(
             eq(schema.weeklyClassBundles.clientId, client.id),
-            eq(schema.weeklyClassBundles.isoWeekKey, isoWeekKey)
+            eq(schema.weeklyClassBundles.isoWeekKey, bundleIsoWeekKey)
           )
         )
         .limit(1);
 
+      let bundleId = existingBundle?.id;
       if (!existingBundle) {
-        await tx.insert(schema.weeklyClassBundles).values({
-          clientId: client.id,
-          isoWeekKey,
-          bundlePricePence: amountPence > 0 ? amountPence : 1200,
-          paymentId,
-        });
+        const [insertedBundle] = await tx
+          .insert(schema.weeklyClassBundles)
+          .values({
+            clientId: client.id,
+            isoWeekKey: bundleIsoWeekKey,
+            bundlePricePence:
+              amountPence > 0 ? amountPence : VIRTUAL_WEEKLY_BUNDLE_PRICE_PENCE,
+            paymentId,
+          })
+          .returning();
+        bundleId = insertedBundle.id;
       } else if (paymentId && !existingBundle.paymentId) {
         await tx
           .update(schema.weeklyClassBundles)
           .set({ paymentId })
           .where(eq(schema.weeklyClassBundles.id, existingBundle.id));
+      }
+
+      const mondayYmd = isoWeekKeyToMondayYmd(baseIsoWeekKey);
+      if (mondayYmd && bundleId) {
+        const [my, mm, md] = mondayYmd.split('-').map(Number);
+        for (const offset of [0, 2, 4]) {
+          const d = new Date(Date.UTC(my, mm - 1, md + offset, 12, 0, 0));
+          const dateKey = d.toISOString().slice(0, 10);
+          const gc = await ensureVirtualHiitGroupClass(
+            {
+              dateKey,
+              startTime: '07:00',
+              pricePence: 400,
+            },
+            tx as any
+          );
+          const [existingAtt] = await tx
+            .select()
+            .from(schema.classAttendance)
+            .where(
+              and(
+                eq(schema.classAttendance.classId, gc.id),
+                eq(schema.classAttendance.clientId, client.id)
+              )
+            )
+            .limit(1);
+          if (existingAtt) {
+            await tx
+              .update(schema.classAttendance)
+              .set({
+                paymentMode: 'WEEKLY_BUNDLE',
+                chargedPence: 0,
+                weeklyBundleId: bundleId,
+                updatedAt: new Date().toISOString(),
+              })
+              .where(eq(schema.classAttendance.id, existingAtt.id));
+          } else {
+            await tx.insert(schema.classAttendance).values({
+              classId: gc.id,
+              clientId: client.id,
+              attended: false,
+              paymentMode: 'WEEKLY_BUNDLE',
+              chargedPence: 0,
+              weeklyBundleId: bundleId,
+            });
+          }
+        }
       }
     } else if (payload.itemType === 'pt_topup') {
       await insertWebsitePaymentIfPaid(

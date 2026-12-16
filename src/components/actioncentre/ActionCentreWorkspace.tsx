@@ -853,7 +853,11 @@ export function ActionCentreWorkspace({
         body: JSON.stringify({
           transactionId: matchingItem.entityId,
           clientId: selectedClientId,
-          allocationCategory: bookAndLinkClass ? 'SINGLE_CLASS' : selectedCategory,
+          allocationCategory: bookAndLinkClass?.weeklyBundleKind
+            ? 'WEEKLY_CLASS_BUNDLE'
+            : bookAndLinkClass
+            ? 'SINGLE_CLASS'
+            : selectedCategory,
           linkedClassAttendanceId: linkedClassAttendanceIds[0] || null,
           linkedClassAttendanceIds:
             linkedClassAttendanceIds.length > 0 ? linkedClassAttendanceIds : undefined,
@@ -1933,7 +1937,7 @@ export function ActionCentreWorkspace({
                     >
                       <option value="PT_CREDIT_OR_SESSION">1-on-1 PT Session / Account Credit</option>
                       <option value="SINGLE_CLASS">Group Class(es) — Single or Multi-Class Split</option>
-                      <option value="WEEKLY_CLASS_BUNDLE">Weekly Pass (£15.00)</option>
+                      <option value="WEEKLY_CLASS_BUNDLE">Weekly Pass — Virtual (£10) / In-Person (£15)</option>
                       <option value="HISTORICAL_ARCHIVE">Historical / Settled (Links to Client · £0 Credit)</option>
                     </select>
                   </div>
@@ -2271,7 +2275,11 @@ export function ActionCentreWorkspace({
                     onSelectClass={(nextMode, nextKey) => {
                       setAcBookClassMode(nextMode);
                       setAcSelectedUpcomingKey(nextKey);
-                      if (nextMode !== 'none') {
+                      if (nextMode === 'weekly_virtual' || nextMode === 'weekly_inperson') {
+                        setLinkedClassAttendanceIds([]);
+                        setLinkedPtSessionIds([]);
+                        setSelectedCategory('WEEKLY_CLASS_BUNDLE');
+                      } else if (nextMode !== 'none') {
                         setLinkedPtSessionIds([]);
                         setSelectedCategory('SINGLE_CLASS');
                       }

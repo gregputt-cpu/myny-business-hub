@@ -3,8 +3,14 @@ import { CalendarPlus } from 'lucide-react';
 import type { BookableClassOption } from '../../db/financeQueries';
 import type { BookAndLinkClassInput } from '../../db/queries';
 import { formatPence } from '../../core/ledger';
+import { getISOWeekKey } from '../../core/dates';
 
-export type BookClassPickerMode = 'none' | 'upcoming' | 'custom_virtual';
+export type BookClassPickerMode =
+  | 'none'
+  | 'upcoming'
+  | 'custom_virtual'
+  | 'weekly_virtual'
+  | 'weekly_inperson';
 
 export function getDefaultBookableVirtualDateYmd(): string {
   try {
@@ -31,6 +37,21 @@ export function buildBookAndLinkClassPayload(params: {
   upcomingClasses?: BookableClassOption[] | null;
   paymentAmountPence?: number;
 }): BookAndLinkClassInput | null {
+  if (params.mode === 'weekly_virtual' || params.mode === 'weekly_inperson') {
+    const match = String(params.selectedUpcomingKey || '').match(
+      /^weekly:(VIRTUAL|IN_PERSON):(\d{4}-W\d{2})$/
+    );
+    const kind =
+      (match?.[1] as 'VIRTUAL' | 'IN_PERSON' | undefined) ||
+      (params.mode === 'weekly_virtual' ? 'VIRTUAL' : 'IN_PERSON');
+    const weekKey = match?.[2] || getISOWeekKey(new Date());
+    return {
+      weeklyBundleKind: kind,
+      weeklyBundleWeekKey: weekKey,
+      chargedPence: kind === 'VIRTUAL' ? 1000 : 1500,
+    };
+  }
+
   if (params.mode === 'custom_virtual') {
     const cleanDate = String(params.customVirtualDate || '').trim();
     if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) return null;
@@ -87,10 +108,13 @@ export const BookAndAssignClassPicker: React.FC<BookAndAssignClassPickerProps> =
   onSelectClass,
   onCustomDateChange,
 }) => {
+  const thisWeekKey = getISOWeekKey(new Date());
+  const nextWeekKey = getISOWeekKey(new Date(Date.now() + 7 * 24 * 60 * 60 * 1000));
+
   const selectValue =
     mode === 'custom_virtual'
       ? '__custom_virtual__'
-      : mode === 'upcoming'
+      : mode === 'weekly_virtual' || mode === 'weekly_inperson' || mode === 'upcoming'
       ? selectedUpcomingKey
       : '';
 
@@ -99,7 +123,7 @@ export const BookAndAssignClassPicker: React.FC<BookAndAssignClassPickerProps> =
       <div className="flex items-center justify-between gap-2">
         <span className="font-semibold text-cyan-200 flex items-center space-x-1.5">
           <CalendarPlus className="w-3.5 h-3.5 text-cyan-400" />
-          <span>Book &amp; Assign to a Virtual / Upcoming Class (Optional)</span>
+          <span>Book &amp; Assign to a Weekly Pass or Class (Optional)</span>
         </span>
         {mode !== 'none' && (
           <button
@@ -113,7 +137,7 @@ export const BookAndAssignClassPicker: React.FC<BookAndAssignClassPickerProps> =
       </div>
 
       <select
-        aria-label="Assign payment to Virtual or upcoming class"
+        aria-label="Assign payment to Weekly Pass or upcoming class"
         value={selectValue}
         onChange={(e) => {
           const val = e.target.value;
@@ -121,25 +145,45 @@ export const BookAndAssignClassPicker: React.FC<BookAndAssignClassPickerProps> =
             onSelectClass('none', '');
           } else if (val === '__custom_virtual__') {
             onSelectClass('custom_virtual', '');
+          } else if (val.startsWith('weekly:VIRTUAL:')) {
+            onSelectClass('weekly_virtual', val);
+          } else if (val.startsWith('weekly:IN_PERSON:')) {
+            onSelectClass('weekly_inperson', val);
           } else {
             onSelectClass('upcoming', val);
           }
         }}
         className="w-full bg-slate-900 border border-slate-700/80 rounded-lg px-2.5 py-2 text-xs text-slate-100 focus:outline-none focus:border-cyan-400"
       >
-        <option value="">-- Don&apos;t book a new class (link existing/credit only) --</option>
-        {(upcomingClasses || []).map((opt) => {
-          const key = getBookableOptionKey(opt);
-          return (
-            <option key={key} value={key}>
-              {opt.isVirtual ? '💻 ' : ''}
-              {opt.title} · {formatShortUkDate(opt.classDate)} ({opt.startTime}) ·{' '}
-              {formatPence(opt.defaultPricePence)}
-              {opt.alreadyBooked ? ' [Booked]' : ''}
-            </option>
-          );
-        })}
-        <option value="__custom_virtual__">+ Virtual HIIT on another date (pick date)…</option>
+        <option value="">-- Don&apos;t book a new pass/class (link existing/credit only) --</option>
+        <optgroup label="Weekly Passes">
+          <option value={`weekly:VIRTUAL:${thisWeekKey}`}>
+            🎟️ Virtual Weekly Pass — Mon/Wed/Fri (£10.00) · This Week ({thisWeekKey})
+          </option>
+          <option value={`weekly:VIRTUAL:${nextWeekKey}`}>
+            🎟️ Virtual Weekly Pass — Mon/Wed/Fri (£10.00) · Next Week ({nextWeekKey})
+          </option>
+          <option value={`weekly:IN_PERSON:${thisWeekKey}`}>
+            🎟️ In-Person Weekly Pass — Tue/Thu/Sat (£15.00) · This Week ({thisWeekKey})
+          </option>
+          <option value={`weekly:IN_PERSON:${nextWeekKey}`}>
+            🎟️ In-Person Weekly Pass — Tue/Thu/Sat (£15.00) · Next Week ({nextWeekKey})
+          </option>
+        </optgroup>
+        <optgroup label="Single Classes">
+          {(upcomingClasses || []).map((opt) => {
+            const key = getBookableOptionKey(opt);
+            return (
+              <option key={key} value={key}>
+                {opt.isVirtual ? '💻 ' : ''}
+                {opt.title} · {formatShortUkDate(opt.classDate)} ({opt.startTime}) ·{' '}
+                {formatPence(opt.defaultPricePence)}
+                {opt.alreadyBooked ? ' [Booked]' : ''}
+              </option>
+            );
+          })}
+          <option value="__custom_virtual__">+ Virtual HIIT on another date (pick date)…</option>
+        </optgroup>
       </select>
 
       {mode === 'custom_virtual' && (
