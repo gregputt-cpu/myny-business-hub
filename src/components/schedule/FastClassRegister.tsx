@@ -90,17 +90,27 @@ const MonzoCandidateCard: React.FC<MonzoCandidateCardProps> = ({
   onLink,
 }) => {
   const isMatch = variant === 'match';
+  const remainingPence =
+    typeof tx.remainingPence === 'number' ? tx.remainingPence : tx.amountPence;
+  const isPartiallyUsed =
+    (tx.allocatedPence ?? 0) > 0 && remainingPence < tx.amountPence;
+  const displayAmountPence = isPartiallyUsed ? remainingPence : tx.amountPence;
+
   const badgeLabel = isMatch
-    ? tx.isAlreadyAssignedToClient
-      ? 'Assigned'
-      : 'Smart Match'
+    ? isPartiallyUsed
+      ? 'Partial Credit'
+      : tx.isAlreadyAssignedToClient
+        ? 'Client Credit'
+        : 'Smart Match'
     : tx.suggestedClientName
       ? `Suggest: ${tx.suggestedClientName}`
       : 'Unassigned';
   const badgeClasses = isMatch
-    ? tx.isAlreadyAssignedToClient
-      ? 'px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider shrink-0 bg-emerald-950 text-emerald-400 border border-emerald-800'
-      : 'px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider shrink-0 bg-purple-950 text-purple-300 border border-purple-800'
+    ? isPartiallyUsed
+      ? 'px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider shrink-0 bg-cyan-950 text-cyan-300 border border-cyan-800'
+      : tx.isAlreadyAssignedToClient
+        ? 'px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider shrink-0 bg-emerald-950 text-emerald-400 border border-emerald-800'
+        : 'px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider shrink-0 bg-purple-950 text-purple-300 border border-purple-800'
     : 'px-1.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wider shrink-0 bg-slate-800 text-slate-300 border border-slate-700';
 
   return (
@@ -116,7 +126,7 @@ const MonzoCandidateCard: React.FC<MonzoCandidateCardProps> = ({
           <span className="font-semibold text-slate-100 truncate">{tx.payerName}</span>
         </div>
 
-        {/* Line 2: Prominent unclipped date pill + optional proximity hint */}
+        {/* Line 2: Prominent unclipped date pill + optional proximity/balance hints */}
         <div className="flex items-center flex-wrap gap-1.5">
           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-cyan-950/70 text-cyan-200 border border-cyan-800/60 font-mono text-[11px] font-semibold">
             <Calendar className="w-3 h-3 text-cyan-400 shrink-0" />
@@ -125,6 +135,11 @@ const MonzoCandidateCard: React.FC<MonzoCandidateCardProps> = ({
           {typeof tx.daysFromClass === 'number' && tx.daysFromClass <= 1.5 && (
             <span className="px-1.5 py-0.5 rounded bg-emerald-950/70 text-emerald-300 border border-emerald-800/60 text-[10px] font-semibold">
               {tx.daysFromClass < 0.5 ? 'Same day' : '±1 day'}
+            </span>
+          )}
+          {isPartiallyUsed && (
+            <span className="px-1.5 py-0.5 rounded bg-cyan-950/70 text-cyan-300 border border-cyan-800/60 text-[10px] font-semibold">
+              £{(remainingPence / 100).toFixed(2)} left of £{(tx.amountPence / 100).toFixed(2)}
             </span>
           )}
         </div>
@@ -137,7 +152,7 @@ const MonzoCandidateCard: React.FC<MonzoCandidateCardProps> = ({
 
       <div className="flex items-center justify-between sm:justify-end space-x-2 shrink-0">
         <span className={`font-mono font-bold text-slate-200 ${isMatch ? 'text-sm' : 'text-xs'}`}>
-          £{(tx.amountPence / 100).toFixed(2)}
+          £{(displayAmountPence / 100).toFixed(2)}
         </span>
         <button
           type="button"
@@ -153,7 +168,7 @@ const MonzoCandidateCard: React.FC<MonzoCandidateCardProps> = ({
               <span>Linking...</span>
             </>
           ) : (
-            <span>Link £{(tx.amountPence / 100).toFixed(2)}</span>
+            <span>Link £{(displayAmountPence / 100).toFixed(2)}</span>
           )}
         </button>
       </div>

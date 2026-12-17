@@ -77,6 +77,8 @@ export interface CandidateClassMonzoPayment {
   suggestedClientId: string | null;
   suggestedClientName: string | null;
   amountPence: number;
+  allocatedPence: number;
+  remainingPence: number;
   paidAt: string;
   transactionTime: string | null;
   payerName: string;
@@ -1323,6 +1325,9 @@ export async function getClassRegister(
           )
         : null;
 
+      const allocatedPence = allocatedPenceByPaymentId.get(p.id) ?? 0;
+      const remainingPence = Math.max(0, p.amountPence - allocatedPence);
+
       return {
         paymentId: p.id,
         clientId: p.clientId ?? null,
@@ -1331,6 +1336,8 @@ export async function getClassRegister(
           suggestion?.clientName ??
           (p.clientId ? clientNameById.get(p.clientId) ?? null : null),
         amountPence: p.amountPence,
+        allocatedPence,
+        remainingPence,
         paidAt: effectivePaidAt,
         transactionTime: rawTime ? rawTime.slice(0, 5) : null,
         payerName:

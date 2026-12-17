@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
-import { eq, inArray } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import { fromZonedTime, formatInTimeZone } from 'date-fns-tz';
 import { db } from '../../db/index.js';
 import * as schema from '../../db/schema.js';
@@ -896,7 +896,18 @@ export async function syncGoogleCalendarDirect(options?: {
         const sessionDate = formatInTimeZone(existing.startDatetime, 'Europe/London', 'yyyy-MM-dd');
         const startTime = formatInTimeZone(existing.startDatetime, 'Europe/London', 'HH:mm');
 
-        if (protectedSessionIds.has(existing.id)) {
+        const isPaid = protectedSessionIds.has(existing.id);
+        const existingEndMs = Date.parse(existing.endDatetime);
+        const isHistoricalCompleted =
+          existing.status === 'COMPLETED' &&
+          Number.isFinite(existingEndMs) &&
+          existingEndMs <= nowMs - 48 * 3600_000;
+
+        if (isPaid || isHistoricalCompleted) {
+          const protectedReasons = [
+            ...(isPaid ? ['paid_session'] : []),
+            ...(isHistoricalCompleted ? ['completed_past_session'] : []),
+          ];
           const reviewId = deterministicNegativeReviewId(existing.id);
           await database
             .insert(schema.calendarChangeReviews)
@@ -908,7 +919,7 @@ export async function syncGoogleCalendarDirect(options?: {
               sessionDate,
               startTime,
               changeType: 'deleted',
-              protectedReasonsJson: JSON.stringify(['paid_session']),
+              protectedReasonsJson: JSON.stringify(protectedReasons),
               summaryText: eventSummary || `PT: ${clientName}`,
               status: 'PENDING',
               resolvedAction: null,
@@ -923,7 +934,7 @@ export async function syncGoogleCalendarDirect(options?: {
                 sessionDate,
                 startTime,
                 changeType: 'deleted',
-                protectedReasonsJson: JSON.stringify(['paid_session']),
+                protectedReasonsJson: JSON.stringify(protectedReasons),
                 summaryText: eventSummary || `PT: ${clientName}`,
                 status: 'PENDING',
                 resolvedAction: null,
@@ -998,7 +1009,14 @@ export async function syncGoogleCalendarDirect(options?: {
           : null;
         const locationChanged = Boolean(eventLoc && eventLoc !== existing.locationAddress);
 
-        if (timeMoved) {
+        const isProtectedHistoricalCompletedMove =
+          timeMoved &&
+          existing.status === 'COMPLETED' &&
+          Number.isFinite(existingEndMs) &&
+          existingEndMs <= nowMs - 48 * 3600_000 &&
+          newEndMs <= nowMs;
+
+        if (timeMoved && !isProtectedHistoricalCompletedMove) {
           const oldStartDatetime = existing.startDatetime;
           let nextStatus = existing.status;
           let nextRatePence = existing.chargedRatePence;
@@ -2077,6 +2095,42 @@ function buildRecurringGoogleEventPayload(
   };
 }
 
+function appendUntilToRrule(rrule: string, untilCompactUtc: string): string {
+  const cleaned = String(rrule || '')
+    .trim()
+    .replace(/;?(UNTIL|COUNT)=[^;]*/gi, '')
+    .replace(/;;+/g, ';')
+    .replace(/;$/, '');
+  const base = cleaned || 'RRULE:FREQ=WEEKLY;INTERVAL=1';
+  return `${base};UNTIL=${untilCompactUtc}`;
+}
+
+function previousDayYmd(ymd: string): string {
+  const [y, m, d] = ymd.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, (m || 1) - 1, d || 1));
+  dt.setUTCDate(dt.getUTCDate() - 1);
+  return dt.toISOString().slice(0, 10);
+}
+
+function findNextMatchingAnchorYmd(daysOfWeek: number[], fromYmd: string): string {
+  const validDays = new Set(
+    (Array.isArray(daysOfWeek) ? daysOfWeek : [])
+      .map((d) => Number(d))
+      .filter((d) => Number.isInteger(d) && d >= 1 && d <= 7)
+  );
+  if (validDays.size === 0) return fromYmd;
+  const [y, m, d] = fromYmd.split('-').map(Number);
+  for (let offset = 0; offset < 7; offset++) {
+    const dt = new Date(Date.UTC(y, (m || 1) - 1, (d || 1) + offset));
+    const jsDow = dt.getUTCDay();
+    const isoDow = jsDow === 0 ? 7 : jsDow;
+    if (validDays.has(isoDow)) {
+      return dt.toISOString().slice(0, 10);
+    }
+  }
+  return fromYmd;
+}
+
 export async function pushRecurringRuleCreatedToGoogleCalendar(
   localRuleId: string,
   database: typeof db = db,
@@ -2177,6 +2231,116 @@ export async function pushRecurringRuleUpdatedToGoogleCalendar(
     getGoogleCalendarConfig(database),
   ]);
   const calendarId = config.calendarId || 'primary';
+  const todayYmd = formatInTimeZone(new Date(), 'Europe/London', 'yyyy-MM-dd');
+
+  // When editing a rule whose series started before today, split Google Calendar forward-only
+  // ("this and following events"): cap the old master series at yesterday (without moving its
+  // start time) and create a fresh recurring series starting from today onward.
+  if (rule.anchorDate && rule.anchorDate < todayYmd) {
+    const oldGoogleRecurringId = rule.googleRecurringEventId;
+    const untilCompactUtc = `${previousDayYmd(todayYmd).replace(/-/g, '')}T235959Z`;
+
+    const getRes = await fetchFn(
+      `${GOOGLE_CALENDAR_API_BASE}/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(oldGoogleRecurringId)}`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    if (getRes.ok) {
+      const existingMaster: any = await getRes.json().catch(() => null);
+      const existingRecurrence: string[] = Array.isArray(existingMaster?.recurrence)
+        ? existingMaster.recurrence
+        : [];
+      const rruleIndex = existingRecurrence.findIndex((r) =>
+        String(r || '').toUpperCase().startsWith('RRULE:')
+      );
+      const updatedRecurrence =
+        rruleIndex >= 0
+          ? existingRecurrence.map((r, idx) =>
+              idx === rruleIndex ? appendUntilToRrule(r, untilCompactUtc) : r
+            )
+          : [appendUntilToRrule('RRULE:FREQ=WEEKLY;INTERVAL=1', untilCompactUtc)];
+
+      const patchOldRes = await fetchFn(
+        `${GOOGLE_CALENDAR_API_BASE}/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(oldGoogleRecurringId)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ recurrence: updatedRecurrence }),
+        }
+      );
+      if (!patchOldRes.ok) {
+        const errJson: any = await patchOldRes.json().catch(() => ({}));
+        throw new Error(
+          errJson?.error?.message ||
+            `Failed to cap historical Google Calendar series (${patchOldRes.status})`
+        );
+      }
+    } else if (getRes.status !== 404 && getRes.status !== 410) {
+      const errJson: any = await getRes.json().catch(() => ({}));
+      throw new Error(
+        errJson?.error?.message ||
+          `Failed to load Google Calendar series for split (${getRes.status})`
+      );
+    }
+
+    const newAnchorYmd = findNextMatchingAnchorYmd(
+      Array.isArray(rule.daysOfWeek) ? rule.daysOfWeek : [1],
+      todayYmd
+    );
+    const nowIso = new Date().toISOString();
+    await database
+      .update(schema.recurringPtRules)
+      .set({
+        anchorDate: newAnchorYmd,
+        googleRecurringEventId: null,
+        updatedAt: nowIso,
+      })
+      .where(eq(schema.recurringPtRules.id, localRuleId));
+
+    await pushRecurringRuleCreatedToGoogleCalendar(localRuleId, database, fetchFn);
+
+    // Drop unpaid future SCHEDULED sessions still tied to the old series prefix so the next sync
+    // creates clean occurrences under the new series without false cancellations or duplicates.
+    const cutoffIso = fromZonedTime(`${todayYmd}T00:00:00`, 'Europe/London').toISOString();
+    const clientSessions = await database
+      .select()
+      .from(schema.ptSessions)
+      .where(
+        and(
+          eq(schema.ptSessions.clientId, rule.clientId),
+          eq(schema.ptSessions.status, 'SCHEDULED')
+        )
+      );
+
+    let paidIds = new Set<string>();
+    try {
+      const links = await database
+        .select({ sessionId: schema.ptSessionPaymentLinks.sessionId })
+        .from(schema.ptSessionPaymentLinks)
+        .where(eq(schema.ptSessionPaymentLinks.clientId, rule.clientId));
+      paidIds = new Set(links.map((l) => l.sessionId));
+    } catch {
+      // Fallback for lightweight test schemas omitting pt_session_payment_links
+    }
+
+    const removableIds = clientSessions
+      .filter(
+        (s) =>
+          s.startDatetime >= cutoffIso &&
+          s.googleEventId?.startsWith(`${oldGoogleRecurringId}_`) &&
+          !paidIds.has(s.id)
+      )
+      .map((s) => s.id);
+
+    if (removableIds.length > 0) {
+      await database
+        .delete(schema.ptSessions)
+        .where(inArray(schema.ptSessions.id, removableIds));
+    }
+    return;
+  }
 
   const res = await fetchFn(
     `${GOOGLE_CALENDAR_API_BASE}/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(rule.googleRecurringEventId)}`,
@@ -2199,4 +2363,194 @@ export async function pushRecurringRuleUpdatedToGoogleCalendar(
       json?.error?.message || `Failed to update recurring Google Calendar event (${res.status})`
     );
   }
+}
+
+const JO_MERIDITH_REPAIR_KEY = 'migration_repair_jo_meridith_backdated_series_v1';
+
+/**
+ * One-time idempotent repair for Jo Meridith's recurring Wednesday series after an in-place
+ * recurring edit shifted Wed 2 Dec and Wed 9 Dec back to 09:30 / cancelled Wed 2 Dec.
+ * Restores Wed 2 Dec & Wed 9 Dec to COMPLETED £80 at 13:00, caps the historical Google Calendar
+ * series at 2026-12-15, and creates a clean forward series starting Wed 16 Dec at 09:30.
+ */
+export async function repairJoMeridithBackdatedSeries(
+  database: typeof db = db,
+  fetchFn: typeof fetch = fetch
+): Promise<{
+  alreadyRan: boolean;
+  skipped?: boolean;
+  restoredSessions: number;
+  calendarSplit: boolean;
+  newSeriesId: string | null;
+}> {
+  const existingMarker = await getSyncStateValue(JO_MERIDITH_REPAIR_KEY, database);
+  if (existingMarker) {
+    return { alreadyRan: true, restoredSessions: 0, calendarSplit: false, newSeriesId: null };
+  }
+
+  const JO_CLIENT_ID = '4bab6089-0d51-4718-b0fb-fae084153fd9';
+  const JO_RULE_ID = '5b0babe8-278a-4d9f-91f6-35c974703c8d';
+  const OLD_GCAL_SERIES_ID = 'mlbc7mv7rdiqpp413s5d4lb51o';
+  const DEC_02_SESSION_ID = '66c809ef-ac21-4af1-a2c6-1886f7da54d6';
+  const DEC_09_SESSION_ID = 'faf55509-ceb2-41e6-ba52-aa7c74ba8b99';
+
+  const [rule] = await database
+    .select()
+    .from(schema.recurringPtRules)
+    .where(eq(schema.recurringPtRules.id, JO_RULE_ID))
+    .limit(1);
+
+  if (!rule) {
+    return {
+      alreadyRan: false,
+      skipped: true,
+      restoredSessions: 0,
+      calendarSplit: false,
+      newSeriesId: null,
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  let restoredSessions = 0;
+
+  const [dec02] = await database
+    .select()
+    .from(schema.ptSessions)
+    .where(eq(schema.ptSessions.id, DEC_02_SESSION_ID))
+    .limit(1);
+  if (dec02) {
+    await database
+      .update(schema.ptSessions)
+      .set({
+        startDatetime: '2026-12-02T13:00:00.000Z',
+        endDatetime: '2026-12-02T14:00:00.000Z',
+        status: 'COMPLETED',
+        chargedRatePence: 8000,
+        googleEventId: `${OLD_GCAL_SERIES_ID}_20261202T130000Z`,
+        updatedAt: nowIso,
+      })
+      .where(eq(schema.ptSessions.id, DEC_02_SESSION_ID));
+    await dismissCalendarCancellationNotices([DEC_02_SESSION_ID], database).catch(() => {});
+    await database
+      .delete(schema.calendarChangeReviews)
+      .where(eq(schema.calendarChangeReviews.sessionId, DEC_02_SESSION_ID))
+      .catch(() => {});
+    restoredSessions++;
+  }
+
+  const [dec09] = await database
+    .select()
+    .from(schema.ptSessions)
+    .where(eq(schema.ptSessions.id, DEC_09_SESSION_ID))
+    .limit(1);
+  if (dec09) {
+    await database
+      .update(schema.ptSessions)
+      .set({
+        startDatetime: '2026-12-09T13:00:00.000Z',
+        endDatetime: '2026-12-09T14:00:00.000Z',
+        status: 'COMPLETED',
+        chargedRatePence: 8000,
+        googleEventId: `${OLD_GCAL_SERIES_ID}_20261209T130000Z`,
+        updatedAt: nowIso,
+      })
+      .where(eq(schema.ptSessions.id, DEC_09_SESSION_ID));
+    restoredSessions++;
+  }
+
+  let calendarSplit = false;
+  let newSeriesId: string | null = null;
+  const isGcalConnected = await isDirectGoogleCalendarConnected(database);
+
+  if (isGcalConnected && rule.googleRecurringEventId === OLD_GCAL_SERIES_ID) {
+    const [token, config] = await Promise.all([
+      getValidGoogleAccessToken(database, fetchFn),
+      getGoogleCalendarConfig(database),
+    ]);
+    const calendarId = config.calendarId || 'primary';
+
+    // Restore historical master event back to 13:00 UK (GMT on 2026-10-28) and cap at 2026-12-15
+    const restoreMasterRes = await fetchFn(
+      `${GOOGLE_CALENDAR_API_BASE}/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(OLD_GCAL_SERIES_ID)}`,
+      {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          start: { dateTime: '2026-10-28T13:00:00.000Z', timeZone: 'Europe/London' },
+          end: { dateTime: '2026-10-28T14:00:00.000Z', timeZone: 'Europe/London' },
+          recurrence: ['RRULE:FREQ=WEEKLY;INTERVAL=1;UNTIL=20261215T235959Z;BYDAY=WE'],
+        }),
+      }
+    );
+    if (!restoreMasterRes.ok && restoreMasterRes.status !== 404 && restoreMasterRes.status !== 410) {
+      const errJson: any = await restoreMasterRes.json().catch(() => ({}));
+      throw new Error(
+        errJson?.error?.message ||
+          `Failed to restore Jo Meridith historical Calendar series (${restoreMasterRes.status})`
+      );
+    }
+
+    await database
+      .update(schema.recurringPtRules)
+      .set({
+        anchorDate: '2026-12-16',
+        startTime: '09:30',
+        daysOfWeek: [3],
+        active: true,
+        googleRecurringEventId: null,
+        updatedAt: nowIso,
+      })
+      .where(eq(schema.recurringPtRules.id, JO_RULE_ID));
+
+    newSeriesId = await pushRecurringRuleCreatedToGoogleCalendar(JO_RULE_ID, database, fetchFn);
+    if (newSeriesId) {
+      const joFutureSessions = await database
+        .select()
+        .from(schema.ptSessions)
+        .where(eq(schema.ptSessions.clientId, JO_CLIENT_ID));
+      for (const s of joFutureSessions) {
+        if (
+          s.startDatetime >= '2026-12-16T00:00:00.000Z' &&
+          s.googleEventId?.startsWith(`${OLD_GCAL_SERIES_ID}_`)
+        ) {
+          const suffix = s.googleEventId.slice(OLD_GCAL_SERIES_ID.length + 1);
+          await database
+            .update(schema.ptSessions)
+            .set({
+              googleEventId: `${newSeriesId}_${suffix}`,
+              recurringRuleId: JO_RULE_ID,
+              updatedAt: nowIso,
+            })
+            .where(eq(schema.ptSessions.id, s.id));
+        }
+      }
+      calendarSplit = true;
+    }
+  } else {
+    // Still update local rule anchorDate to 2026-12-16 so future rule edits stay forward-scoped
+    await database
+      .update(schema.recurringPtRules)
+      .set({
+        anchorDate: '2026-12-16',
+        startTime: '09:30',
+        updatedAt: nowIso,
+      })
+      .where(eq(schema.recurringPtRules.id, JO_RULE_ID));
+  }
+
+  await setSyncStateValue(
+    JO_MERIDITH_REPAIR_KEY,
+    JSON.stringify({
+      ranAt: nowIso,
+      restoredSessions,
+      calendarSplit,
+      newSeriesId,
+    }),
+    database
+  );
+
+  return { alreadyRan: false, restoredSessions, calendarSplit, newSeriesId };
 }

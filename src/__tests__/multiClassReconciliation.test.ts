@@ -376,9 +376,13 @@ describe('Multi-Class Payment Splitting & Reconciliation', () => {
     );
     expect(partialRes.linkedClassAttendanceIds).toEqual([attIds[0], attIds[1]]);
 
-    // Payment still has £16 unused -> remains eligible in class register candidates
+    // Payment still has £16 unused -> remains eligible in class register candidates with remaining balance
     const reg3 = await getClassRegister('gc-3', testDb);
-    expect(reg3?.candidateMonzoPayments.some((p) => p.paymentId === paymentId)).toBe(true);
+    const partialCand = reg3?.candidateMonzoPayments.find((p) => p.paymentId === paymentId);
+    expect(partialCand).toBeDefined();
+    expect(partialCand?.amountPence).toBe(3200);
+    expect(partialCand?.allocatedPence).toBe(1600);
+    expect(partialCand?.remainingPence).toBe(1600);
 
     // Incremental singular link (FastClassRegister linking 3rd class onto £32 payment) preserves first 2
     const step3Res = await reconcileMonzoTransaction(

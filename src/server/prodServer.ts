@@ -13,6 +13,7 @@ import {
 } from '../db/scheduleQueries.js';
 import { autoArchivePreCutoffMonzoTransactions } from '../db/financeQueries.js';
 import { cleanupDuplicateUnmatchedMonzoSheetRows } from './sync/monzoSheetDirect.js';
+import { repairJoMeridithBackdatedSeries } from './sync/googleCalendarDirect.js';
 import { ensureBackgroundSyncStarted } from './sync/liveSyncScheduler.js';
 import { writeRollingDailyBackup } from './backupManager.js';
 import { checkpointAndCloseDatabase } from '../db/index.js';
@@ -186,6 +187,15 @@ server.listen(port, '0.0.0.0', async () => {
   if (deduped && deduped.cleanedCount > 0) {
     console.log(
       `[Monzo Sheet Dedup]: Cleaned ${deduped.cleanedCount} duplicate unreconciled Monzo row(s) (${deduped.linkedBankTxCount} linked to legacy reconciled payments, ${deduped.deletedBankTxCount} duplicate bank rows removed)`
+    );
+  }
+  const joRepair = await repairJoMeridithBackdatedSeries().catch((err) => {
+    console.error('[Migration] Jo Meridith recurring series repair failed:', err);
+    return null;
+  });
+  if (joRepair && !joRepair.alreadyRan && !joRepair.skipped) {
+    console.log(
+      `[Migration] Jo Meridith recurring series repair: ${joRepair.restoredSessions} historical session(s) restored, calendarSplit=${joRepair.calendarSplit}, newSeriesId=${joRepair.newSeriesId || 'none'}`
     );
   }
   ensureBackgroundSyncStarted();

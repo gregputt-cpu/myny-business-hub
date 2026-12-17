@@ -1496,4 +1496,216 @@ describe('Direct Google Calendar API v3 Integration', () => {
     expect(cached.classes.find((c) => c.classDate === '2026-12-26')).toBeUndefined();
     expect(cached.classes.find((c) => c.title.toLowerCase().includes('parkinson'))).toBeUndefined();
   });
+
+  it('splits Google Calendar series forward-only when editing a recurring rule with a past anchorDate', async () => {
+    await setSyncStateValue(GCAL_KEYS.ACCESS_TOKEN, 'valid-tok', testDb as any);
+    await setSyncStateValue(
+      GCAL_KEYS.TOKEN_EXPIRES_AT,
+      String(Date.now() + 3600_000),
+      testDb as any
+    );
+
+    const clientId = 'client_split_series';
+    await testDb.insert(schema.clients).values({
+      id: clientId,
+      fullName: 'Jo Split Test',
+      serviceType: 'PT_ONLY',
+      ptRatePence: 8000,
+    });
+
+    await testDb.insert(schema.recurringPtRules).values({
+      id: 'rule_split_1',
+      clientId,
+      frequency: 'WEEKLY',
+      daysOfWeek: [3],
+      startTime: '09:30',
+      durationMinutes: 60,
+      anchorDate: '2025-10-28',
+      googleRecurringEventId: 'old_series_master',
+      active: true,
+    });
+
+    // Unpaid future session from old series + historical completed session + paid future session
+    await testDb.insert(schema.ptSessions).values([
+      {
+        id: 'sess_hist_done',
+        clientId,
+        startDatetime: '2025-12-09T13:00:00.000Z',
+        endDatetime: '2025-12-09T14:00:00.000Z',
+        status: 'COMPLETED',
+        chargedRatePence: 8000,
+        googleEventId: 'old_series_master_20251209T130000Z',
+      },
+      {
+        id: 'sess_future_unpaid',
+        clientId,
+        startDatetime: '2099-12-23T13:00:00.000Z',
+        endDatetime: '2099-12-23T14:00:00.000Z',
+        status: 'SCHEDULED',
+        chargedRatePence: 8000,
+        googleEventId: 'old_series_master_20991223T130000Z',
+      },
+      {
+        id: 'sess_future_paid',
+        clientId,
+        startDatetime: '2099-12-30T13:00:00.000Z',
+        endDatetime: '2099-12-30T14:00:00.000Z',
+        status: 'SCHEDULED',
+        chargedRatePence: 8000,
+        googleEventId: 'old_series_master_20991230T130000Z',
+      },
+    ]);
+
+    await testDb.insert(schema.ptSessionPaymentLinks).values({
+      paymentId: 'pay_future_1',
+      sessionId: 'sess_future_paid',
+      clientId,
+      allocatedPence: 8000,
+    });
+
+    const requests: Array<{ method: string; url: string; body: any }> = [];
+    const mockFetch = (async (url: string | URL, init?: RequestInit) => {
+      const urlStr = String(url);
+      const method = init?.method || 'GET';
+      const body = init?.body ? JSON.parse(String(init.body)) : null;
+      requests.push({ method, url: urlStr, body });
+
+      if (method === 'GET' && urlStr.includes('/events/old_series_master')) {
+        return makeJsonResponse({
+          id: 'old_series_master',
+          recurrence: ['RRULE:FREQ=WEEKLY;INTERVAL=1;BYDAY=WE'],
+        });
+      }
+      if (method === 'PATCH' && urlStr.includes('/events/old_series_master')) {
+        return makeJsonResponse({ id: 'old_series_master' });
+      }
+      if (method === 'POST' && urlStr.endsWith('/events')) {
+        return makeJsonResponse({ id: 'new_series_master' });
+      }
+      return makeJsonResponse({});
+    }) as typeof fetch;
+
+    await pushRecurringRuleUpdatedToGoogleCalendar(
+      'rule_split_1',
+      false,
+      testDb as any,
+      mockFetch
+    );
+
+    const patchOld = requests.find(
+      (r) => r.method === 'PATCH' && r.url.includes('/events/old_series_master')
+    );
+    expect(patchOld).toBeDefined();
+    expect(patchOld?.body?.start).toBeUndefined();
+    expect(patchOld?.body?.recurrence?.[0]).toMatch(
+      /^RRULE:FREQ=WEEKLY;INTERVAL=1;BYDAY=WE;UNTIL=\d{8}T235959Z$/
+    );
+
+    const postNew = requests.find(
+      (r) => r.method === 'POST' && r.url.endsWith('/events')
+    );
+    expect(postNew).toBeDefined();
+
+    const [updatedRule] = await testDb
+      .select()
+      .from(schema.recurringPtRules)
+      .where(eq(schema.recurringPtRules.id, 'rule_split_1'));
+    expect(updatedRule.googleRecurringEventId).toBe('new_series_master');
+    expect(updatedRule.anchorDate >= '2026-01-01').toBe(true);
+
+    const remainingSessions = await testDb
+      .select()
+      .from(schema.ptSessions)
+      .where(eq(schema.ptSessions.clientId, clientId));
+    const remainingIds = new Set(remainingSessions.map((s) => s.id));
+    expect(remainingIds.has('sess_hist_done')).toBe(true);
+    expect(remainingIds.has('sess_future_unpaid')).toBe(false);
+    expect(remainingIds.has('sess_future_paid')).toBe(true);
+  });
+
+  it('protects historical COMPLETED PT sessions (>48h old) from auto-cancellation and timestamp rewrites', async () => {
+    await setSyncStateValue(GCAL_KEYS.ACCESS_TOKEN, 'valid-tok', testDb as any);
+    await setSyncStateValue(
+      GCAL_KEYS.TOKEN_EXPIRES_AT,
+      String(Date.now() + 3600_000),
+      testDb as any
+    );
+
+    const clientId = 'client_hist_protect';
+    await testDb.insert(schema.clients).values({
+      id: clientId,
+      fullName: 'Jo History Protect',
+      serviceType: 'PT_ONLY',
+      ptRatePence: 8000,
+    });
+
+    await testDb.insert(schema.ptSessions).values([
+      {
+        id: 'sess_hist_cancelled',
+        clientId,
+        startDatetime: '2026-12-02T13:00:00.000Z',
+        endDatetime: '2026-12-02T14:00:00.000Z',
+        status: 'COMPLETED',
+        chargedRatePence: 8000,
+        googleEventId: 'series_hist_20261202T130000Z',
+      },
+      {
+        id: 'sess_hist_shifted',
+        clientId,
+        startDatetime: '2026-12-09T13:00:00.000Z',
+        endDatetime: '2026-12-09T14:00:00.000Z',
+        status: 'COMPLETED',
+        chargedRatePence: 8000,
+        googleEventId: 'series_hist_20261209T130000Z',
+      },
+    ]);
+
+    const gcalFetch: typeof fetch = async () =>
+      makeJsonResponse({
+        items: [
+          {
+            id: 'series_hist_20261202T130000Z',
+            recurringEventId: 'series_hist',
+            status: 'cancelled',
+            summary: 'PT: Jo History Protect',
+          },
+          {
+            id: 'series_hist_20261209T093000Z',
+            recurringEventId: 'series_hist',
+            status: 'confirmed',
+            summary: 'PT: Jo History Protect',
+            start: { dateTime: '2026-12-09T09:30:00.000Z' },
+            end: { dateTime: '2026-12-09T10:30:00.000Z' },
+          },
+        ],
+      });
+
+    const result = await syncGoogleCalendarDirect({
+      force: true,
+      database: testDb as any,
+      fetchFn: gcalFetch,
+      nowMs: Date.parse('2026-12-17T09:00:00.000Z'),
+    });
+
+    expect(result.cancelledCount).toBe(0);
+    expect(result.rescheduledCount).toBe(0);
+
+    const rows = await testDb
+      .select()
+      .from(schema.ptSessions)
+      .where(eq(schema.ptSessions.clientId, clientId));
+    const byId = Object.fromEntries(rows.map((r) => [r.id, r]));
+
+    expect(byId['sess_hist_cancelled'].status).toBe('COMPLETED');
+    expect(byId['sess_hist_cancelled'].chargedRatePence).toBe(8000);
+    expect(byId['sess_hist_shifted'].startDatetime).toBe('2026-12-09T13:00:00.000Z');
+    expect(byId['sess_hist_shifted'].status).toBe('COMPLETED');
+
+    const reviews = await testDb
+      .select()
+      .from(schema.calendarChangeReviews)
+      .where(eq(schema.calendarChangeReviews.sessionId, 'sess_hist_cancelled'));
+    expect(reviews).toHaveLength(1);
+    expect(JSON.parse(reviews[0].protectedReasonsJson)).toContain('completed_past_session');
+  });
 });
