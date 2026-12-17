@@ -805,8 +805,12 @@ export function App() {
     )
       .then((res: Response) => (res.ok ? res.json() : null))
       .then((data: any) => {
-        if (!cancelled && data && Number.isFinite(data.driveMinutes)) {
-          setNextEtaInfo(data);
+        if (!cancelled) {
+          setNextEtaInfo(
+            data && typeof data.driveMinutes === 'number' && Number.isFinite(data.driveMinutes)
+              ? data
+              : null
+          );
         }
       })
       .catch(() => {});

@@ -40,13 +40,51 @@ export function getGoogleMapsMultiStopRouteUrl(
     .join('/')}`;
 }
 
-/**
- * Surrey regional heuristic drive time calculation
- * Typically 10-15 minutes between local stops (Reigate, Redhill, Banstead, Dorking)
- */
-export function estimateSurreyDriveTimeMinutes(
-  _fromAddress?: string | null,
-  _toAddress?: string | null
-): number {
-  return 12;
+export function isVirtualNavigationEvent(
+  title?: string | null,
+  location?: string | null,
+  locationAddress?: string | null
+): boolean {
+  const combined = `${title || ''} ${location || ''} ${locationAddress || ''}`;
+  return /\b(virtual|online|zoom)\b|zoom\.us/i.test(combined);
+}
+
+export function formatGapDuration(minutes: number): string {
+  if (minutes < 0) {
+    return `Overlaps by ${Math.abs(minutes)}m`;
+  }
+  if (minutes < 60) {
+    return `${minutes}m gap`;
+  }
+  const hours = Math.floor(minutes / 60);
+  const rem = minutes % 60;
+  return `${hours}h${rem > 0 ? ` ${rem}m` : ''} gap`;
+}
+
+export function formatStopLocationDisplay(
+  locationName?: string | null,
+  address?: string | null
+): string {
+  const cleanName = String(locationName || '')
+    .trim()
+    .replace(/[,\s:]+$/g, '');
+  const cleanAddr = String(address || '')
+    .trim()
+    .replace(/\s*,\s*:/g, ', ')
+    .replace(/^[,\s:]+|[,\s:]+$/g, '');
+
+  if (!cleanName && !cleanAddr) return 'Location TBC';
+  if (!cleanAddr) return cleanName;
+  if (!cleanName) return cleanAddr;
+
+  const lowerName = cleanName.toLowerCase();
+  const lowerAddr = cleanAddr.toLowerCase();
+
+  if (lowerAddr === lowerName || lowerAddr.startsWith(lowerName)) {
+    return cleanAddr;
+  }
+  if (lowerName.startsWith(lowerAddr)) {
+    return cleanName;
+  }
+  return `${cleanName}: ${cleanAddr}`;
 }

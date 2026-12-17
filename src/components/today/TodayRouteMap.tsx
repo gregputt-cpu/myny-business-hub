@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   MapPin,
   Navigation,
@@ -6,22 +6,45 @@ import {
   Car,
   ExternalLink,
   Compass,
+  Video,
 } from 'lucide-react';
 import { type ScheduleEvent } from '../../db/scheduleQueries';
 import { formatTimeUK } from '../../core/dates';
 import {
   getGoogleMapsDestinationUrl,
   getGoogleMapsMultiStopRouteUrl,
-  estimateSurreyDriveTimeMinutes,
+  isVirtualNavigationEvent,
+  formatGapDuration,
+  formatStopLocationDisplay,
 } from '../../core/navigation';
 import { MedicalPartnerBadge } from '../common/MedicalPartnerBadge';
+
+interface DriveLegEstimate {
+  driveMinutes: number | null;
+  distanceMiles: number | null;
+  source: 'osrm' | 'same_location' | 'distance_estimate' | 'unavailable';
+}
 
 interface TodayRouteMapProps {
   events: ScheduleEvent[];
   nextUpEventId?: string | null;
-  nextEtaInfo?: { driveMinutes: number; distanceMiles: number | null; source: string } | null;
+  nextEtaInfo?: { driveMinutes: number | null; distanceMiles: number | null; source: string } | null;
   nowMs?: number;
   userCoords?: { lat: number; lng: number } | null;
+}
+
+const GENERIC_PLACEHOLDERS = new Set([
+  'personal training',
+  'outdoor park',
+  "client's home",
+  'clients home',
+  'reigate & redhill area',
+]);
+
+function isRealAddress(value?: string | null): boolean {
+  const trimmed = String(value || '').trim();
+  if (!trimmed) return false;
+  return !GENERIC_PLACEHOLDERS.has(trimmed.toLowerCase());
 }
 
 export const TodayRouteMap: React.FC<TodayRouteMapProps> = ({
@@ -37,14 +60,24 @@ export const TodayRouteMap: React.FC<TodayRouteMapProps> = ({
     .filter((evt) => evt.status !== 'CANCELLED_WAIVED' && evt.status !== 'CANCELLED_CHARGED')
     .sort((a, b) => new Date(a.startDatetime).getTime() - new Date(b.startDatetime).getTime());
 
-  // Filter events with address/location
+  // Filter events with address/location & virtual awareness
   const stops = sortedEvents.map((evt, idx) => {
     const isPt = evt.type === 'PT_SESSION';
-    const address =
-      evt.locationAddress ||
-      (evt.location && evt.location !== 'Personal Training' && evt.location !== 'Outdoor Park'
-        ? evt.location
-        : 'Reigate & Redhill Area');
+    const isVirtual = isVirtualNavigationEvent(evt.title, evt.location, evt.locationAddress);
+    const rawAddr = (evt.locationAddress || '').trim();
+    const rawLoc = (evt.location || '').trim();
+    const address = isVirtual
+      ? ''
+      : isRealAddress(rawAddr)
+      ? rawAddr
+      : isRealAddress(rawLoc)
+      ? rawLoc
+      : '';
+
+    const locationName = evt.location || (isPt ? "Client's Home" : 'Outdoor Class');
+    const displayLocation = isVirtual
+      ? 'Online / Zoom'
+      : formatStopLocationDisplay(locationName, address);
 
     const startTime = formatTimeUK(evt.startDatetime, '24h');
     const endTime = formatTimeUK(evt.endDatetime, '24h');
@@ -54,8 +87,10 @@ export const TodayRouteMap: React.FC<TodayRouteMapProps> = ({
       id: evt.id,
       title: evt.title,
       type: evt.type,
-      locationName: evt.location || (isPt ? "Client's Home" : 'Outdoor Class'),
+      isVirtual,
+      locationName,
       address,
+      displayLocation,
       startTime,
       endTime,
       startDatetime: new Date(evt.startDatetime),
@@ -65,27 +100,82 @@ export const TodayRouteMap: React.FC<TodayRouteMapProps> = ({
     };
   });
 
-  // Calculate gaps and estimated drive times between consecutive stops
-  const stopsWithTravel = stops.map((stop, idx) => {
-    if (idx === 0) return { ...stop, driveEstimateMins: null, bufferMins: null };
+  // Build stop-to-stop gaps and physical routing leg pairs
+  let lastPhysicalStop: (typeof stops)[number] | null = null;
+  const legsPayload: Array<{ id: string; from: string; to: string }> = [];
 
-    const prevStop = stops[idx - 1];
-    const bufferMs = stop.startDatetime.getTime() - prevStop.endDatetime.getTime();
-    const bufferMins = Math.round(bufferMs / 60000);
-    const driveEstimateMins = estimateSurreyDriveTimeMinutes(prevStop.address, stop.address);
+  const stopsWithTravel = stops.map((stop, idx) => {
+    let bufferMins: number | null = null;
+    let legId: string | null = null;
+
+    if (idx > 0) {
+      const prevStop = stops[idx - 1];
+      const bufferMs = stop.startDatetime.getTime() - prevStop.endDatetime.getTime();
+      bufferMins = Math.round(bufferMs / 60000);
+
+      if (!stop.isVirtual && stop.address && lastPhysicalStop && lastPhysicalStop.address) {
+        legId = `${lastPhysicalStop.id}->${stop.id}`;
+        legsPayload.push({
+          id: legId,
+          from: lastPhysicalStop.address,
+          to: stop.address,
+        });
+      }
+    }
+
+    if (!stop.isVirtual && stop.address) {
+      lastPhysicalStop = stop;
+    }
 
     return {
       ...stop,
-      driveEstimateMins,
       bufferMins,
+      legId,
     };
   });
 
-  // Generate Google Maps Multi-Destination Route URL
-  const googleMapsRouteUrl = getGoogleMapsMultiStopRouteUrl(
-    stops.map((s) => s.address),
-    userCoords
-  );
+  const legsKey = JSON.stringify(legsPayload);
+  const [legEstimates, setLegEstimates] = useState<Record<string, DriveLegEstimate>>({});
+  const [loadingLegs, setLoadingLegs] = useState(false);
+
+  useEffect(() => {
+    const parsedLegs: Array<{ id: string; from: string; to: string }> = JSON.parse(legsKey);
+    if (parsedLegs.length === 0) {
+      setLegEstimates({});
+      setLoadingLegs(false);
+      return;
+    }
+
+    let cancelled = false;
+    setLoadingLegs(true);
+
+    fetch('/api/navigation/route-legs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ legs: parsedLegs }),
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { legs?: Record<string, DriveLegEstimate> } | null) => {
+        if (!cancelled && data?.legs && typeof data.legs === 'object') {
+          setLegEstimates(data.legs);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) {
+          setLoadingLegs(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [legsKey]);
+
+  const navigableAddresses = stops.filter((s) => !s.isVirtual && Boolean(s.address)).map((s) => s.address);
+
+  // Generate Google Maps Multi-Destination Route URL (physical stops only)
+  const googleMapsRouteUrl = getGoogleMapsMultiStopRouteUrl(navigableAddresses, userCoords);
 
   // Compute waypoint coordinates across viewBox 0 0 600 76 for Surrey Multi-Stop Route Visualizer
   const stopCoords = stops.map((_, idx) => {
@@ -140,7 +230,7 @@ export const TodayRouteMap: React.FC<TodayRouteMapProps> = ({
           </div>
         </div>
 
-        {stops.length > 0 && (
+        {navigableAddresses.length > 0 && (
           <a
             href={googleMapsRouteUrl}
             target="_blank"
@@ -273,54 +363,83 @@ export const TodayRouteMap: React.FC<TodayRouteMapProps> = ({
               {stopsWithTravel.map((stop, idx) => {
                 const isPassed = stop.endDatetime.getTime() <= effectiveNowMs;
                 const isNextUp = Boolean(nextUpEventId && stop.id === nextUpEventId);
-                const showLiveEta = isNextUp && Boolean(nextEtaInfo);
+                const liveDriveMins =
+                  nextEtaInfo && typeof nextEtaInfo.driveMinutes === 'number' && Number.isFinite(nextEtaInfo.driveMinutes)
+                    ? nextEtaInfo.driveMinutes
+                    : null;
+                const showLiveEta = isNextUp && liveDriveMins !== null;
                 const etaLabel =
-                  showLiveEta && nextEtaInfo
+                  showLiveEta && liveDriveMins !== null
                     ? formatTimeUK(
-                        new Date(effectiveNowMs + nextEtaInfo.driveMinutes * 60_000).toISOString(),
+                        new Date(effectiveNowMs + liveDriveMins * 60_000).toISOString(),
                         '24h'
                       )
                     : null;
 
+                const leg = stop.legId ? legEstimates[stop.legId] : undefined;
+                const legDriveMins = leg && typeof leg.driveMinutes === 'number' ? leg.driveMinutes : null;
+                const bufferMins = stop.bufferMins ?? 0;
+                const gapColorClass =
+                  bufferMins < 0 || (legDriveMins !== null && bufferMins < legDriveMins)
+                    ? 'text-rose-400 font-bold'
+                    : legDriveMins !== null && bufferMins < legDriveMins + 10
+                    ? 'text-amber-400'
+                    : 'text-emerald-400';
+
                 return (
                   <React.Fragment key={stop.id}>
-                    {/* Transit / Drive Time Buffer Between Stops (or Live ETA for Next Up) */}
-                    {(showLiveEta || (idx > 0 && stop.driveEstimateMins !== null)) && (
+                    {/* Transit / Drive Time Buffer Between Stops (plus Live ETA for Next Up) */}
+                    {(showLiveEta || idx > 0) && (
                       <div className="flex items-center space-x-3 pl-5 my-1">
-                        <div className="w-0.5 h-6 bg-white/10 flex items-center justify-center">
+                        <div className="w-0.5 h-6 bg-white/10 flex items-center justify-center shrink-0">
                           <div
                             className={`w-1.5 h-1.5 rounded-full ${
                               showLiveEta ? 'bg-emerald-400' : 'bg-slate-500'
                             }`}
                           />
                         </div>
-                        {showLiveEta && nextEtaInfo && etaLabel ? (
-                          <div className="flex items-center space-x-2 text-[11px] text-emerald-300 bg-emerald-950/60 px-3 py-1 rounded-lg border border-emerald-500/40 font-mono shadow-sm">
-                            <Car className="w-3.5 h-3.5 text-emerald-400" />
-                            <span>
-                              ~{nextEtaInfo.driveMinutes} mins from you · ETA {etaLabel}
-                            </span>
-                          </div>
-                        ) : (
-                          stop.driveEstimateMins !== null && (
-                            <div className="flex items-center space-x-2 text-[11px] text-slate-400 bg-slate-900/90 px-3 py-1 rounded-lg border border-white/10 font-mono shadow-sm">
-                              <Car className="w-3.5 h-3.5 text-cyan-400" />
-                              <span>~{stop.driveEstimateMins} mins drive</span>
-                              <span className="text-slate-600">·</span>
-                              <span
-                                className={
-                                  (stop.bufferMins || 0) < stop.driveEstimateMins
-                                    ? 'text-rose-400 font-bold'
-                                    : (stop.bufferMins || 0) < 30
-                                    ? 'text-amber-400'
-                                    : 'text-emerald-400'
-                                }
-                              >
-                                {stop.bufferMins}m gap buffer
+                        <div className="flex flex-wrap items-center gap-2">
+                          {idx > 0 && stop.bufferMins !== null && (
+                            stop.isVirtual ? (
+                              <div className="flex items-center space-x-2 text-[11px] text-slate-400 bg-slate-900/90 px-3 py-1 rounded-lg border border-white/10 font-mono shadow-sm">
+                                <Video className="w-3.5 h-3.5 text-indigo-400" />
+                                <span>Virtual class</span>
+                                <span className="text-slate-600">·</span>
+                                <span className={gapColorClass}>{formatGapDuration(bufferMins)}</span>
+                              </div>
+                            ) : (
+                              <div className="flex items-center space-x-2 text-[11px] text-slate-400 bg-slate-900/90 px-3 py-1 rounded-lg border border-white/10 font-mono shadow-sm">
+                                <Car className="w-3.5 h-3.5 text-cyan-400" />
+                                {loadingLegs && !leg && stop.legId ? (
+                                  <span>Calculating drive…</span>
+                                ) : leg?.source === 'same_location' || legDriveMins === 0 ? (
+                                  <span>Same location</span>
+                                ) : legDriveMins !== null ? (
+                                  <span>
+                                    ~{legDriveMins} min{legDriveMins === 1 ? '' : 's'} drive
+                                    {leg?.distanceMiles != null && leg.distanceMiles > 0
+                                      ? ` (${leg.distanceMiles} mi)`
+                                      : ''}
+                                  </span>
+                                ) : (
+                                  <span>Drive time unavailable</span>
+                                )}
+                                <span className="text-slate-600">·</span>
+                                <span className={gapColorClass}>{formatGapDuration(bufferMins)}</span>
+                              </div>
+                            )
+                          )}
+
+                          {showLiveEta && liveDriveMins !== null && etaLabel && (
+                            <div className="flex items-center space-x-2 text-[11px] text-emerald-300 bg-emerald-950/60 px-3 py-1 rounded-lg border border-emerald-500/40 font-mono shadow-sm">
+                              <Car className="w-3.5 h-3.5 text-emerald-400" />
+                              <span>
+                                ~{liveDriveMins} min{liveDriveMins === 1 ? '' : 's'} from you
+                                {nextEtaInfo?.distanceMiles ? ` (${nextEtaInfo.distanceMiles} mi)` : ''} · ETA {etaLabel}
                               </span>
                             </div>
-                          )
-                        )}
+                          )}
+                        </div>
                       </div>
                     )}
 
@@ -363,6 +482,12 @@ export const TodayRouteMap: React.FC<TodayRouteMapProps> = ({
                             {stop.type === 'PT_SESSION' ? 'PT at Home' : 'Class'}
                           </span>
 
+                          {stop.isVirtual && (
+                            <span className="px-2 py-0.5 text-[9px] font-bold uppercase rounded border bg-indigo-500/15 text-indigo-300 border-indigo-500/30">
+                              Virtual
+                            </span>
+                          )}
+
                           {isNextUp && (
                             <span className="px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider rounded border bg-emerald-500/20 text-emerald-300 border-emerald-400/50 shadow-[0_0_8px_rgba(16,185,129,0.25)]">
                               Next Up
@@ -388,21 +513,23 @@ export const TodayRouteMap: React.FC<TodayRouteMapProps> = ({
                         <div className="flex items-center space-x-1.5 text-xs text-slate-400 pt-0.5">
                           <MapPin className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                           <span className="font-medium text-slate-300 truncate">
-                            {stop.locationName}: {stop.address}
+                            {stop.displayLocation}
                           </span>
                         </div>
                       </div>
 
                       {/* Direct 1-Tap Directions Button for this Stop */}
-                      <a
-                        href={getGoogleMapsDestinationUrl(stop.address, userCoords)}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="p-2 bg-slate-800/80 hover:bg-slate-700/80 text-slate-300 hover:text-white rounded-lg border border-white/10 shrink-0 transition"
-                        title="Navigate to this stop"
-                      >
-                        <Navigation className="w-4 h-4 text-emerald-400" />
-                      </a>
+                      {stop.address && !stop.isVirtual && (
+                        <a
+                          href={getGoogleMapsDestinationUrl(stop.address, userCoords)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="p-2 bg-slate-800/80 hover:bg-slate-700/80 text-slate-300 hover:text-white rounded-lg border border-white/10 shrink-0 transition"
+                          title="Navigate to this stop"
+                        >
+                          <Navigation className="w-4 h-4 text-emerald-400" />
+                        </a>
+                      )}
                     </div>
                   </React.Fragment>
                 );

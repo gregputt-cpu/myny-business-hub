@@ -43,6 +43,7 @@ import {
   pushRecurringRuleUpdatedToGoogleCalendar,
   syncGoogleCalendarDirect,
 } from '../sync/googleCalendarDirect.js';
+import { computeEtaFromCoordsToAddress, computeRouteLegs } from '../navigationService.js';
 import { parseJsonBody, sendJson } from '../utils.js';
 
 export async function handleScheduleRoutes(
@@ -252,69 +253,30 @@ export async function handleScheduleRoutes(
       return sendJson(res, 400, { error: 'originLat, originLng, and destination are required' });
     }
 
-    const cacheKey = `${originLat.toFixed(3)},${originLng.toFixed(3)}->${destination.toLowerCase()}`;
-    const cached = etaCache.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) {
-      return sendJson(res, 200, cached.payload);
+    const estimate = await computeEtaFromCoordsToAddress(
+      { lat: originLat, lng: originLng },
+      destination
+    );
+    return sendJson(res, 200, estimate);
+  }
+
+  if (pathname === '/api/navigation/route-legs' && method === 'POST') {
+    const body = await parseJsonBody(req);
+    if (!Array.isArray(body?.legs)) {
+      return sendJson(res, 400, { error: 'legs array is required' });
     }
 
-    try {
-      let destCoords: { lat: number; lng: number } | null = null;
-      const postcodeMatch = destination.match(/\b([A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2})\b/i);
-      if (postcodeMatch) {
-        const cleanPc = postcodeMatch[1].replace(/\s+/g, '');
-        const pcRes = await fetch(`https://api.postcodes.io/postcodes/${encodeURIComponent(cleanPc)}`, {
-          signal: AbortSignal.timeout(2500),
-        });
-        if (pcRes.ok) {
-          const pcJson = await pcRes.json();
-          if (pcJson?.result?.latitude && pcJson?.result?.longitude) {
-            destCoords = { lat: pcJson.result.latitude, lng: pcJson.result.longitude };
-          }
-        }
-      }
+    const validLegs = body.legs
+      .filter((leg: any) => leg && typeof leg.id === 'string')
+      .map((leg: any) => ({
+        id: String(leg.id),
+        from: typeof leg.from === 'string' ? leg.from : '',
+        to: typeof leg.to === 'string' ? leg.to : '',
+      }));
 
-      if (!destCoords) {
-        const nomRes = await fetch(
-          `https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=gb&q=${encodeURIComponent(destination)}`,
-          { headers: { 'User-Agent': 'MYNY-Business-Hub/1.0' }, signal: AbortSignal.timeout(2500) }
-        );
-        if (nomRes.ok) {
-          const nomJson = await nomRes.json();
-          if (Array.isArray(nomJson) && nomJson[0]?.lat && nomJson[0]?.lon) {
-            destCoords = { lat: Number(nomJson[0].lat), lng: Number(nomJson[0].lon) };
-          }
-        }
-      }
-
-      if (!destCoords) {
-        const fallback = { driveMinutes: 12, distanceMiles: null, source: 'fallback' };
-        return sendJson(res, 200, fallback);
-      }
-
-      const osrmRes = await fetch(
-        `https://router.project-osrm.org/route/v1/driving/${originLng},${originLat};${destCoords.lng},${destCoords.lat}?overview=false`,
-        { signal: AbortSignal.timeout(2500) }
-      );
-      if (osrmRes.ok) {
-        const osrmJson = await osrmRes.json();
-        const route = osrmJson?.routes?.[0];
-        if (route && Number.isFinite(route.duration)) {
-          const driveMinutes = Math.max(1, Math.round(route.duration / 60));
-          const distanceMiles = Number((route.distance / 1609.344).toFixed(1));
-          const payload = { driveMinutes, distanceMiles, source: 'osrm' };
-          etaCache.set(cacheKey, { payload, expiresAt: Date.now() + 10 * 60 * 1000 });
-          return sendJson(res, 200, payload);
-        }
-      }
-    } catch {
-      // Fall through to regional estimate
-    }
-
-    return sendJson(res, 200, { driveMinutes: 12, distanceMiles: null, source: 'fallback' });
+    const legs = await computeRouteLegs(validLegs);
+    return sendJson(res, 200, { legs });
   }
 
   return false;
 }
-
-const etaCache = new Map<string, { payload: any; expiresAt: number }>();
