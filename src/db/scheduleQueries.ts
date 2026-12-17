@@ -2857,4 +2857,114 @@ export async function backdateInPersonWeeklyBundlesTo20Cash(
   });
 }
 
+const CLEANUP_STRAY_THURSDAY_METAFIT_KEY = 'migration_cleanup_stray_thursday_metafit_v1';
+
+export interface CleanupStrayThursdayMetaFitResult {
+  alreadyRan: boolean;
+  classesRemoved: number;
+  unattendedRowsRemoved: number;
+  skippedWithAttendees: number;
+}
+
+/**
+ * One-time idempotent cleanup removing legacy duplicate Thursday MetaFit classes
+ * that already have a companion Thursday MetaPWR class on the same date, provided
+ * the MetaFit row has zero attended clients and zero linked payments.
+ */
+export async function cleanupStrayThursdayMetaFitClasses(
+  database = db
+): Promise<CleanupStrayThursdayMetaFitResult> {
+  const existingState = await getSyncStateValue(CLEANUP_STRAY_THURSDAY_METAFIT_KEY, database);
+  if (existingState) {
+    return {
+      alreadyRan: true,
+      classesRemoved: 0,
+      unattendedRowsRemoved: 0,
+      skippedWithAttendees: 0,
+    };
+  }
+
+  return runInDbTransaction(database, async (tx) => {
+    const stateInTx = await getSyncStateValue(CLEANUP_STRAY_THURSDAY_METAFIT_KEY, tx);
+    if (stateInTx) {
+      return {
+        alreadyRan: true,
+        classesRemoved: 0,
+        unattendedRowsRemoved: 0,
+        skippedWithAttendees: 0,
+      };
+    }
+
+    const allClasses = await tx.select().from(schema.groupClasses);
+    const metaPwrDates = new Set<string>();
+    for (const gc of allClasses) {
+      if (String(gc.title || '').toLowerCase().includes('metapwr')) {
+        const ukYmd = formatInTimeZone(gc.startDatetime, 'Europe/London', 'yyyy-MM-dd');
+        metaPwrDates.add(ukYmd);
+      }
+    }
+
+    let classesRemoved = 0;
+    let unattendedRowsRemoved = 0;
+    let skippedWithAttendees = 0;
+
+    for (const gc of allClasses) {
+      const titleLower = String(gc.title || '').toLowerCase();
+      if (!titleLower.includes('metafit')) continue;
+
+      const isoDow = formatInTimeZone(gc.startDatetime, 'Europe/London', 'i');
+      if (isoDow !== '4') continue;
+
+      const ukYmd = formatInTimeZone(gc.startDatetime, 'Europe/London', 'yyyy-MM-dd');
+      if (!metaPwrDates.has(ukYmd)) continue;
+
+      const attRows = await tx
+        .select()
+        .from(schema.classAttendance)
+        .where(eq(schema.classAttendance.classId, gc.id));
+
+      const hasRealActivity = attRows.some(
+        (a) => Boolean(a.attended) || Boolean(a.linkedPaymentId)
+      );
+      if (hasRealActivity) {
+        skippedWithAttendees++;
+        continue;
+      }
+
+      if (attRows.length > 0) {
+        await tx
+          .delete(schema.classAttendance)
+          .where(eq(schema.classAttendance.classId, gc.id));
+        unattendedRowsRemoved += attRows.length;
+      }
+
+      await tx
+        .delete(schema.manusEntityMap)
+        .where(eq(schema.manusEntityMap.localId, gc.id))
+        .catch(() => {});
+
+      await tx.delete(schema.groupClasses).where(eq(schema.groupClasses.id, gc.id));
+      classesRemoved++;
+    }
+
+    await setSyncStateValue(
+      CLEANUP_STRAY_THURSDAY_METAFIT_KEY,
+      JSON.stringify({
+        ranAt: new Date().toISOString(),
+        classesRemoved,
+        unattendedRowsRemoved,
+        skippedWithAttendees,
+      }),
+      tx
+    );
+
+    return {
+      alreadyRan: false,
+      classesRemoved,
+      unattendedRowsRemoved,
+      skippedWithAttendees,
+    };
+  });
+}
+
 

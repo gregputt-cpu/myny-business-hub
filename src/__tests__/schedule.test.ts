@@ -11,6 +11,7 @@ import {
   getClassRegister,
   updateAttendeePaymentAndAttendance,
   getScheduleEvents,
+  cleanupStrayThursdayMetaFitClasses,
 } from '../db/scheduleQueries.js';
 
 describe('Schedule, Recurring Engine & Fast Class Register', () => {
@@ -142,6 +143,12 @@ describe('Schedule, Recurring Engine & Fast Class Register', () => {
         created_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL,
         updated_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL,
         UNIQUE(class_id, client_id)
+      );
+
+      CREATE TABLE sync_state (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL
       );
     `);
   });
@@ -346,6 +353,89 @@ describe('Schedule, Recurring Engine & Fast Class Register', () => {
       // MetaFit at 07:30 should appear before PT at 09:00
       expect(events[0].title).toBe('MetaFit');
       expect(events[1].title).toBe('PT: Sarah Crabb');
+    });
+
+    it('removes stray Thursday MetaFit classes with zero attendees when MetaPWR exists on that day', async () => {
+      const [client] = await testDb
+        .insert(schema.clients)
+        .values({ fullName: 'Guy Solway', ptRatePence: 0 })
+        .returning();
+
+      const [tueMetafit, thuMetapwr, thuStrayMetafit, thuBusyMetafit] = await testDb
+        .insert(schema.groupClasses)
+        .values([
+          {
+            title: 'MetaFit',
+            startDatetime: '2026-12-15T07:30:00Z', // Tuesday
+            endDatetime: '2026-12-15T08:00:00Z',
+            isoWeekKey: '2026-W51',
+            singleClassPricePence: 800,
+          },
+          {
+            title: 'MetaPWR',
+            startDatetime: '2026-12-17T07:30:00Z', // Thursday
+            endDatetime: '2026-12-17T08:00:00Z',
+            isoWeekKey: '2026-W51',
+            singleClassPricePence: 800,
+          },
+          {
+            title: 'MetaFit',
+            startDatetime: '2026-12-17T07:30:00Z', // Thursday stray
+            endDatetime: '2026-12-17T08:30:00Z',
+            isoWeekKey: '2026-W51',
+            singleClassPricePence: 800,
+          },
+          {
+            title: 'MetaFit',
+            startDatetime: '2026-12-24T07:30:00Z', // Thursday with attendee
+            endDatetime: '2026-12-24T08:30:00Z',
+            isoWeekKey: '2026-W52',
+            singleClassPricePence: 800,
+          },
+        ])
+        .returning();
+
+      await testDb.insert(schema.groupClasses).values({
+        title: 'MetaPWR',
+        startDatetime: '2026-12-24T07:30:00Z',
+        endDatetime: '2026-12-24T08:00:00Z',
+        isoWeekKey: '2026-W52',
+        singleClassPricePence: 800,
+      });
+
+      await testDb.insert(schema.classAttendance).values([
+        {
+          classId: thuStrayMetafit.id,
+          clientId: client.id,
+          attended: false,
+          paymentMode: 'SINGLE_CASH',
+          chargedPence: 800,
+        },
+        {
+          classId: thuBusyMetafit.id,
+          clientId: client.id,
+          attended: true,
+          paymentMode: 'SINGLE_CASH',
+          chargedPence: 800,
+        },
+      ]);
+
+      const firstRun = await cleanupStrayThursdayMetaFitClasses(testDb);
+      expect(firstRun.alreadyRan).toBe(false);
+      expect(firstRun.classesRemoved).toBe(1);
+      expect(firstRun.unattendedRowsRemoved).toBe(1);
+      expect(firstRun.skippedWithAttendees).toBe(1);
+
+      const remaining = await testDb.select().from(schema.groupClasses);
+      const remainingIds = new Set(remaining.map((c) => c.id));
+      expect(remainingIds.has(tueMetafit.id)).toBe(true);
+      expect(remainingIds.has(thuMetapwr.id)).toBe(true);
+      expect(remainingIds.has(thuStrayMetafit.id)).toBe(false);
+      expect(remainingIds.has(thuBusyMetafit.id)).toBe(true);
+
+      const secondRun = await cleanupStrayThursdayMetaFitClasses(testDb);
+      expect(secondRun.alreadyRan).toBe(true);
+      expect(secondRun.classesRemoved).toBe(0);
     });
   });
 });

@@ -7,6 +7,7 @@ import { ensureLiveSyncSchema } from '../db/syncSchemaInit.js';
 import {
   backdateFallPreventionCreditToCash,
   backdateInPersonWeeklyBundlesTo20Cash,
+  cleanupStrayThursdayMetaFitClasses,
   deduplicateDuplicateGroupClasses,
   settleGuySolwayW51CashBundle,
 } from '../db/scheduleQueries.js';
@@ -164,6 +165,15 @@ server.listen(port, '0.0.0.0', async () => {
   if (bundle20Backdate && !bundle20Backdate.alreadyRan) {
     console.log(
       `[Migration] In-person weekly bundles -> £20 cash backdate complete: ${bundle20Backdate.bundlesRepriced} repriced, ${bundle20Backdate.bundlesCreated} created, ${bundle20Backdate.attendancesLinked} attendances linked, ${bundle20Backdate.cashPaymentsRepriced} cash payments updated to £20, ${bundle20Backdate.cashPaymentsCreated} new £20 cash payments created`
+    );
+  }
+  const thuMetafitCleanup = await cleanupStrayThursdayMetaFitClasses().catch((err) => {
+    console.error('[Migration] Stray Thursday MetaFit cleanup failed:', err);
+    return null;
+  });
+  if (thuMetafitCleanup && !thuMetafitCleanup.alreadyRan) {
+    console.log(
+      `[Migration] Stray Thursday MetaFit cleanup: ${thuMetafitCleanup.classesRemoved} classes removed (${thuMetafitCleanup.unattendedRowsRemoved} unattended roster rows cleaned, ${thuMetafitCleanup.skippedWithAttendees} skipped).`
     );
   }
   const autoArchived = await autoArchivePreCutoffMonzoTransactions().catch(() => null);
