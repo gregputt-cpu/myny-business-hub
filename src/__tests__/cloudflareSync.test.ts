@@ -1470,4 +1470,148 @@ describe('Cloudflare Website Two-Way Sync Engine', () => {
     const candidateIds = reg!.candidateMonzoPayments.map((c) => c.paymentId);
     expect(candidateIds).toContain('pay-sarah-unlinked-4');
   });
+
+  it('prevents phantom classCreditPence for unlinked ACCOUNT_CREDIT, PT_ONLY, and Stay Steady attendances while keeping true prepayments', async () => {
+    const yesterdayYmd = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+    const tomorrowYmd = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+
+    await testDb.insert(schema.groupClasses).values([
+      {
+        id: 'gc-credit-bootcamp',
+        title: 'Saturday Bootcamp',
+        startDatetime: `${yesterdayYmd}T09:00:00.000Z`,
+        endDatetime: `${yesterdayYmd}T09:45:00.000Z`,
+        isoWeekKey: '2026-W50',
+        singleClassPricePence: 800,
+        location: 'Churchfields Recreation Ground, Weybridge',
+        status: 'COMPLETED',
+      },
+      {
+        id: 'gc-credit-staysteady',
+        title: 'Stay Steady',
+        startDatetime: `${yesterdayYmd}T12:00:00.000Z`,
+        endDatetime: `${yesterdayYmd}T13:00:00.000Z`,
+        isoWeekKey: '2026-W50',
+        singleClassPricePence: 600,
+        location: 'St Marks Church, Woking',
+        status: 'COMPLETED',
+      },
+      {
+        id: 'gc-credit-upcoming',
+        title: 'MetaFit',
+        startDatetime: `${tomorrowYmd}T07:30:00.000Z`,
+        endDatetime: `${tomorrowYmd}T08:15:00.000Z`,
+        isoWeekKey: '2026-W51',
+        singleClassPricePence: 800,
+        location: 'Churchfields Recreation Ground, Weybridge',
+        status: 'SCHEDULED',
+      },
+    ]);
+
+    await testDb.insert(schema.clients).values([
+      {
+        id: 'c-guy-acct-credit',
+        fullName: 'Guy Solway Test',
+        email: 'guy.test@example.com',
+        serviceType: 'CLASSES_ONLY',
+        isWeybridgeClassAttendee: true,
+      },
+      {
+        id: 'c-pt-only-credit',
+        fullName: 'PT Only Test',
+        email: 'ptonly.test@example.com',
+        serviceType: 'PT_ONLY',
+        ptRatePence: 4000,
+      },
+      {
+        id: 'c-staysteady-cash',
+        fullName: 'Stay Steady Cash Test',
+        email: 'staysteady.test@example.com',
+        serviceType: 'CLASSES_ONLY',
+        isWeybridgeClassAttendee: true,
+      },
+      {
+        id: 'c-prepaid-upcoming',
+        fullName: 'Prepaid Upcoming Test',
+        email: 'prepaid.test@example.com',
+        serviceType: 'CLASSES_ONLY',
+        isWeybridgeClassAttendee: true,
+      },
+    ]);
+
+    await testDb.insert(schema.classAttendance).values([
+      {
+        id: 'att-guy-acct',
+        classId: 'gc-credit-bootcamp',
+        clientId: 'c-guy-acct-credit',
+        attended: true,
+        paymentMode: 'ACCOUNT_CREDIT',
+        chargedPence: 800,
+        linkedPaymentId: null,
+      },
+      {
+        id: 'att-ss-cash',
+        classId: 'gc-credit-staysteady',
+        clientId: 'c-staysteady-cash',
+        attended: true,
+        paymentMode: 'SINGLE_CASH',
+        chargedPence: 600,
+        linkedPaymentId: null,
+      },
+      {
+        id: 'att-prepaid-upcoming',
+        classId: 'gc-credit-upcoming',
+        clientId: 'c-prepaid-upcoming',
+        attended: false,
+        paymentMode: 'SINGLE_MONZO',
+        chargedPence: 800,
+        linkedPaymentId: null,
+      },
+    ]);
+
+    await testDb.insert(schema.payments).values([
+      {
+        id: 'pay-guy-single-800',
+        clientId: 'c-guy-acct-credit',
+        amountPence: 800,
+        method: 'MONZO_TRANSFER',
+        allocationCategory: 'SINGLE_CLASS',
+        paidAt: `${yesterdayYmd}T08:00:00.000Z`,
+      },
+      {
+        id: 'pay-pt-only-single-800',
+        clientId: 'c-pt-only-credit',
+        amountPence: 800,
+        method: 'MONZO_TRANSFER',
+        allocationCategory: 'SINGLE_CLASS',
+        paidAt: `${yesterdayYmd}T08:00:00.000Z`,
+      },
+      {
+        id: 'pay-ss-single-600',
+        clientId: 'c-staysteady-cash',
+        amountPence: 600,
+        method: 'CASH',
+        allocationCategory: 'SINGLE_CLASS',
+        paidAt: `${yesterdayYmd}T12:00:00.000Z`,
+      },
+      {
+        id: 'pay-prepaid-upcoming-800',
+        clientId: 'c-prepaid-upcoming',
+        amountPence: 800,
+        method: 'MONZO_TRANSFER',
+        allocationCategory: 'SINGLE_CLASS',
+        paidAt: `${yesterdayYmd}T18:00:00.000Z`,
+      },
+    ]);
+
+    const snapshot = await buildCloudflareClassSnapshot(testDb);
+    const byId = new Map(snapshot.clients.map((c) => [c.id, c]));
+
+    expect(byId.get('c-guy-acct-credit')?.outstandingClassPence).toBe(0);
+    expect(byId.get('c-guy-acct-credit')?.classCreditPence).toBe(0);
+
+    expect(byId.get('c-pt-only-credit')?.classCreditPence).toBe(0);
+    expect(byId.get('c-staysteady-cash')?.classCreditPence).toBe(0);
+    expect(byId.get('c-prepaid-upcoming')?.classCreditPence).toBe(800);
+  });
 });

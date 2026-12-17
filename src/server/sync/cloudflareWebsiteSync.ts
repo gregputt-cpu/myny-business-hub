@@ -256,8 +256,10 @@ export async function buildCloudflareClassSnapshot(
       .catch(() => []),
   ]);
 
+  const allGroupClassMap = new Map<string, schema.GroupClass>();
   const websiteClassMap = new Map<string, schema.GroupClass>();
   for (const gc of allGroupClasses) {
+    allGroupClassMap.set(gc.id, gc);
     if (isWebsiteSyncedClassTitle(gc.title)) {
       websiteClassMap.set(gc.id, gc);
     }
@@ -364,7 +366,7 @@ export async function buildCloudflareClassSnapshot(
     const todayLondonYmd = getLondonYmd(new Date());
     const explicitlyLinkedSingleClassPence = clientAllAttendances.reduce((sum, a) => {
       if (!a.linkedPaymentId) return sum;
-      const gc = websiteClassMap.get(a.classId);
+      const gc = allGroupClassMap.get(a.classId);
       const isUpcoming = Boolean(gc && getLondonYmd(gc.startDatetime) >= todayLondonYmd);
       if (!a.attended && !isUpcoming) return sum;
       const p = paymentById.get(a.linkedPaymentId);
@@ -372,9 +374,21 @@ export async function buildCloudflareClassSnapshot(
       if (classLiveFrom && p.paidAt && toDateKey(p.paidAt) < classLiveFrom) return sum;
       return sum + Math.max(0, a.chargedPence);
     }, 0);
+    const nonWebsiteUnlinkedClassPence = clientAllAttendances.reduce((sum, a) => {
+      if (!a.attended || a.linkedPaymentId) return sum;
+      if (a.paymentMode === 'WEEKLY_BUNDLE' || a.weeklyBundleId) return sum;
+      if (websiteClassMap.has(a.classId)) return sum;
+      const gc = allGroupClassMap.get(a.classId);
+      if (!gc || gc.status === 'CANCELLED') return sum;
+      const clsDate = getLondonYmd(gc.startDatetime);
+      if (classLiveFrom && clsDate < classLiveFrom) return sum;
+      return sum + Math.max(0, a.chargedPence);
+    }, 0);
     let unallocatedSingleCreditPence = Math.max(
       0,
-      singleClassPaymentTotalPence - explicitlyLinkedSingleClassPence
+      singleClassPaymentTotalPence -
+        explicitlyLinkedSingleClassPence -
+        nonWebsiteUnlinkedClassPence
     );
 
     // Sort client website-synced attendances (Weybridge + Virtual HIIT) chronologically for FIFO credit matching
@@ -452,12 +466,22 @@ export async function buildCloudflareClassSnapshot(
         paymentStatus = 'bundle';
         paymentLabel = 'Weekly Bundle';
       } else if (a.paymentMode === 'SINGLE_CASH') {
+        if (!a.linkedPaymentId) {
+          unallocatedSingleCreditPence = Math.max(
+            0,
+            unallocatedSingleCreditPence - Math.max(0, a.chargedPence)
+          );
+        }
         paymentStatus = 'paid';
         paymentLabel = 'Paid (Cash)';
       } else if (a.linkedPaymentId) {
         paymentStatus = 'paid';
         paymentLabel = describeLinkedPaymentLabel(paymentById.get(a.linkedPaymentId));
       } else if (a.paymentMode === 'ACCOUNT_CREDIT' && ledger.runningBalancePence >= 0) {
+        unallocatedSingleCreditPence = Math.max(
+          0,
+          unallocatedSingleCreditPence - Math.max(0, a.chargedPence)
+        );
         paymentStatus = 'paid';
         paymentLabel = 'Account Credit';
       } else {
@@ -748,6 +772,11 @@ export async function buildCloudflareClassSnapshot(
       }
     }
 
+    const finalClassCreditPence =
+      client.serviceType === 'PT_ONLY'
+        ? 0
+        : Math.min(unallocatedSingleCreditPence, Math.max(0, ledger.runningBalancePence));
+
     clientsOut.push({
       id: client.id,
       fullName: client.fullName,
@@ -766,7 +795,7 @@ export async function buildCloudflareClassSnapshot(
       ptMetricText: isDirectPtClient ? ledger.derivedMetricText : '',
       ptSessions: ptSessionsOut,
       outstandingClassPence,
-      classCreditPence: unallocatedSingleCreditPence,
+      classCreditPence: finalClassCreditPence,
       unpaidCount,
       monzoPayeeAliases: Array.isArray(client.monzoPayeeAliases)
         ? client.monzoPayeeAliases
