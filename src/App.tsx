@@ -460,17 +460,35 @@ export function App() {
       const params = new URLSearchParams(window.location.search);
       const gcalState = params.get('gcal');
       const gcalError = params.get('gcal_error');
+      const openClassParam = params.get('openClass');
+      const openClientParam = params.get('openClient');
+      let urlChanged = false;
+
       if (gcalState === 'connected') {
         showToast('✓ Direct Google Calendar connected! Syncing your sessions...', 'emerald', 6000);
         loadTodayData();
         setClientsRefreshTrigger((prev) => prev + 1);
         params.delete('gcal');
-        const qs = params.toString();
-        const cleanUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`;
-        window.history.replaceState({}, '', cleanUrl);
+        urlChanged = true;
       } else if (gcalError) {
         showToast(`Google Calendar connection failed: ${gcalError}`, 'rose', 7000);
         params.delete('gcal_error');
+        urlChanged = true;
+      }
+
+      if (openClassParam) {
+        setPendingClassRegisterId(openClassParam);
+        setScheduleSubView('CALENDAR');
+        setActiveScreen('SCHEDULE');
+        params.delete('openClass');
+        urlChanged = true;
+      } else if (openClientParam) {
+        openClient360(openClientParam, 'FINANCES');
+        params.delete('openClient');
+        urlChanged = true;
+      }
+
+      if (urlChanged) {
         const qs = params.toString();
         const cleanUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`;
         window.history.replaceState({}, '', cleanUrl);

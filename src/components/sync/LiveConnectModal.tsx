@@ -20,6 +20,7 @@ import {
   MonzoSheetConnectCard,
   type MonzoSheetStatus,
 } from './MonzoSheetConnectCard';
+import { AndroidWidgetCard } from './AndroidWidgetCard';
 
 export interface LiveSyncStatus {
   connected: boolean;
@@ -614,6 +615,9 @@ export const LiveConnectModal: React.FC<LiveConnectModalProps> = ({
             }}
           />
         )}
+
+        {/* Android Home Screen Widget (Niagara) */}
+        {!isLockedGate && <AndroidWidgetCard />}
 
         {/* Standalone MYNY Admin Login */}
         {!isLockedGate && (

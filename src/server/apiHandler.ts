@@ -10,6 +10,10 @@ import { handleActionCentreRoutes } from './routes/actionCentreRoutes.js';
 import { handleLiveSyncRoutes } from './routes/liveSyncRoutes.js';
 import { handleCloudflareSyncRoutes } from './routes/cloudflareSyncRoutes.js';
 import { handleGoogleCalendarRoutes } from './routes/googleCalendarRoutes.js';
+import {
+  handleWidgetAdminRoutes,
+  handleWidgetPublicRoutes,
+} from './routes/widgetRoutes.js';
 import { ensureLiveSyncSchema } from '../db/syncSchemaInit.js';
 import { autoArchivePreCutoffMonzoTransactions } from '../db/financeQueries.js';
 import { cleanupDuplicateUnmatchedMonzoSheetRows } from './sync/monzoSheetDirect.js';
@@ -70,6 +74,12 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
       if (handled) return true;
     }
 
+    // Android home-screen widget feed enforces its own dedicated read-only Bearer/query token
+    if (pathname === '/api/widget/next-up') {
+      const handled = await handleWidgetPublicRoutes(req, res, pathname, method, url);
+      if (handled) return true;
+    }
+
     // Security gate: enforce admin session auth on public hostnames / cloud deploys
     if (pathname !== '/api/webhooks/monzo' && isPublicHostRequest(req)) {
       const authed = await verifyAppRequestAuth(req);
@@ -79,6 +89,11 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
           authRequired: true,
         });
       }
+    }
+
+    if (pathname.startsWith('/api/widget')) {
+      const handled = await handleWidgetAdminRoutes(req, res, pathname, method);
+      if (handled) return true;
     }
 
     if (pathname.startsWith('/api/google-calendar') || pathname.startsWith('/api/monzo-sheet')) {
