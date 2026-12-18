@@ -2036,3 +2036,76 @@ export async function receiveCloudflareProfileParqUpdate(
     parqStatus: resultingParqStatus,
   };
 }
+
+/**
+ * One-time startup migration restoring Jane Lewis's record after her invite link
+ * was mistakenly used to register Lisa Williams on 18 Dec 2026.
+ */
+export async function resetJaneLewisMislinkedProfile(
+  database = db
+): Promise<{
+  alreadyRan: boolean;
+  skipped?: boolean;
+  restored?: boolean;
+  parqDeletedCount?: number;
+}> {
+  const migrationKey = 'migration_reset_jane_lewis_2026_12_18_v1';
+  const already = await getSyncStateValue(migrationKey, database).catch(() => null);
+  if (already) {
+    return { alreadyRan: true };
+  }
+
+  const janeId = '496c7bb8-93ec-41a3-ade6-922b55002b13';
+  const [existing] = await database
+    .select()
+    .from(schema.clients)
+    .where(eq(schema.clients.id, janeId))
+    .limit(1);
+
+  if (!existing) {
+    await setSyncStateValue(migrationKey, new Date().toISOString(), database).catch(() => {});
+    return { alreadyRan: false, skipped: true };
+  }
+
+  const nowIso = new Date().toISOString();
+  await database
+    .update(schema.clients)
+    .set({
+      email: null,
+      secondaryEmail: null,
+      phone: null,
+      address: '5 Avondale Road, Fleet',
+      emergencyContact: null,
+      medicalNotes: null,
+      parqStatus: 'NOT_RECORDED',
+      parqReviewedAt: null,
+      updatedAt: nowIso,
+    })
+    .where(eq(schema.clients.id, janeId));
+
+  const janeParqs = await database
+    .select()
+    .from(schema.parqSubmissions)
+    .where(eq(schema.parqSubmissions.clientId, janeId));
+
+  let parqDeletedCount = 0;
+  for (const row of janeParqs) {
+    const completed = String(row.completedAt || '');
+    const created = String(row.createdAt || '');
+    if (completed >= '2026-12-18' || created >= '2026-12-18') {
+      await database
+        .delete(schema.parqSubmissions)
+        .where(eq(schema.parqSubmissions.id, row.id));
+      parqDeletedCount += 1;
+    }
+  }
+
+  await setSyncStateValue(migrationKey, nowIso, database);
+  await pushCloudflareClassSnapshot(database, { force: true }).catch(() => null);
+
+  return {
+    alreadyRan: false,
+    restored: true,
+    parqDeletedCount,
+  };
+}

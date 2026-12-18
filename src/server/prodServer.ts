@@ -14,6 +14,7 @@ import {
 import { autoArchivePreCutoffMonzoTransactions } from '../db/financeQueries.js';
 import { cleanupDuplicateUnmatchedMonzoSheetRows } from './sync/monzoSheetDirect.js';
 import { repairJoMeridithBackdatedSeries } from './sync/googleCalendarDirect.js';
+import { resetJaneLewisMislinkedProfile } from './sync/cloudflareWebsiteSync.js';
 import { ensureBackgroundSyncStarted } from './sync/liveSyncScheduler.js';
 import { writeRollingDailyBackup } from './backupManager.js';
 import { checkpointAndCloseDatabase } from '../db/index.js';
@@ -196,6 +197,15 @@ server.listen(port, '0.0.0.0', async () => {
   if (joRepair && !joRepair.alreadyRan && !joRepair.skipped) {
     console.log(
       `[Migration] Jo Meridith recurring series repair: ${joRepair.restoredSessions} historical session(s) restored, calendarSplit=${joRepair.calendarSplit}, newSeriesId=${joRepair.newSeriesId || 'none'}`
+    );
+  }
+  const janeReset = await resetJaneLewisMislinkedProfile().catch((err) => {
+    console.error('[Migration] Jane Lewis profile reset failed:', err);
+    return null;
+  });
+  if (janeReset && !janeReset.alreadyRan && janeReset.restored) {
+    console.log(
+      `[Migration] Jane Lewis profile reset complete (${janeReset.parqDeletedCount || 0} PAR-Q submission(s) removed)`
     );
   }
   ensureBackgroundSyncStarted();
