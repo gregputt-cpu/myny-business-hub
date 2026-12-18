@@ -3,6 +3,7 @@ import { createClient } from '@libsql/client';
 import { drizzle } from 'drizzle-orm/libsql';
 import { eq } from 'drizzle-orm';
 import * as schema from '../db/schema.js';
+import { getISOWeekKey, toDateKey } from '../core/dates.js';
 import { allocateClientPaymentAndCredits } from '../db/queries.js';
 import { getClientUnpaidCharges } from '../db/financeQueries.js';
 import { getClassRegister } from '../db/scheduleQueries.js';
@@ -381,6 +382,15 @@ describe('Cloudflare Website Two-Way Sync Engine', () => {
     expect(paymentsAfterRepeat).toHaveLength(1);
 
     // 2. Book a single future Tuesday MetaFit via website
+    const nowUtc = new Date();
+    const daysToNextTue = ((2 - nowUtc.getUTCDay() + 7) % 7) || 7;
+    const futureTue = new Date(Date.UTC(nowUtc.getUTCFullYear(), nowUtc.getUTCMonth(), nowUtc.getUTCDate() + daysToNextTue, 12));
+    const futureTueYmd = toDateKey(futureTue);
+    const daysToFollowingMon = ((1 - futureTue.getUTCDay() + 7) % 7) || 7;
+    const futureBundleMon = new Date(futureTue.getTime() + daysToFollowingMon * 86400000);
+    const futureBundleMonYmd = toDateKey(futureBundleMon);
+    const futureBundleIsoWeek = getISOWeekKey(futureBundleMon);
+
     const singleRes = await receiveCloudflareBooking(
       {
         bookingId: 'bk-single-1',
@@ -388,7 +398,7 @@ describe('Cloudflare Website Two-Way Sync Engine', () => {
         userEmail: 'ben@example.com',
         userName: 'Ben Taylor',
         itemType: 'inperson',
-        classId: 'inperson-metafit-2026-12-15',
+        classId: `inperson-metafit-${futureTueYmd}`,
         amountPence: 800,
         paymentMethod: 'paypal',
       },
@@ -405,7 +415,7 @@ describe('Cloudflare Website Two-Way Sync Engine', () => {
     expect(bookedSingle?.attended).toBe(false);
     expect(bookedSingle?.linkedPaymentId).toBeTruthy();
 
-    // 3. Book a £20 Weekly Bundle for next week
+    // 3. Book a £20 Weekly Bundle for the following week
     const bundleRes = await receiveCloudflareBooking(
       {
         bookingId: 'bk-bundle-1',
@@ -413,7 +423,7 @@ describe('Cloudflare Website Two-Way Sync Engine', () => {
         userEmail: 'ben@example.com',
         userName: 'Ben Taylor',
         itemType: 'bundle',
-        classId: 'bundle-week-2026-12-21',
+        classId: `bundle-week-${futureBundleMonYmd}`,
         amountPence: 2000,
         paymentMethod: 'monzo_direct',
       },
@@ -427,7 +437,7 @@ describe('Cloudflare Website Two-Way Sync Engine', () => {
       .where(eq(schema.weeklyClassBundles.clientId, 'c1'));
     expect(bundles).toHaveLength(1);
     expect(bundles[0].bundlePricePence).toBe(2000);
-    expect(bundles[0].isoWeekKey).toBe('2026-W52');
+    expect(bundles[0].isoWeekKey).toBe(futureBundleIsoWeek);
 
     const attAfterBundle = await testDb
       .select()
@@ -1613,5 +1623,93 @@ describe('Cloudflare Website Two-Way Sync Engine', () => {
     expect(byId.get('c-pt-only-credit')?.classCreditPence).toBe(0);
     expect(byId.get('c-staysteady-cash')?.classCreditPence).toBe(0);
     expect(byId.get('c-prepaid-upcoming')?.classCreditPence).toBe(800);
+  });
+
+  it('excludes past unticked linkedPaymentId bookings from synced upcoming rows while keeping future prepaid bookings', async () => {
+    const yesterdayYmd = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+    const tomorrowYmd = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+
+    await testDb.insert(schema.groupClasses).values([
+      {
+        id: 'gc-past-unticked',
+        title: 'MetaPWR',
+        startDatetime: `${yesterdayYmd}T07:30:00.000Z`,
+        endDatetime: `${yesterdayYmd}T08:15:00.000Z`,
+        isoWeekKey: '2026-W50',
+        singleClassPricePence: 800,
+        location: 'Churchfields Recreation Ground, Weybridge',
+        status: 'SCHEDULED',
+      },
+      {
+        id: 'gc-future-booked',
+        title: 'Saturday Bootcamp',
+        startDatetime: `${tomorrowYmd}T09:00:00.000Z`,
+        endDatetime: `${tomorrowYmd}T09:45:00.000Z`,
+        isoWeekKey: '2026-W51',
+        singleClassPricePence: 800,
+        location: 'Churchfields Recreation Ground, Weybridge',
+        status: 'SCHEDULED',
+      },
+    ]);
+
+    await testDb.insert(schema.clients).values({
+      id: 'c-booked-up-next',
+      fullName: 'Booked Filter Test',
+      email: 'bookedfilter@example.com',
+      serviceType: 'CLASSES_ONLY',
+      isWeybridgeClassAttendee: true,
+    });
+
+    await testDb.insert(schema.payments).values([
+      {
+        id: 'pay-past-booked',
+        clientId: 'c-booked-up-next',
+        amountPence: 800,
+        method: 'MONZO_TRANSFER',
+        allocationCategory: 'SINGLE_CLASS',
+        paidAt: `${yesterdayYmd}T06:00:00.000Z`,
+      },
+      {
+        id: 'pay-future-booked',
+        clientId: 'c-booked-up-next',
+        amountPence: 800,
+        method: 'MONZO_TRANSFER',
+        allocationCategory: 'SINGLE_CLASS',
+        paidAt: `${tomorrowYmd}T06:00:00.000Z`,
+      },
+    ]);
+
+    await testDb.insert(schema.classAttendance).values([
+      {
+        id: 'att-past-unticked',
+        classId: 'gc-past-unticked',
+        clientId: 'c-booked-up-next',
+        attended: false,
+        paymentMode: 'SINGLE_MONZO',
+        chargedPence: 800,
+        linkedPaymentId: 'pay-past-booked',
+      },
+      {
+        id: 'att-future-booked',
+        classId: 'gc-future-booked',
+        clientId: 'c-booked-up-next',
+        attended: false,
+        paymentMode: 'SINGLE_MONZO',
+        chargedPence: 800,
+        linkedPaymentId: 'pay-future-booked',
+      },
+    ]);
+
+    const snapshot = await buildCloudflareClassSnapshot(testDb);
+    const clientRows = snapshot.attendances.filter(
+      (a) => a.mynyClientId === 'c-booked-up-next'
+    );
+    expect(clientRows).toHaveLength(1);
+    expect(clientRows[0]).toMatchObject({
+      id: 'att-future-booked',
+      classDate: tomorrowYmd,
+      paymentStatus: 'booked',
+      paymentLabel: 'Booked & Paid',
+    });
   });
 });

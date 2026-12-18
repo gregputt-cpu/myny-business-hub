@@ -171,6 +171,7 @@ export async function handleClientRoutes(
     const updated = await updateClientProfile(clientId, body);
     if (updated) {
       await syncClientUpdatedToManus(clientId).catch(() => {});
+      enqueueBackgroundCloudflarePush();
     }
     return sendJson(res, 200, updated);
   }

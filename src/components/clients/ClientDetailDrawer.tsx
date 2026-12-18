@@ -3073,14 +3073,26 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
                             <span>Live PT Balance Starts</span>
                             <span className="text-[10px] text-slate-500 font-normal">Cutoff date</span>
                           </label>
-                          <input
-                            type="date"
-                            value={baselineLiveFrom}
-                            onChange={(e) => setBaselineLiveFrom(e.target.value)}
-                            className="w-full bg-slate-900 border border-slate-700 focus:border-emerald-500 rounded-xl px-3 py-1.5 text-slate-100 tabular-nums text-xs focus:outline-none"
-                          />
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="date"
+                              value={baselineLiveFrom}
+                              onChange={(e) => setBaselineLiveFrom(e.target.value)}
+                              className="w-full bg-slate-900 border border-slate-700 focus:border-emerald-500 rounded-xl px-3 py-1.5 text-slate-100 tabular-nums text-xs focus:outline-none"
+                            />
+                            {baselineLiveFrom && (
+                              <button
+                                type="button"
+                                onClick={() => setBaselineLiveFrom('')}
+                                title="Reset Live PT Balance date to blank"
+                                className="px-2.5 py-1.5 bg-slate-800 hover:bg-rose-950/70 text-slate-300 hover:text-rose-300 border border-slate-700 hover:border-rose-800/80 rounded-xl text-xs font-medium shrink-0 transition"
+                              >
+                                Clear
+                              </button>
+                            )}
+                          </div>
                           <div className="text-[10px] text-slate-500">
-                            Leave empty for full history (no cutoff).
+                            Leave empty or click Clear for full history (no cutoff).
                           </div>
                         </div>
 
@@ -3107,12 +3119,27 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
                             <span>Class Balance Starts</span>
                             <span className="text-[10px] text-slate-500 font-normal">Optional group class cutoff</span>
                           </label>
-                          <input
-                            type="date"
-                            value={baselineClassLiveFrom}
-                            onChange={(e) => setBaselineClassLiveFrom(e.target.value)}
-                            className="w-full bg-slate-900 border border-slate-700 focus:border-emerald-500 rounded-xl px-3 py-1.5 text-slate-100 tabular-nums text-xs focus:outline-none"
-                          />
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="date"
+                              value={baselineClassLiveFrom}
+                              onChange={(e) => setBaselineClassLiveFrom(e.target.value)}
+                              className="w-full bg-slate-900 border border-slate-700 focus:border-emerald-500 rounded-xl px-3 py-1.5 text-slate-100 tabular-nums text-xs focus:outline-none"
+                            />
+                            {baselineClassLiveFrom && (
+                              <button
+                                type="button"
+                                onClick={() => setBaselineClassLiveFrom('')}
+                                title="Reset Class Balance date to blank"
+                                className="px-2.5 py-1.5 bg-slate-800 hover:bg-rose-950/70 text-slate-300 hover:text-rose-300 border border-slate-700 hover:border-rose-800/80 rounded-xl text-xs font-medium shrink-0 transition"
+                              >
+                                Clear
+                              </button>
+                            )}
+                          </div>
+                          <div className="text-[10px] text-slate-500">
+                            Leave empty or click Clear for full history (no cutoff).
+                          </div>
                         </div>
 
                         <div className="space-y-1 sm:col-span-2">

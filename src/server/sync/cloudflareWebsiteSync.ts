@@ -416,7 +416,8 @@ export async function buildCloudflareClassSnapshot(
 
       if (!a.attended) {
         const isPrepaidBooking = Boolean(
-          a.paymentMode === 'WEEKLY_BUNDLE' || a.weeklyBundleId || a.linkedPaymentId
+          classDate >= todayLondonYmd &&
+            (a.paymentMode === 'WEEKLY_BUNDLE' || a.weeklyBundleId || a.linkedPaymentId)
         );
         const isUpcomingVirtualRoster = Boolean(
           isVirtualHiitClass(gc.title) && classDate >= todayLondonYmd
