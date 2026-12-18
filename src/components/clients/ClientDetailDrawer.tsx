@@ -477,6 +477,32 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
     }
   };
 
+  const handleReschedulePtSession = async (
+    sessionId: string,
+    startDatetime: string,
+    endDatetime: string
+  ) => {
+    setSessionActionLoading(sessionId);
+    try {
+      const res = await apiFetch(`/api/schedule/pt/${sessionId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ startDatetime, endDatetime }),
+      });
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => ({}));
+        throw new Error(errJson.error || 'Failed to reschedule PT session');
+      }
+      await fetchProfile();
+      onRefreshList();
+    } catch (err: any) {
+      alert(`Error rescheduling session: ${err.message}`);
+      throw err;
+    } finally {
+      setSessionActionLoading(null);
+    }
+  };
+
   const handleDeletePtSession = async (sessionId: string) => {
     if (!window.confirm('Are you sure you want to delete this PT session?')) return;
     setSessionActionLoading(sessionId);
@@ -3623,6 +3649,7 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
               allocatingId={allocatingId}
               onUpdatePtStatus={handleUpdatePtStatus}
               onUpdatePtDetails={handleUpdatePtDetails}
+              onReschedulePtSession={handleReschedulePtSession}
               onDeletePtSession={handleDeletePtSession}
               onAllocateFunds={handleAllocateFunds}
               onAddToClass={handleAddClientToClass}

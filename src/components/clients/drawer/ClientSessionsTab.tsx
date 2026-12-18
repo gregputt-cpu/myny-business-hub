@@ -18,6 +18,7 @@ import {
   Loader2,
 } from 'lucide-react';
 import type { ClientProfile360 } from '../../../db/queries';
+import { formatTimeUK, toDateKey } from '../../../core/dates';
 import { formatPence } from '../../../core/ledger';
 import {
   getClassCashPricePence,
@@ -91,6 +92,11 @@ export interface ClientSessionsTabProps {
     sessionId: string,
     updates: { chargedRatePence?: number; medicalPartner?: 'NONE' | 'RMR' | 'LONGEVITY' }
   ) => Promise<void> | void;
+  onReschedulePtSession?: (
+    sessionId: string,
+    startDatetime: string,
+    endDatetime: string
+  ) => Promise<void> | void;
   onDeletePtSession: (sessionId: string) => Promise<void> | void;
   onAllocateFunds: (opts?: {
     paymentId?: string;
@@ -143,6 +149,7 @@ export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
   allocatingId,
   onUpdatePtStatus,
   onUpdatePtDetails,
+  onReschedulePtSession,
   onDeletePtSession,
   onAllocateFunds,
   onAddToClass,
@@ -163,6 +170,7 @@ export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
     'WEEKLY' | 'FORTNIGHTLY' | 'CUSTOM_MULTI_DAY'
   >('WEEKLY');
   const [editRuleDuration, setEditRuleDuration] = useState<number>(60);
+  const [editRuleAnchorDate, setEditRuleAnchorDate] = useState<string>('');
   const [ruleActionBusyId, setRuleActionBusyId] = useState<string | null>(null);
   const [ruleFeedback, setRuleFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -182,7 +190,23 @@ export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
         : 'WEEKLY'
     );
     setEditRuleDuration(Number(rule.durationMinutes || 60));
+    setEditRuleAnchorDate(String(rule.anchorDate || '').slice(0, 10));
     setRuleFeedback(null);
+  };
+
+  const handleEditAnchorDateChange = (nextDate: string) => {
+    setEditRuleAnchorDate(nextDate);
+    if (
+      nextDate &&
+      /^\d{4}-\d{2}-\d{2}$/.test(nextDate) &&
+      editRuleFrequency !== 'CUSTOM_MULTI_DAY' &&
+      editRuleDays.length === 1
+    ) {
+      const [y, m, d] = nextDate.split('-').map(Number);
+      const jsDow = new Date(Date.UTC(y, m - 1, d, 12, 0, 0)).getUTCDay();
+      const isoDow = jsDow === 0 ? 7 : jsDow;
+      setEditRuleDays([isoDow]);
+    }
   };
 
   const handleToggleRuleDay = (dayValue: number) => {
@@ -207,6 +231,7 @@ export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
           startTime: editRuleTime,
           frequency: editRuleFrequency,
           durationMinutes: editRuleDuration,
+          ...(editRuleAnchorDate ? { anchorDate: editRuleAnchorDate } : {}),
         }),
       });
       if (!res.ok) {
@@ -324,17 +349,125 @@ export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
   const [editPartner, setEditPartner] = useState<'NONE' | 'RMR' | 'LONGEVITY'>('NONE');
   const [isSavingSessionEdit, setIsSavingSessionEdit] = useState<boolean>(false);
 
+  const [reschedulingSessionId, setReschedulingSessionId] = useState<string | null>(null);
+  const [rescheduleDate, setRescheduleDate] = useState<string>('');
+  const [rescheduleTime, setRescheduleTime] = useState<string>('09:00');
+  const [rescheduleDuration, setRescheduleDuration] = useState<number>(60);
+  const [isSavingReschedule, setIsSavingReschedule] = useState<boolean>(false);
+
   const startEditingSession = (session: {
     id: string;
     chargedRatePence: number;
     medicalPartner?: string | null;
   }) => {
+    setReschedulingSessionId(null);
     setEditingSessionId(session.id);
     setEditRatePounds((session.chargedRatePence / 100).toFixed(2));
     setEditPartner(
       session.medicalPartner === 'RMR' || session.medicalPartner === 'LONGEVITY'
         ? session.medicalPartner
         : 'NONE'
+    );
+  };
+
+  const startReschedulingSession = (session: {
+    id: string;
+    startDatetime: string;
+    endDatetime?: string | null;
+  }) => {
+    setEditingSessionId(null);
+    const startMs = new Date(session.startDatetime).getTime();
+    const endMs = session.endDatetime ? new Date(session.endDatetime).getTime() : NaN;
+    const diffMins =
+      Number.isFinite(startMs) && Number.isFinite(endMs)
+        ? Math.round((endMs - startMs) / 60000)
+        : 60;
+    setReschedulingSessionId(session.id);
+    setRescheduleDate(toDateKey(session.startDatetime));
+    setRescheduleTime(formatTimeUK(session.startDatetime, '24h'));
+    setRescheduleDuration(diffMins > 0 ? diffMins : 60);
+  };
+
+  const handleSaveReschedule = async (e: React.FormEvent, sessionId: string) => {
+    e.preventDefault();
+    if (!onReschedulePtSession || !rescheduleDate || !rescheduleTime) return;
+    const start = new Date(`${rescheduleDate}T${rescheduleTime}:00`);
+    if (Number.isNaN(start.getTime())) {
+      alert('Please enter a valid date and start time');
+      return;
+    }
+    const end = new Date(start.getTime() + rescheduleDuration * 60000);
+    setIsSavingReschedule(true);
+    try {
+      await onReschedulePtSession(sessionId, start.toISOString(), end.toISOString());
+      setReschedulingSessionId(null);
+    } finally {
+      setIsSavingReschedule(false);
+    }
+  };
+
+  const renderInlineRescheduleEditor = (sessionId: string) => {
+    if (reschedulingSessionId !== sessionId || !onReschedulePtSession) return null;
+    return (
+      <form
+        onSubmit={(e) => handleSaveReschedule(e, sessionId)}
+        className="mt-2.5 pt-2.5 border-t border-slate-800/80 grid grid-cols-1 sm:grid-cols-3 gap-2 items-end"
+      >
+        <div>
+          <label className="block text-[10px] text-slate-400 mb-1">Date</label>
+          <input
+            type="date"
+            required
+            value={rescheduleDate}
+            onChange={(e) => setRescheduleDate(e.target.value)}
+            className="w-full bg-slate-900 border border-slate-700 rounded-md px-2 py-1 text-xs text-slate-100 focus:outline-none focus:border-blue-500"
+          />
+        </div>
+        <div>
+          <label className="block text-[10px] text-slate-400 mb-1">Start Time (UK)</label>
+          <input
+            type="time"
+            required
+            value={rescheduleTime}
+            onChange={(e) => setRescheduleTime(e.target.value)}
+            className="w-full bg-slate-900 border border-slate-700 rounded-md px-2 py-1 text-xs text-slate-100 focus:outline-none focus:border-blue-500"
+          />
+        </div>
+        <div>
+          <label className="block text-[10px] text-slate-400 mb-1">Duration</label>
+          <select
+            value={rescheduleDuration}
+            onChange={(e) => setRescheduleDuration(Number(e.target.value))}
+            className="w-full bg-slate-900 border border-slate-700 rounded-md px-2 py-1 text-xs text-slate-100 focus:outline-none focus:border-blue-500"
+          >
+            <option value={30}>30 mins</option>
+            <option value={45}>45 mins</option>
+            <option value={60}>60 mins</option>
+            <option value={75}>75 mins</option>
+            <option value={90}>90 mins</option>
+            {![30, 45, 60, 75, 90].includes(rescheduleDuration) && (
+              <option value={rescheduleDuration}>{rescheduleDuration} mins</option>
+            )}
+          </select>
+        </div>
+        <div className="sm:col-span-3 flex items-center justify-end space-x-1.5 pt-1">
+          <button
+            type="button"
+            disabled={isSavingReschedule}
+            onClick={() => setReschedulingSessionId(null)}
+            className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-md text-[10px] font-semibold transition"
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            disabled={isSavingReschedule}
+            className="px-3 py-1 bg-blue-600 hover:bg-blue-500 text-white rounded-md text-[10px] font-semibold transition disabled:opacity-50"
+          >
+            {isSavingReschedule ? 'Saving...' : 'Save Time & Duration'}
+          </button>
+        </div>
+      </form>
     );
   };
 
@@ -909,6 +1042,11 @@ export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
                               at {rule.startTime} ({rule.durationMinutes}m · UK)
                             </span>
                           </span>
+                          {rule.anchorDate && rule.anchorDate > new Date().toISOString().slice(0, 10) && (
+                            <span className="px-2 py-0.5 rounded font-semibold text-[10px] bg-blue-950/70 text-blue-300 border border-blue-800/70">
+                              Starts {formatUKDateFull(rule.anchorDate)}
+                            </span>
+                          )}
                           <span
                             className={`px-2 py-0.5 rounded font-semibold text-[10px] border ${
                               isActive
@@ -995,7 +1133,7 @@ export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
                           </div>
                         </div>
 
-                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
                           <div>
                             <label className="block text-[10px] text-slate-400 mb-1">
                               Start Time (UK)
@@ -1048,7 +1186,25 @@ export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
                               )}
                             </select>
                           </div>
+                          <div>
+                            <label className="block text-[10px] text-slate-400 mb-1">
+                              Next / Start Date
+                            </label>
+                            <input
+                              type="date"
+                              value={editRuleAnchorDate}
+                              disabled={isBusy}
+                              onChange={(e) => handleEditAnchorDateChange(e.target.value)}
+                              className="w-full bg-slate-900 border border-slate-700 rounded-md px-2 py-1 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
+                            />
+                          </div>
                         </div>
+
+                        {editRuleFrequency === 'FORTNIGHTLY' && (
+                          <p className="text-[10px] text-slate-400">
+                            Sets the first session date and fortnightly parity (e.g. Fri 8 Jan → 22 Jan → 5 Feb). Past sessions are preserved.
+                          </p>
+                        )}
 
                         <div className="flex items-center justify-end gap-1.5 pt-1">
                           <button
@@ -1167,15 +1323,27 @@ export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
                         )}
                       </div>
                       <div className="text-[11px] text-slate-400 mt-0.5">
-                        Standard PT Session · Locked at £{(session.chargedRatePence / 100).toFixed(2)}
+                        {(() => {
+                          const sMs = new Date(session.startDatetime).getTime();
+                          const eMs = session.endDatetime
+                            ? new Date(session.endDatetime).getTime()
+                            : NaN;
+                          const mins =
+                            Number.isFinite(sMs) && Number.isFinite(eMs)
+                              ? Math.round((eMs - sMs) / 60000)
+                              : 0;
+                          return mins > 0
+                            ? `Standard PT Session · ${mins} min · Locked at £${(session.chargedRatePence / 100).toFixed(2)}`
+                            : `Standard PT Session · Locked at £${(session.chargedRatePence / 100).toFixed(2)}`;
+                        })()}
                       </div>
                     </div>
 
                     <div className="flex items-center space-x-2 shrink-0 flex-wrap gap-y-1">
                       <span
-                        className={`px-2 py-0.5 rounded font-semibold text-[10px] ${
+                        className={`px-2 py-0.5 rounded-full font-semibold text-[10px] ${
                           session.status === 'SCHEDULED'
-                            ? 'bg-blue-950 text-blue-300 border border-blue-800'
+                            ? 'bg-blue-950/60 text-blue-300/90 border border-blue-800/60'
                             : session.status === 'CANCELLED_CHARGED'
                             ? 'bg-amber-950 text-amber-300 border border-amber-800'
                             : 'bg-slate-800 text-slate-300 border border-slate-700'
@@ -1190,6 +1358,18 @@ export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
 
                       {session.status === 'SCHEDULED' || session.status === 'COMPLETED' ? (
                         <>
+                          {session.status === 'SCHEDULED' && onReschedulePtSession && (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => startReschedulingSession(session)}
+                              className="px-2 py-1 bg-blue-600/20 hover:bg-blue-600/35 text-blue-300 border border-blue-500/40 rounded-md text-[10px] font-semibold transition inline-flex items-center space-x-1 disabled:opacity-50"
+                              title="Change Date, Time or Duration"
+                            >
+                              <Clock className="w-2.5 h-2.5" />
+                              <span>Reschedule</span>
+                            </button>
+                          )}
                           {onUpdatePtDetails && (
                             <button
                               type="button"
@@ -1259,6 +1439,7 @@ export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
                       )}
                     </div>
                   </div>
+                  {renderInlineRescheduleEditor(session.id)}
                   {renderInlineSessionEditor(session.id)}
                 </div>
               );

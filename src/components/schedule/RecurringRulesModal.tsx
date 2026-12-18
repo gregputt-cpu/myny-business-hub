@@ -70,6 +70,7 @@ export const RecurringRulesModal: React.FC<RecurringRulesModalProps> = ({
   const [selectedDays, setSelectedDays] = useState<number[]>([1]);
   const [startTime, setStartTime] = useState<string>('09:00');
   const [durationMinutes, setDurationMinutes] = useState<number>(60);
+  const [anchorDate, setAnchorDate] = useState<string>(new Date().toISOString().slice(0, 10));
 
   // Inline time edit state
   const [editingTimeRuleId, setEditingTimeRuleId] = useState<string | null>(null);
@@ -187,6 +188,7 @@ export const RecurringRulesModal: React.FC<RecurringRulesModalProps> = ({
           daysOfWeek: selectedDays,
           startTime,
           durationMinutes,
+          anchorDate,
         }),
       });
 
@@ -440,8 +442,8 @@ export const RecurringRulesModal: React.FC<RecurringRulesModalProps> = ({
                 </div>
               </div>
 
-              {/* Start Time & Duration */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              {/* Start Time, Duration & First Session Date */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
                 <div className="space-y-1.5">
                   <label className="text-xs font-semibold text-slate-300 flex items-center space-x-1.5">
                     <Clock className="w-3.5 h-3.5 text-slate-400" />
@@ -471,6 +473,19 @@ export const RecurringRulesModal: React.FC<RecurringRulesModalProps> = ({
                     <option value={60}>60 Minutes (Standard)</option>
                     <option value={90}>90 Minutes</option>
                   </select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-semibold text-slate-300">
+                    First Session Date
+                  </label>
+                  <input
+                    type="date"
+                    value={anchorDate}
+                    onChange={(e) => setAnchorDate(e.target.value)}
+                    required
+                    className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
+                  />
                 </div>
               </div>
 

@@ -2032,13 +2032,35 @@ export async function updateRecurringPtRule(
     daysOfWeek?: number[];
     frequency?: 'WEEKLY' | 'FORTNIGHTLY' | 'CUSTOM_MULTI_DAY';
     durationMinutes?: number;
+    anchorDate?: string;
   },
   database = db
 ) {
+  const sanitizedUpdates: {
+    active?: boolean;
+    startTime?: string;
+    daysOfWeek?: number[];
+    frequency?: 'WEEKLY' | 'FORTNIGHTLY' | 'CUSTOM_MULTI_DAY';
+    durationMinutes?: number;
+    anchorDate?: string;
+  } = {
+    ...(updates.active !== undefined ? { active: updates.active } : {}),
+    ...(updates.startTime !== undefined ? { startTime: updates.startTime } : {}),
+    ...(updates.daysOfWeek !== undefined ? { daysOfWeek: updates.daysOfWeek } : {}),
+    ...(updates.frequency !== undefined ? { frequency: updates.frequency } : {}),
+    ...(updates.durationMinutes !== undefined ? { durationMinutes: updates.durationMinutes } : {}),
+  };
+  if (updates.anchorDate !== undefined) {
+    const trimmedAnchor = String(updates.anchorDate || '').trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmedAnchor)) {
+      sanitizedUpdates.anchorDate = trimmedAnchor;
+    }
+  }
+
   const [updated] = await database
     .update(schema.recurringPtRules)
     .set({
-      ...updates,
+      ...sanitizedUpdates,
       updatedAt: new Date().toISOString(),
     })
     .where(eq(schema.recurringPtRules.id, ruleId))

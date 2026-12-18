@@ -2112,6 +2112,13 @@ function previousDayYmd(ymd: string): string {
   return dt.toISOString().slice(0, 10);
 }
 
+function nextDayYmd(ymd: string): string {
+  const [y, m, d] = ymd.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, (m || 1) - 1, d || 1));
+  dt.setUTCDate(dt.getUTCDate() + 1);
+  return dt.toISOString().slice(0, 10);
+}
+
 function findNextMatchingAnchorYmd(daysOfWeek: number[], fromYmd: string): string {
   const validDays = new Set(
     (Array.isArray(daysOfWeek) ? daysOfWeek : [])
@@ -2192,7 +2199,8 @@ export async function pushRecurringRuleUpdatedToGoogleCalendar(
   localRuleId: string,
   deleted = false,
   database: typeof db = db,
-  fetchFn: typeof fetch = fetch
+  fetchFn: typeof fetch = fetch,
+  options?: { previousAnchorDate?: string | null }
 ): Promise<void> {
   if (!(await isDirectGoogleCalendarConnected(database))) return;
 
@@ -2233,12 +2241,24 @@ export async function pushRecurringRuleUpdatedToGoogleCalendar(
   const calendarId = config.calendarId || 'primary';
   const todayYmd = formatInTimeZone(new Date(), 'Europe/London', 'yyyy-MM-dd');
 
-  // When editing a rule whose series started before today, split Google Calendar forward-only
-  // ("this and following events"): cap the old master series at yesterday (without moving its
-  // start time) and create a fresh recurring series starting from today onward.
-  if (rule.anchorDate && rule.anchorDate < todayYmd) {
+  // When editing a rule whose series started before today (or re-anchoring to a future start date),
+  // split Google Calendar forward-only ("this and following events"): cap the old master series
+  // and create a fresh recurring series starting from the target anchor date onward.
+  const effectivePreviousAnchor = options?.previousAnchorDate || rule.anchorDate;
+  const hasExplicitFutureAnchor = Boolean(
+    rule.anchorDate &&
+      /^\d{4}-\d{2}-\d{2}$/.test(rule.anchorDate) &&
+      rule.anchorDate > todayYmd
+  );
+  const shouldSplitForward = Boolean(
+    (effectivePreviousAnchor && effectivePreviousAnchor < todayYmd) ||
+      (hasExplicitFutureAnchor && effectivePreviousAnchor && effectivePreviousAnchor <= todayYmd)
+  );
+
+  if (shouldSplitForward) {
     const oldGoogleRecurringId = rule.googleRecurringEventId;
-    const untilCompactUtc = `${previousDayYmd(todayYmd).replace(/-/g, '')}T235959Z`;
+    const capYmd = hasExplicitFutureAnchor ? todayYmd : previousDayYmd(todayYmd);
+    const untilCompactUtc = `${capYmd.replace(/-/g, '')}T235959Z`;
 
     const getRes = await fetchFn(
       `${GOOGLE_CALENDAR_API_BASE}/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(oldGoogleRecurringId)}`,
@@ -2287,7 +2307,7 @@ export async function pushRecurringRuleUpdatedToGoogleCalendar(
 
     const newAnchorYmd = findNextMatchingAnchorYmd(
       Array.isArray(rule.daysOfWeek) ? rule.daysOfWeek : [1],
-      todayYmd
+      hasExplicitFutureAnchor ? rule.anchorDate : todayYmd
     );
     const nowIso = new Date().toISOString();
     await database
@@ -2303,7 +2323,8 @@ export async function pushRecurringRuleUpdatedToGoogleCalendar(
 
     // Drop unpaid future SCHEDULED sessions still tied to the old series prefix so the next sync
     // creates clean occurrences under the new series without false cancellations or duplicates.
-    const cutoffIso = fromZonedTime(`${todayYmd}T00:00:00`, 'Europe/London').toISOString();
+    const cutoffYmd = hasExplicitFutureAnchor ? nextDayYmd(todayYmd) : todayYmd;
+    const cutoffIso = fromZonedTime(`${cutoffYmd}T00:00:00`, 'Europe/London').toISOString();
     const clientSessions = await database
       .select()
       .from(schema.ptSessions)

@@ -1708,4 +1708,126 @@ describe('Direct Google Calendar API v3 Integration', () => {
     expect(reviews).toHaveLength(1);
     expect(JSON.parse(reviews[0].protectedReasonsJson)).toContain('completed_past_session');
   });
+
+  it('caps old Google Calendar series at today and starts new fortnightly series on chosen future anchorDate', async () => {
+    await setSyncStateValue(GCAL_KEYS.ACCESS_TOKEN, 'valid-tok', testDb as any);
+    await setSyncStateValue(
+      GCAL_KEYS.TOKEN_EXPIRES_AT,
+      String(Date.now() + 3600_000),
+      testDb as any
+    );
+
+    const clientId = 'client_linda_fortnight';
+    await testDb.insert(schema.clients).values({
+      id: clientId,
+      fullName: 'Linda Fortnight Test',
+      serviceType: 'PT_ONLY',
+      ptRatePence: 6000,
+    });
+
+    const todayYmd = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Europe/London',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+
+    // Pick a Friday strictly in the future (2099-01-09 is a Friday; verified dynamically)
+    const targetDt = new Date(Date.UTC(2099, 0, 9, 12, 0, 0));
+    while (targetDt.getUTCDay() !== 5) {
+      targetDt.setUTCDate(targetDt.getUTCDate() + 1);
+    }
+    const futureFridayYmd = targetDt.toISOString().slice(0, 10);
+
+    await testDb.insert(schema.recurringPtRules).values({
+      id: 'rule_linda_1',
+      clientId,
+      frequency: 'FORTNIGHTLY',
+      daysOfWeek: [5],
+      startTime: '09:00',
+      durationMinutes: 60,
+      anchorDate: futureFridayYmd,
+      googleRecurringEventId: 'linda_old_master',
+      active: true,
+    });
+
+    await testDb.insert(schema.ptSessions).values([
+      {
+        id: 'sess_today_keep',
+        clientId,
+        startDatetime: `${todayYmd}T09:00:00.000Z`,
+        endDatetime: `${todayYmd}T10:00:00.000Z`,
+        status: 'SCHEDULED',
+        chargedRatePence: 6000,
+        googleEventId: `linda_old_master_${todayYmd.replace(/-/g, '')}T090000Z`,
+      },
+      {
+        id: 'sess_future_old_drop',
+        clientId,
+        startDatetime: '2098-12-26T09:00:00.000Z',
+        endDatetime: '2098-12-26T10:00:00.000Z',
+        status: 'SCHEDULED',
+        chargedRatePence: 6000,
+        googleEventId: 'linda_old_master_20981226T090000Z',
+      },
+    ]);
+
+    const requests: Array<{ method: string; url: string; body: any }> = [];
+    const mockFetch = (async (url: string | URL, init?: RequestInit) => {
+      const urlStr = String(url);
+      const method = init?.method || 'GET';
+      const body = init?.body ? JSON.parse(String(init.body)) : null;
+      requests.push({ method, url: urlStr, body });
+
+      if (method === 'GET' && urlStr.includes('/events/linda_old_master')) {
+        return makeJsonResponse({
+          id: 'linda_old_master',
+          recurrence: ['RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=FR'],
+        });
+      }
+      if (method === 'PATCH' && urlStr.includes('/events/linda_old_master')) {
+        return makeJsonResponse({ id: 'linda_old_master' });
+      }
+      if (method === 'POST' && urlStr.endsWith('/events')) {
+        return makeJsonResponse({ id: 'linda_new_master' });
+      }
+      return makeJsonResponse({});
+    }) as typeof fetch;
+
+    await pushRecurringRuleUpdatedToGoogleCalendar(
+      'rule_linda_1',
+      false,
+      testDb as any,
+      mockFetch,
+      { previousAnchorDate: '2026-08-28' }
+    );
+
+    const patchOld = requests.find(
+      (r) => r.method === 'PATCH' && r.url.includes('/events/linda_old_master')
+    );
+    expect(patchOld?.body?.recurrence?.[0]).toBe(
+      `RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=FR;UNTIL=${todayYmd.replace(/-/g, '')}T235959Z`
+    );
+
+    const postNew = requests.find(
+      (r) => r.method === 'POST' && r.url.endsWith('/events')
+    );
+    expect(postNew?.body?.recurrence?.[0]).toBe('RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=FR');
+    expect(String(postNew?.body?.start?.dateTime || '').startsWith(futureFridayYmd)).toBe(true);
+
+    const [updatedRule] = await testDb
+      .select()
+      .from(schema.recurringPtRules)
+      .where(eq(schema.recurringPtRules.id, 'rule_linda_1'));
+    expect(updatedRule.anchorDate).toBe(futureFridayYmd);
+    expect(updatedRule.googleRecurringEventId).toBe('linda_new_master');
+
+    const remainingSessions = await testDb
+      .select()
+      .from(schema.ptSessions)
+      .where(eq(schema.ptSessions.clientId, clientId));
+    const remainingIds = new Set(remainingSessions.map((s) => s.id));
+    expect(remainingIds.has('sess_today_keep')).toBe(true);
+    expect(remainingIds.has('sess_future_old_drop')).toBe(false);
+  });
 });

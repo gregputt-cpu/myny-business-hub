@@ -197,6 +197,28 @@ describe('Schedule, Recurring Engine & Fast Class Register', () => {
       expect(slots[0].dateString).toBe('2026-11-18');
       expect(slots[1].dateString).toBe('2026-12-02');
     });
+
+    it('skips dates prior to a future fortnightly anchorDate and starts on the new anchor', () => {
+      const rules = [
+        {
+          id: 'rule-fortnightly-fri-jan',
+          clientId: 'client-linda',
+          frequency: 'FORTNIGHTLY' as const,
+          daysOfWeek: [5], // Friday
+          startTime: '09:00',
+          durationMinutes: 60,
+          anchorDate: '2027-01-08', // Friday 8 Jan 2027
+          active: true,
+        },
+      ];
+
+      const slots = generateSessionsForDateRange(rules, '2026-12-20', '2027-02-06');
+      expect(slots.map((s) => s.dateString)).toEqual([
+        '2027-01-08',
+        '2027-01-22',
+        '2027-02-05',
+      ]);
+    });
   });
 
   describe('Database Schedule & Class Register Workflows', () => {

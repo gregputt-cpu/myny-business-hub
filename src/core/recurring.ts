@@ -48,6 +48,10 @@ export function generateSessionsForDateRange(
     for (const rule of rules) {
       if (!rule.active) continue;
 
+      if (rule.anchorDate && /^\d{4}-\d{2}-\d{2}$/.test(rule.anchorDate) && dateStr < rule.anchorDate) {
+        continue;
+      }
+
       // Check if day matches
       if (!rule.daysOfWeek.includes(schemaDay)) {
         continue;

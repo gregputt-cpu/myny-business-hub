@@ -85,9 +85,17 @@ export async function handleScheduleRoutes(
   if (recurringMatch && method === 'PATCH') {
     const ruleId = recurringMatch[1];
     const body = await parseJsonBody(req);
+    const [previousRule] = await db
+      .select({ anchorDate: schema.recurringPtRules.anchorDate })
+      .from(schema.recurringPtRules)
+      .where(eq(schema.recurringPtRules.id, ruleId))
+      .limit(1);
+    const previousAnchorDate = previousRule?.anchorDate || null;
     const updated = await updateRecurringPtRule(ruleId, body);
     if (updated) {
-      await pushRecurringRuleUpdatedToGoogleCalendar(ruleId, false).catch(() => {});
+      await pushRecurringRuleUpdatedToGoogleCalendar(ruleId, false, db, fetch, {
+        previousAnchorDate,
+      }).catch(() => {});
       if (await isDirectGoogleCalendarConnected().catch(() => false)) {
         await syncGoogleCalendarDirect({ force: true }).catch(() => {});
       } else if (updated.active) {
@@ -96,6 +104,7 @@ export async function handleScheduleRoutes(
         await syncRecurringSessionsForWindow(start, end).catch(() => {});
       }
       await syncRecurringRuleUpdatedToManus(ruleId, false).catch(() => {});
+      enqueueBackgroundCloudflarePush();
     }
     return sendJson(res, 200, updated);
   }
@@ -159,6 +168,7 @@ export async function handleScheduleRoutes(
       if (updated) {
         await pushPtSessionUpdatedToGoogleCalendar(sessionId, existingSession?.status).catch(() => {});
         await syncPtSessionUpdatedToManus(sessionId, existingSession?.status).catch(() => {});
+        enqueueBackgroundCloudflarePush();
       }
       return sendJson(res, 200, updated);
     }
