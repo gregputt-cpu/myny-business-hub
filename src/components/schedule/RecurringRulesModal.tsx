@@ -466,8 +466,10 @@ export const RecurringRulesModal: React.FC<RecurringRulesModalProps> = ({
                     onChange={(e) => setDurationMinutes(Number(e.target.value))}
                     className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
                   >
+                    <option value={30}>30 Minutes</option>
                     <option value={45}>45 Minutes</option>
                     <option value={60}>60 Minutes (Standard)</option>
+                    <option value={90}>90 Minutes</option>
                   </select>
                 </div>
               </div>

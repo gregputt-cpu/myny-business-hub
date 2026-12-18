@@ -1040,7 +1040,8 @@ export const ClientSessionsTab: React.FC<ClientSessionsTabProps> = ({
                               <option value={30}>30 mins</option>
                               <option value={45}>45 mins</option>
                               <option value={60}>60 mins</option>
-                              {![30, 45, 60].includes(editRuleDuration) && (
+                              <option value={90}>90 mins</option>
+                              {![30, 45, 60, 90].includes(editRuleDuration) && (
                                 <option value={editRuleDuration}>
                                   {editRuleDuration} mins
                                 </option>

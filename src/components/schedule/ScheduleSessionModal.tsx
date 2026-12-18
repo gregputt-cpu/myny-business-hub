@@ -220,8 +220,9 @@ export const ScheduleSessionModal: React.FC<ScheduleSessionModalProps> = ({
               <Clock className="w-3.5 h-3.5 text-slate-500" />
               <span>Session Duration</span>
             </label>
-            <div className="grid grid-cols-3 gap-2">
+            <div className="grid grid-cols-4 gap-2">
               {[
+                { label: '30 mins', mins: 30 },
                 { label: '45 mins', mins: 45 },
                 { label: '60 mins', mins: 60 },
                 { label: '90 mins', mins: 90 },
