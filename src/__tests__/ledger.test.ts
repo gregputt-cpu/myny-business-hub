@@ -229,5 +229,69 @@ describe('Deterministic Ledger Engine', () => {
       expect(result.runningBalancePence).toBe(6000);
       expect(result.derivedMetricText).toBe('2 PT sessions remaining');
     });
+
+    it('excludes pre-baseline weeklyBundles when classMigrationLiveFrom is set while debiting post-baseline bundles', () => {
+      const clientWithClassCutoff: ClientData = {
+        id: 'client-class-cutoff',
+        fullName: 'Lisa Baseline Test',
+        serviceType: 'CLASSES_ONLY',
+        ptRatePence: 0,
+        openingBalancePence: 0,
+        classMigrationLiveFrom: '2026-12-18',
+      };
+
+      const preBaselineOnly = calculateClientLedger(
+        clientWithClassCutoff,
+        [
+          {
+            amountPence: 2000,
+            paidAt: '2026-12-16T05:12:00.000Z',
+            allocationCategory: 'WEEKLY_CLASS_BUNDLE',
+          },
+        ],
+        [],
+        [],
+        [
+          {
+            bundlePricePence: 2000,
+            isoWeekKey: '2026-W45',
+            createdAt: '2026-12-16T05:12:00.000Z',
+          },
+        ]
+      );
+
+      expect(preBaselineOnly.totalCreditsPence).toBe(0);
+      expect(preBaselineOnly.totalDebitsPence).toBe(0);
+      expect(preBaselineOnly.runningBalancePence).toBe(0);
+
+      const withPostBaselineBundle = calculateClientLedger(
+        clientWithClassCutoff,
+        [
+          {
+            amountPence: 2000,
+            paidAt: '2026-12-16T05:12:00.000Z',
+            allocationCategory: 'WEEKLY_CLASS_BUNDLE',
+          },
+        ],
+        [],
+        [],
+        [
+          {
+            bundlePricePence: 2000,
+            isoWeekKey: '2026-W45',
+            createdAt: '2026-12-16T05:12:00.000Z',
+          },
+          {
+            bundlePricePence: 2000,
+            isoWeekKey: '2026-W52',
+            createdAt: '2026-12-21T07:30:00.000Z',
+          },
+        ]
+      );
+
+      expect(withPostBaselineBundle.totalCreditsPence).toBe(0);
+      expect(withPostBaselineBundle.totalDebitsPence).toBe(2000);
+      expect(withPostBaselineBundle.runningBalancePence).toBe(-2000);
+    });
   });
 });

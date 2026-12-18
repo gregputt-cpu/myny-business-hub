@@ -1016,12 +1016,18 @@ export async function getClientProfile360(clientId: string, database = db): Prom
     }
   }
 
-  // Add weekly bundle debits
+  // Add weekly bundle debits (pre-classLiveFrom retained in history as Pre-Baseline)
   for (const b of weeklyBundles) {
+    const bundleDateKey =
+      (b.isoWeekKey ? isoWeekKeyToMondayYmd(b.isoWeekKey) : null) ||
+      (b.createdAt ? toDateKey(b.createdAt) : null);
+    const isPreClassLive = Boolean(
+      classLiveFrom && bundleDateKey && bundleDateKey < classLiveFrom
+    );
     transactions.push({
       date: b.createdAt,
       sortPriority: 1,
-      affectsLiveBalance: true,
+      affectsLiveBalance: !isPreClassLive,
       item: {
         id: b.id,
         type: 'WEEKLY_BUNDLE',
@@ -1030,7 +1036,8 @@ export async function getClientProfile360(clientId: string, database = db): Prom
         creditPence: 0,
         debitPence: b.bundlePricePence,
         runningBalancePence: 0,
-        isHistoricalPreBaseline: false,
+        isHistoricalPreBaseline: isPreClassLive,
+        categoryBadge: isPreClassLive ? 'Pre-Baseline' : null,
         linkedPaymentId: b.paymentId ?? null,
         weeklyBundleId: b.id,
         isoWeekKey: b.isoWeekKey,

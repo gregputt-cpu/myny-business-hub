@@ -12,7 +12,7 @@
  * 5. Safe guards for zero rate and CLASSES_ONLY clients
  */
 
-import { toDateKey } from './dates.js';
+import { isoWeekKeyToMondayYmd, toDateKey } from './dates.js';
 
 export interface ClientLedgerSummary {
   clientId: string;
@@ -62,6 +62,8 @@ export interface ClassAttendanceRecord {
 
 export interface WeeklyBundleRecord {
   bundlePricePence: number;
+  isoWeekKey?: string | null;
+  createdAt?: string | null;
 }
 
 /**
@@ -136,8 +138,16 @@ export function calculateClientLedger(
     .filter((a) => a.attended && a.paymentMode !== 'WEEKLY_BUNDLE')
     .reduce((sum, a) => sum + a.chargedPence, 0);
 
-  // Weekly bundles charge the bundle fee once per calendar week
-  const bundleDebits = weeklyBundles.reduce((sum, b) => sum + b.bundlePricePence, 0);
+  // Weekly bundles charge the bundle fee once per calendar week (filtered by classLiveFrom when set)
+  const activeWeeklyBundles = classLiveFrom
+    ? weeklyBundles.filter((b) => {
+        const monYmd = b.isoWeekKey ? isoWeekKeyToMondayYmd(b.isoWeekKey) : null;
+        const fallbackYmd = b.createdAt ? toDateKey(b.createdAt) : null;
+        const bundleDateKey = monYmd || fallbackYmd;
+        return bundleDateKey ? bundleDateKey >= classLiveFrom : true;
+      })
+    : weeklyBundles;
+  const bundleDebits = activeWeeklyBundles.reduce((sum, b) => sum + b.bundlePricePence, 0);
 
   const totalDebitsPence = ptDebits + classDebits + bundleDebits;
 
