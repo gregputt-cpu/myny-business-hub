@@ -2109,3 +2109,48 @@ export async function resetJaneLewisMislinkedProfile(
     parqDeletedCount,
   };
 }
+
+/**
+ * One-time startup migration ticking Rachel Tomlins as attended on her paid
+ * Tue 27 Oct 2026 MetaFit class (clearing the £8.00 phantom credit).
+ */
+export async function tickRachelTomlinsOct27MetaFit(
+  database = db
+): Promise<{ alreadyRan: boolean; updated?: boolean }> {
+  const migrationKey = 'migration_tick_rachel_tomlins_2026_10_27_v1';
+  const already = await getSyncStateValue(migrationKey, database).catch(() => null);
+  if (already) {
+    return { alreadyRan: true };
+  }
+
+  const attendanceId = 'cb719826-cd70-40f9-9680-7abb097ce753';
+  const clientId = 'd4f9bfb6-3446-46d1-8b16-42fd3bda7d1b';
+  const [row] = await database
+    .select()
+    .from(schema.classAttendance)
+    .where(
+      and(
+        eq(schema.classAttendance.id, attendanceId),
+        eq(schema.classAttendance.clientId, clientId)
+      )
+    )
+    .limit(1);
+
+  const nowIso = new Date().toISOString();
+  let updated = false;
+  if (row && !row.attended) {
+    await database
+      .update(schema.classAttendance)
+      .set({
+        attended: true,
+        updatedAt: nowIso,
+      })
+      .where(eq(schema.classAttendance.id, attendanceId));
+    updated = true;
+  }
+
+  await setSyncStateValue(migrationKey, nowIso, database);
+  await pushCloudflareClassSnapshot(database, { force: true }).catch(() => null);
+
+  return { alreadyRan: false, updated };
+}

@@ -14,7 +14,10 @@ import {
 import { autoArchivePreCutoffMonzoTransactions } from '../db/financeQueries.js';
 import { cleanupDuplicateUnmatchedMonzoSheetRows } from './sync/monzoSheetDirect.js';
 import { repairJoMeridithBackdatedSeries } from './sync/googleCalendarDirect.js';
-import { resetJaneLewisMislinkedProfile } from './sync/cloudflareWebsiteSync.js';
+import {
+  resetJaneLewisMislinkedProfile,
+  tickRachelTomlinsOct27MetaFit,
+} from './sync/cloudflareWebsiteSync.js';
 import { ensureBackgroundSyncStarted } from './sync/liveSyncScheduler.js';
 import { writeRollingDailyBackup } from './backupManager.js';
 import { checkpointAndCloseDatabase } from '../db/index.js';
@@ -206,6 +209,15 @@ server.listen(port, '0.0.0.0', async () => {
   if (janeReset && !janeReset.alreadyRan && janeReset.restored) {
     console.log(
       `[Migration] Jane Lewis profile reset complete (${janeReset.parqDeletedCount || 0} PAR-Q submission(s) removed)`
+    );
+  }
+  const rachelOct27 = await tickRachelTomlinsOct27MetaFit().catch((err) => {
+    console.error('[Migration] Rachel Tomlins 27 Oct MetaFit tick failed:', err);
+    return null;
+  });
+  if (rachelOct27 && !rachelOct27.alreadyRan) {
+    console.log(
+      `[Migration] Rachel Tomlins 27 Oct MetaFit attendance tick complete (updated=${Boolean(rachelOct27.updated)})`
     );
   }
   ensureBackgroundSyncStarted();
