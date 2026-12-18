@@ -15,6 +15,7 @@ import { autoArchivePreCutoffMonzoTransactions } from '../db/financeQueries.js';
 import { cleanupDuplicateUnmatchedMonzoSheetRows } from './sync/monzoSheetDirect.js';
 import { repairJoMeridithBackdatedSeries } from './sync/googleCalendarDirect.js';
 import {
+  renameRachelTomlinsToTomkins,
   resetJaneLewisMislinkedProfile,
   tickRachelTomlinsOct27MetaFit,
 } from './sync/cloudflareWebsiteSync.js';
@@ -218,6 +219,15 @@ server.listen(port, '0.0.0.0', async () => {
   if (rachelOct27 && !rachelOct27.alreadyRan) {
     console.log(
       `[Migration] Rachel Tomlins 27 Oct MetaFit attendance tick complete (updated=${Boolean(rachelOct27.updated)})`
+    );
+  }
+  const rachelRename = await renameRachelTomlinsToTomkins().catch((err) => {
+    console.error('[Migration] Rachel Tomkins rename failed:', err);
+    return null;
+  });
+  if (rachelRename && !rachelRename.alreadyRan) {
+    console.log(
+      `[Migration] Rachel Tomkins rename complete (updated=${Boolean(rachelRename.updated)})`
     );
   }
   ensureBackgroundSyncStarted();

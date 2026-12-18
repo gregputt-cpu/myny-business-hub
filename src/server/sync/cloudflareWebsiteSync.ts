@@ -2154,3 +2154,63 @@ export async function tickRachelTomlinsOct27MetaFit(
 
   return { alreadyRan: false, updated };
 }
+
+/**
+ * One-time startup migration correcting Rachel Tomlins -> Rachel Tomkins
+ * across MYNY Hub and syncing the corrected name to Cloudflare D1.
+ */
+export async function renameRachelTomlinsToTomkins(
+  database = db
+): Promise<{ alreadyRan: boolean; updated?: boolean }> {
+  const migrationKey = 'migration_rename_rachel_tomkins_2026_12_18_v1';
+  const already = await getSyncStateValue(migrationKey, database).catch(() => null);
+  if (already) {
+    return { alreadyRan: true };
+  }
+
+  const clientId = 'd4f9bfb6-3446-46d1-8b16-42fd3bda7d1b';
+  const [client] = await database
+    .select()
+    .from(schema.clients)
+    .where(eq(schema.clients.id, clientId))
+    .limit(1);
+
+  const nowIso = new Date().toISOString();
+  let updated = false;
+
+  if (client && client.fullName !== 'Rachel Tomkins') {
+    await database
+      .update(schema.clients)
+      .set({
+        fullName: 'Rachel Tomkins',
+        updatedAt: nowIso,
+      })
+      .where(eq(schema.clients.id, clientId));
+    updated = true;
+  }
+
+  await database
+    .update(schema.parqSubmissions)
+    .set({ clientName: 'Rachel Tomkins' })
+    .where(
+      and(
+        eq(schema.parqSubmissions.clientId, clientId),
+        eq(schema.parqSubmissions.clientName, 'Rachel Tomlins')
+      )
+    );
+
+  await database
+    .update(schema.invoices)
+    .set({ clientName: 'Rachel Tomkins', updatedAt: nowIso })
+    .where(
+      and(
+        eq(schema.invoices.clientId, clientId),
+        eq(schema.invoices.clientName, 'Rachel Tomlins')
+      )
+    );
+
+  await setSyncStateValue(migrationKey, nowIso, database);
+  await pushCloudflareClassSnapshot(database, { force: true }).catch(() => null);
+
+  return { alreadyRan: false, updated };
+}
