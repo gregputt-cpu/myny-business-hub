@@ -871,6 +871,10 @@ export async function syncRecurringSessionsForWindow(
         .from(schema.clients)
         .where(eq(schema.clients.id, slot.clientId));
 
+      if (client && (client.status === 'Archived' || client.status === 'Inactive')) {
+        continue;
+      }
+
       await database.insert(schema.ptSessions).values({
         clientId: slot.clientId,
         recurringRuleId: slot.ruleId,

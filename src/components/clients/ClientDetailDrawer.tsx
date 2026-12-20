@@ -23,6 +23,8 @@ import {
   Pencil,
   Trash2,
   Target,
+  UserX,
+  RotateCcw,
 } from 'lucide-react';
 import type { ActionItem } from '../../db/manusExtendedQueries';
 import { type ClientProfile360, type LedgerTransaction } from '../../db/queries';
@@ -58,6 +60,11 @@ import {
 } from './drawer/ClientGoalsFeedbackTab';
 
 const apiFetch = typeof window !== 'undefined' ? window.fetch : fetch;
+
+const isInactiveClient = (status?: string | null) =>
+  status === 'Archived' || status === 'Inactive';
+const formatStatusLabel = (status?: string | null) =>
+  isInactiveClient(status) ? 'Inactive' : status || 'Active';
 
 /**
  * Full UK date formatter (DD MMM YYYY, e.g. 21 Aug 2026, 15 Oct 2025)
@@ -147,6 +154,8 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
   const [editServiceType, setEditServiceType] = useState<'PT_ONLY' | 'CLASSES_ONLY' | 'BOTH'>('PT_ONLY');
   const [editIsWeybridge, setEditIsWeybridge] = useState<boolean>(false);
   const [editIsStaySteady, setEditIsStaySteady] = useState<boolean>(false);
+  const [editStatus, setEditStatus] = useState<'Active' | 'Paused' | 'Archived'>('Active');
+  const [isTogglingStatus, setIsTogglingStatus] = useState<boolean>(false);
   const [isSavingDetails, setIsSavingDetails] = useState<boolean>(false);
 
   // Write-Off State
@@ -926,6 +935,13 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
         setEditServiceType((data.client.serviceType as any) || 'PT_ONLY');
         setEditIsWeybridge(Boolean(data.client.isWeybridgeClassAttendee));
         setEditIsStaySteady(Boolean(data.client.isStaySteadyAttendee));
+        setEditStatus(
+          isInactiveClient(data.client.status)
+            ? 'Archived'
+            : data.client.status === 'Paused'
+            ? 'Paused'
+            : 'Active'
+        );
         setEditPtRate(data.client.ptRatePence ? data.client.ptRatePence / 100 : 30);
         setEditRmrFee(data.client.rmrFeePerSessionPence ? data.client.rmrFeePerSessionPence / 100 : 10);
         setEditJellyPxId(data.client.jellyPxDiaryId || '');
@@ -950,6 +966,7 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
           phone: editPhone.trim() || null,
           email: editEmail.trim() || null,
           address: editAddress.trim(),
+          status: editStatus,
           serviceType: editServiceType,
           isWeybridgeClassAttendee: editIsWeybridge,
           isStaySteadyAttendee: editIsStaySteady,
@@ -967,6 +984,33 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
       alert(`Error updating details: ${err.message}`);
     } finally {
       setIsSavingDetails(false);
+    }
+  };
+
+  const handleToggleClientInactive = async () => {
+    if (!clientId || !client) return;
+    const currentlyInactive = isInactiveClient(client.status);
+    if (!currentlyInactive) {
+      const confirmed = window.confirm(
+        `Mark ${client.fullName} as Inactive?\n\nAll their records, payments, sessions, and notes will be kept safely, but they will be hidden from your main client list and Website Admin.`
+      );
+      if (!confirmed) return;
+    }
+    const nextStatus = currentlyInactive ? 'Active' : 'Archived';
+    setIsTogglingStatus(true);
+    try {
+      const res = await apiFetch(`/api/clients/${clientId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      if (!res.ok) throw new Error('Failed to update client status');
+      await fetchProfile();
+      onRefreshList();
+    } catch (err: any) {
+      alert(`Error updating client status: ${err.message}`);
+    } finally {
+      setIsTogglingStatus(false);
     }
   };
 
@@ -1455,11 +1499,13 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
                 </span>
               )}
               <span className={`px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider rounded-md border ${
-                client?.status === 'Active'
-                  ? 'bg-emerald-950 text-emerald-400 border-emerald-800'
-                  : 'bg-slate-800 text-slate-400 border-slate-700'
+                client?.status === 'Paused'
+                  ? 'bg-amber-950/80 text-amber-300 border-amber-800'
+                  : isInactiveClient(client?.status)
+                  ? 'bg-slate-800 text-slate-400 border-slate-700'
+                  : 'bg-emerald-950 text-emerald-400 border-emerald-800'
               }`}>
-                {client?.status || 'Active'}
+                {formatStatusLabel(client?.status)}
               </span>
 
               {/* Service Type Badge */}
@@ -1547,6 +1593,31 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
                 <Edit3 className="w-3 h-3" />
                 <span>{isEditingDetails ? 'Close Editor' : 'Edit Rate & Profile'}</span>
               </button>
+
+              {client && (
+                <button
+                  type="button"
+                  disabled={isTogglingStatus}
+                  onClick={handleToggleClientInactive}
+                  className={
+                    isInactiveClient(client.status)
+                      ? 'px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-lg text-[11px] font-semibold flex items-center space-x-1 transition'
+                      : 'px-2.5 py-1 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-300 hover:text-amber-300 border border-slate-700 rounded-lg text-[11px] font-semibold flex items-center space-x-1 transition'
+                  }
+                >
+                  {isInactiveClient(client.status) ? (
+                    <>
+                      <RotateCcw className="w-3 h-3" />
+                      <span>{isTogglingStatus ? 'Updating…' : 'Reactivate'}</span>
+                    </>
+                  ) : (
+                    <>
+                      <UserX className="w-3 h-3" />
+                      <span>{isTogglingStatus ? 'Updating…' : 'Make Inactive'}</span>
+                    </>
+                  )}
+                </button>
+              )}
             </div>
           </div>
 
@@ -1566,6 +1637,27 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
             </button>
           </div>
         </div>
+
+        {/* Inactive Client Banner */}
+        {client && isInactiveClient(client.status) && (
+          <div className="px-5 py-2.5 bg-slate-950/90 border-b border-slate-800 flex items-center justify-between gap-3 text-xs">
+            <div className="flex items-center space-x-2 text-slate-300 min-w-0">
+              <UserX className="w-4 h-4 text-amber-400 shrink-0" />
+              <span>
+                <strong className="text-slate-100">Inactive client</strong> — hidden from your main list &amp; class registers. All history, payments, and notes are preserved.
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={isTogglingStatus}
+              onClick={handleToggleClientInactive}
+              className="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-lg font-semibold flex items-center space-x-1 shrink-0 transition"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Reactivate</span>
+            </button>
+          </div>
+        )}
 
         {/* Inline Edit Details Form */}
         {isEditingDetails && (
@@ -1716,6 +1808,19 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
                   </div>
                 </div>
               )}
+
+              <div className="space-y-1">
+                <label className="text-slate-400 font-semibold block">Client Status</label>
+                <select
+                  value={editStatus}
+                  onChange={(e) => setEditStatus(e.target.value as 'Active' | 'Paused' | 'Archived')}
+                  className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-1.5 text-slate-100 focus:outline-none focus:border-emerald-500"
+                >
+                  <option value="Active">Active</option>
+                  <option value="Paused">Paused</option>
+                  <option value="Archived">Inactive (hidden from main list)</option>
+                </select>
+              </div>
 
               <div className="space-y-1">
                 <label className="text-slate-400 font-semibold block">Medical Referral Partner</label>

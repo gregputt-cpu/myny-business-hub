@@ -374,7 +374,13 @@ export async function getStaySteadyRoster() {
   const rows = await db
     .select()
     .from(schema.clients)
-    .where(eq(schema.clients.isStaySteadyAttendee, true));
+    .where(
+      and(
+        eq(schema.clients.isStaySteadyAttendee, true),
+        ne(schema.clients.status, 'Archived'),
+        ne(schema.clients.status, 'Inactive')
+      )
+    );
   return rows.sort((a, b) =>
     a.fullName.localeCompare(b.fullName, 'en-GB', { sensitivity: 'base' })
   );

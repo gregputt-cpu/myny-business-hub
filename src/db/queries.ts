@@ -2599,6 +2599,16 @@ export async function updateClientProfile(
   if (!existing) return null;
 
   const patchData: Partial<schema.NewClient> = { ...data };
+  if (typeof patchData.status === 'string') {
+    const trimmedStatus = patchData.status.trim();
+    if (trimmedStatus.toLowerCase() === 'inactive' || trimmedStatus.toLowerCase() === 'archived') {
+      patchData.status = 'Archived';
+    } else if (trimmedStatus.toLowerCase() === 'paused') {
+      patchData.status = 'Paused';
+    } else if (trimmedStatus.toLowerCase() === 'active') {
+      patchData.status = 'Active';
+    }
+  }
   if (
     (data.serviceType === 'CLASSES_ONLY' || data.serviceType === 'BOTH') &&
     data.isWeybridgeClassAttendee === undefined &&
@@ -2618,6 +2628,22 @@ export async function updateClientProfile(
     })
     .where(eq(schema.clients.id, clientId))
     .returning();
+
+  if (updated && patchData.status === 'Archived') {
+    try {
+      await database
+        .update(schema.recurringPtRules)
+        .set({ active: false, updatedAt: nowIso })
+        .where(
+          and(
+            eq(schema.recurringPtRules.clientId, clientId),
+            eq(schema.recurringPtRules.active, true)
+          )
+        );
+    } catch {
+      // Partial test DBs omit recurring_pt_rules
+    }
+  }
 
   if (updated && data.serviceType) {
     try {

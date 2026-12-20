@@ -13,6 +13,8 @@ import {
   CheckCircle2,
   Users,
   FileCheck,
+  UserX,
+  RotateCcw,
 } from 'lucide-react';
 import { type ClientWithLedger } from '../../db/queries';
 import { formatPence } from '../../core/ledger';
@@ -38,6 +40,14 @@ function formatLivePtDate(dateStr: string): string {
   }
 }
 
+function isInactiveClient(c: { status?: string | null }): boolean {
+  return c.status === 'Archived' || c.status === 'Inactive';
+}
+
+function formatStatusLabel(status?: string | null): string {
+  return status === 'Archived' || status === 'Inactive' ? 'Inactive' : status || 'Active';
+}
+
 function matchesClientSearch(c: ClientWithLedger, query: string): boolean {
   const q = query.trim().toLowerCase();
   if (!q) return true;
@@ -51,6 +61,7 @@ type FilterTab =
   | 'ALL'
   | 'ACTIVE'
   | 'PAUSED'
+  | 'INACTIVE'
   | 'PT'
   | 'CLASSES'
   | 'CREDIT'
@@ -92,6 +103,24 @@ export const ClientsScreen: React.FC<ClientsScreenProps> = ({
 
   // Quick cash modal state
   const [cashModalClient, setCashModalClient] = useState<ClientWithLedger | null>(null);
+  const [reactivatingClientId, setReactivatingClientId] = useState<string | null>(null);
+
+  const handleReactivateClient = async (client: ClientWithLedger) => {
+    setReactivatingClientId(client.id);
+    try {
+      const res = await fetch(`/api/clients/${client.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: 'Active' }),
+      });
+      if (!res.ok) throw new Error('Failed to reactivate client');
+      await fetchClients();
+    } catch (err: any) {
+      alert(`Error reactivating client: ${err.message}`);
+    } finally {
+      setReactivatingClientId(null);
+    }
+  };
 
   const openClientProfile = (clientId: string) => {
     if (onOpenClient360) {
@@ -139,64 +168,81 @@ export const ClientsScreen: React.FC<ClientsScreenProps> = ({
     }
   }, [initialSubView]);
 
+  // Separate active directory clients from inactive/archived clients
+  const activeDirectoryClients = clients.filter((c) => !isInactiveClient(c));
+  const inactiveClients = clients.filter((c) => isInactiveClient(c));
+  const matchingInactiveCount =
+    activeFilter !== 'INACTIVE' && searchQuery.trim().length > 0
+      ? inactiveClients.filter((c) => matchesClientSearch(c, searchQuery)).length
+      : 0;
+
   // Filter and search logic
-  const filteredClients = clients.filter((c) => {
-    if (!matchesClientSearch(c, searchQuery)) return false;
+  const filteredClients =
+    activeFilter === 'INACTIVE'
+      ? inactiveClients.filter((c) => matchesClientSearch(c, searchQuery))
+      : activeDirectoryClients.filter((c) => {
+          if (!matchesClientSearch(c, searchQuery)) return false;
 
-    switch (activeFilter) {
-      case 'ACTIVE':
-        return c.status === 'Active';
-      case 'PAUSED':
-        return c.status === 'Paused';
-      case 'PT':
-        return c.serviceType === 'PT_ONLY' || c.serviceType === 'BOTH';
-      case 'CLASSES':
-        return c.serviceType === 'CLASSES_ONLY' || c.serviceType === 'BOTH';
-      case 'CREDIT':
-        return c.ledger.statusTone === 'CREDIT';
-      case 'SETTLED':
-        return c.ledger.statusTone === 'SETTLED';
-      case 'ARREARS':
-        return c.ledger.statusTone === 'ARREARS';
-      case 'RMR':
-        return c.medicalPartner === 'RMR';
-      case 'LONGEVITY':
-        return c.medicalPartner === 'LONGEVITY';
-      case 'STAY_STEADY':
-        return Boolean(c.isStaySteadyAttendee);
-      case 'ALL':
-      default:
-        return true;
-    }
-  });
+          switch (activeFilter) {
+            case 'ACTIVE':
+              return c.status === 'Active';
+            case 'PAUSED':
+              return c.status === 'Paused';
+            case 'PT':
+              return c.serviceType === 'PT_ONLY' || c.serviceType === 'BOTH';
+            case 'CLASSES':
+              return c.serviceType === 'CLASSES_ONLY' || c.serviceType === 'BOTH';
+            case 'CREDIT':
+              return c.ledger.statusTone === 'CREDIT';
+            case 'SETTLED':
+              return c.ledger.statusTone === 'SETTLED';
+            case 'ARREARS':
+              return c.ledger.statusTone === 'ARREARS';
+            case 'RMR':
+              return c.medicalPartner === 'RMR';
+            case 'LONGEVITY':
+              return c.medicalPartner === 'LONGEVITY';
+            case 'STAY_STEADY':
+              return Boolean(c.isStaySteadyAttendee);
+            case 'ALL':
+            default:
+              return true;
+          }
+        });
 
-  // Derived Cohort Totals & Sorted Lists
-  const creditClients = clients
+  // Derived Cohort Totals & Sorted Lists (active/paused directory only)
+  const creditClients = activeDirectoryClients
     .filter((c) => c.ledger.statusTone === 'CREDIT')
     .sort((a, b) => b.ledger.runningBalancePence - a.ledger.runningBalancePence);
   const totalCreditPence = creditClients.reduce((sum, c) => sum + c.ledger.runningBalancePence, 0);
 
-  const arrearsClients = clients
+  const arrearsClients = activeDirectoryClients
     .filter((c) => c.ledger.statusTone === 'ARREARS')
     .sort((a, b) => a.ledger.runningBalancePence - b.ledger.runningBalancePence);
   const totalArrearsPence = arrearsClients.reduce((sum, c) => sum + c.ledger.runningBalancePence, 0);
 
-  const settledClients = clients
+  const settledClients = activeDirectoryClients
     .filter((c) => c.ledger.statusTone === 'SETTLED')
     .sort((a, b) => a.fullName.localeCompare(b.fullName, 'en-GB'));
 
-  const allClientsSorted = [...clients].sort((a, b) => a.fullName.localeCompare(b.fullName, 'en-GB'));
+  const allClientsSorted = [...activeDirectoryClients].sort((a, b) =>
+    a.fullName.localeCompare(b.fullName, 'en-GB')
+  );
 
-  // KPI counts
-  const totalCount = clients.length;
+  // KPI counts (active/paused directory only)
+  const totalCount = activeDirectoryClients.length;
   const inCreditCount = creditClients.length;
   const inArrearsCount = arrearsClients.length;
   const settledCount = settledClients.length;
 
-  const activeClientsCount = clients.filter((c) => c.status === 'Active').length;
-  const pausedClientsCount = clients.filter((c) => c.status === 'Paused').length;
-  const ptClientsCount = clients.filter((c) => c.serviceType === 'PT_ONLY' || c.serviceType === 'BOTH').length;
-  const classesClientsCount = clients.filter((c) => c.serviceType === 'CLASSES_ONLY' || c.serviceType === 'BOTH').length;
+  const activeClientsCount = activeDirectoryClients.filter((c) => c.status === 'Active').length;
+  const pausedClientsCount = activeDirectoryClients.filter((c) => c.status === 'Paused').length;
+  const ptClientsCount = activeDirectoryClients.filter(
+    (c) => c.serviceType === 'PT_ONLY' || c.serviceType === 'BOTH'
+  ).length;
+  const classesClientsCount = activeDirectoryClients.filter(
+    (c) => c.serviceType === 'CLASSES_ONLY' || c.serviceType === 'BOTH'
+  ).length;
 
   const getCohortClients = (): ClientWithLedger[] => {
     if (!expandedBubble) return [];
@@ -279,7 +325,7 @@ export const ClientsScreen: React.FC<ClientsScreenProps> = ({
               }`}
             >
               <Users className="w-3.5 h-3.5" />
-              <span>Client Directory ({clients.length})</span>
+              <span>Client Directory ({totalCount})</span>
             </button>
             <button
               type="button"
@@ -335,6 +381,7 @@ export const ClientsScreen: React.FC<ClientsScreenProps> = ({
                   <div className="text-base font-bold text-slate-100">{totalCount}</div>
                   <div className="text-[10px] text-slate-400 truncate">
                     {activeClientsCount} active · {pausedClientsCount} paused
+                    {inactiveClients.length > 0 ? ` · ${inactiveClients.length} inactive` : ''}
                   </div>
                 </div>
               </div>
@@ -553,10 +600,12 @@ export const ClientsScreen: React.FC<ClientsScreenProps> = ({
                               className={`px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider rounded border ${
                                 client.status === 'Active'
                                   ? 'bg-emerald-950/80 text-emerald-400 border-emerald-800'
+                                  : client.status === 'Paused'
+                                  ? 'bg-amber-950/80 text-amber-300 border-amber-800'
                                   : 'bg-slate-800 text-slate-400 border-slate-700'
                               }`}
                             >
-                              {client.status}
+                              {formatStatusLabel(client.status)}
                             </span>
                             {client.serviceType === 'BOTH' ? (
                               <span className="px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider bg-cyan-950/80 text-cyan-300 border border-cyan-800/80 rounded">
@@ -681,6 +730,18 @@ export const ClientsScreen: React.FC<ClientsScreenProps> = ({
                   {pill.label}
                 </button>
               ))}
+              <button
+                type="button"
+                onClick={() => setActiveFilter('INACTIVE')}
+                className={`px-3 py-1.5 rounded-lg font-semibold whitespace-nowrap transition flex items-center space-x-1.5 ${
+                  activeFilter === 'INACTIVE'
+                    ? 'bg-slate-700 text-white border border-slate-500 shadow-sm'
+                    : 'bg-slate-950 text-slate-400 hover:text-amber-300 hover:bg-slate-800 border border-slate-800'
+                }`}
+              >
+                <UserX className="w-3.5 h-3.5" />
+                <span>Inactive ({inactiveClients.length})</span>
+              </button>
             </div>
           </div>
 
@@ -696,22 +757,56 @@ export const ClientsScreen: React.FC<ClientsScreenProps> = ({
               Loading client directory...
             </div>
           ) : filteredClients.length === 0 ? (
-            <div className="py-12 text-center bg-slate-900 border border-slate-800 rounded-2xl text-slate-400 text-sm space-y-1">
-              <p className="font-semibold text-slate-200">No clients match your filter</p>
-              <p className="text-xs text-slate-500">Try adjusting your search query or reset filter pills.</p>
+            <div className="py-12 text-center bg-slate-900 border border-slate-800 rounded-2xl text-slate-400 text-sm space-y-2">
+              <p className="font-semibold text-slate-200">
+                {activeFilter === 'INACTIVE'
+                  ? 'No inactive clients'
+                  : 'No clients match your filter'}
+              </p>
+              <p className="text-xs text-slate-500">
+                {activeFilter === 'INACTIVE'
+                  ? 'Clients you mark as Inactive will appear here with all their records preserved.'
+                  : 'Try adjusting your search query or reset filter pills.'}
+              </p>
+              {matchingInactiveCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setActiveFilter('INACTIVE')}
+                  className="mt-2 inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 text-xs font-semibold transition"
+                >
+                  <UserX className="w-3.5 h-3.5" />
+                  <span>
+                    {matchingInactiveCount} inactive client{matchingInactiveCount === 1 ? '' : 's'} match &ldquo;{searchQuery.trim()}&rdquo; — View Inactive
+                  </span>
+                </button>
+              )}
             </div>
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              {filteredClients.map((client) => {
-                const isCouple = client.fullName.includes('&') || client.secondaryPhone;
-                const ledger = client.ledger;
+            <div className="space-y-3">
+              {activeFilter === 'INACTIVE' && (
+                <div className="px-4 py-2.5 bg-slate-900/80 border border-slate-800 rounded-xl flex items-center justify-between gap-3 text-xs text-slate-300">
+                  <div className="flex items-center space-x-2">
+                    <UserX className="w-4 h-4 text-amber-400 shrink-0" />
+                    <span>
+                      Showing <strong className="text-slate-100">{filteredClients.length}</strong> inactive client{filteredClients.length === 1 ? '' : 's'}. Hidden from your main list &amp; class registers — click <strong className="text-emerald-300">Reactivate</strong> anytime to bring someone back.
+                    </span>
+                  </div>
+                </div>
+              )}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {filteredClients.map((client) => {
+                  const isCouple = client.fullName.includes('&') || client.secondaryPhone;
+                  const ledger = client.ledger;
+                  const clientInactive = isInactiveClient(client);
 
-                return (
-                  <div
-                    key={client.id}
-                    className="bg-slate-900 border border-slate-800 hover:border-slate-700 rounded-2xl p-4 transition shadow-sm hover:shadow-md flex flex-col justify-between space-y-3 cursor-pointer group"
-                    onClick={() => openClientProfile(client.id)}
-                  >
+                  return (
+                    <div
+                      key={client.id}
+                      className={`bg-slate-900 border border-slate-800 hover:border-slate-700 rounded-2xl p-4 transition shadow-sm hover:shadow-md flex flex-col justify-between space-y-3 cursor-pointer group ${
+                        clientInactive ? 'opacity-85 hover:opacity-100' : ''
+                      }`}
+                      onClick={() => openClientProfile(client.id)}
+                    >
                     {/* Card Top: Name & Status */}
                     <div className="flex items-start justify-between gap-2">
                       <div>
@@ -748,9 +843,11 @@ export const ClientsScreen: React.FC<ClientsScreenProps> = ({
                       <span className={`px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider rounded border ${
                         client.status === 'Active'
                           ? 'bg-emerald-950/80 text-emerald-400 border-emerald-800'
+                          : client.status === 'Paused'
+                          ? 'bg-amber-950/80 text-amber-300 border-amber-800'
                           : 'bg-slate-800 text-slate-400 border-slate-700'
                       }`}>
-                        {client.status}
+                        {formatStatusLabel(client.status)}
                       </span>
                     </div>
 
@@ -836,17 +933,32 @@ export const ClientsScreen: React.FC<ClientsScreenProps> = ({
                       </span>
 
                       <div className="flex items-center space-x-2">
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setCashModalClient(client);
-                          }}
-                          className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-emerald-400 hover:text-emerald-300 font-semibold rounded-lg border border-slate-700 flex items-center space-x-1 transition"
-                        >
-                          <Banknote className="w-3.5 h-3.5" />
-                          <span>+ Cash</span>
-                        </button>
+                        {clientInactive ? (
+                          <button
+                            type="button"
+                            disabled={reactivatingClientId === client.id}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleReactivateClient(client);
+                            }}
+                            className="px-2.5 py-1.5 bg-emerald-950/80 hover:bg-emerald-900/80 disabled:opacity-50 text-emerald-300 font-semibold rounded-lg border border-emerald-700 flex items-center space-x-1 transition"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            <span>{reactivatingClientId === client.id ? 'Updating…' : 'Reactivate'}</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setCashModalClient(client);
+                            }}
+                            className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-emerald-400 hover:text-emerald-300 font-semibold rounded-lg border border-slate-700 flex items-center space-x-1 transition"
+                          >
+                            <Banknote className="w-3.5 h-3.5" />
+                            <span>+ Cash</span>
+                          </button>
+                        )}
 
                         <button
                           type="button"
@@ -860,6 +972,24 @@ export const ClientsScreen: React.FC<ClientsScreenProps> = ({
                   </div>
                 );
               })}
+              </div>
+              {matchingInactiveCount > 0 && (
+                <div className="px-4 py-2.5 bg-slate-900/80 border border-slate-800 rounded-xl flex items-center justify-between gap-3 text-xs text-slate-300">
+                  <span className="flex items-center space-x-2">
+                    <UserX className="w-4 h-4 text-amber-400 shrink-0" />
+                    <span>
+                      {matchingInactiveCount} inactive client{matchingInactiveCount === 1 ? '' : 's'} also match &ldquo;{searchQuery.trim()}&rdquo;
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setActiveFilter('INACTIVE')}
+                    className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 font-semibold transition"
+                  >
+                    View Inactive
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </>
