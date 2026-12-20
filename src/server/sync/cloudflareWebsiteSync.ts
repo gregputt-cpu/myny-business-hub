@@ -5,6 +5,7 @@ import { formatInTimeZone, fromZonedTime } from 'date-fns-tz';
 import { db, runInDbTransaction } from '../../db/index.js';
 import * as schema from '../../db/schema.js';
 import { ensureVirtualHiitGroupClass } from '../../db/queries.js';
+import { reconcileMonzoTransaction } from '../../db/financeQueries.js';
 import {
   getSyncStateValue,
   setSyncStateValue,
@@ -2209,6 +2210,149 @@ export async function renameRachelTomlinsToTomkins(
   await pushCloudflareClassSnapshot(database, { force: true }).catch(() => null);
 
   return { alreadyRan: false, updated };
+}
+
+/**
+ * One-time repair for Sarah Coyle's PT finances & rates:
+ * - Sets default PT rate to £60 (6000p)
+ * - Moves live PT baseline to 2026-10-01 with openingBalancePence = -12000 (Sep RMR invoice Greg-25 paid 2026-10-06)
+ *   so Oct-Dec balances cleanly to £0.00 (Settled)
+ * - Corrects 14 Dec 2026 session from £30 RMR -> £50 Direct and matches her £50 Monzo transfer (Coyle 14/12/2026)
+ * - Aligns upcoming scheduled sessions starting 21 Dec 2026 to alternate £60 RMR / £50 Direct fortnightly
+ */
+export async function repairSarahCoyleFinancesAndRates(
+  database = db
+): Promise<{
+  alreadyRan: boolean;
+  updated?: boolean;
+  matchedDec14Payment?: boolean;
+  updatedScheduledCount?: number;
+}> {
+  const migrationKey = 'migration_repair_sarah_coyle_finances_2026_12_20_v1';
+  const already = await getSyncStateValue(migrationKey, database).catch(() => null);
+  if (already) {
+    return { alreadyRan: true };
+  }
+
+  const clientId = 'acdba8e3-1ebb-40c8-b031-7728024f1bdb';
+  const dec14SessionId = 'c9bb4c95-d717-4001-98e2-94e98ba2fad9';
+  const dec14PaymentId = 'cc45b2dc-38e4-4c66-8a48-593e30579a91';
+  const nowIso = new Date().toISOString();
+
+  const [client] = await database
+    .select()
+    .from(schema.clients)
+    .where(eq(schema.clients.id, clientId))
+    .limit(1);
+
+  if (!client) {
+    await setSyncStateValue(migrationKey, nowIso, database);
+    return { alreadyRan: false, updated: false };
+  }
+
+  // 1. Update default PT rate (£60) and live PT baseline (1 Oct 2026, -£120 opening for Greg-25 paid 6 Oct)
+  await database
+    .update(schema.clients)
+    .set({
+      ptRatePence: 6000,
+      migrationLiveFrom: '2026-10-01',
+      openingBalancePence: -12000,
+      updatedAt: nowIso,
+    })
+    .where(eq(schema.clients.id, clientId));
+
+  // 2. Fix 14 Dec 2026 completed session (£30 RMR -> £50 Direct)
+  await database
+    .update(schema.ptSessions)
+    .set({
+      chargedRatePence: 5000,
+      medicalPartner: 'NONE',
+      rmrFeePence: 0,
+      updatedAt: nowIso,
+    })
+    .where(
+      and(
+        eq(schema.ptSessions.id, dec14SessionId),
+        eq(schema.ptSessions.clientId, clientId)
+      )
+    );
+
+  try {
+    await database
+      .delete(schema.rmrFeeCosts)
+      .where(eq(schema.rmrFeeCosts.sessionId, dec14SessionId));
+  } catch {
+    // Partial test DBs may omit rmr_fee_costs
+  }
+
+  // 3. Match the unmatched £50 Monzo transfer (Coyle 14/12/2026) to Sarah Coyle & her 14 Dec session
+  let matchedDec14Payment = false;
+  const [dec14Payment] = await database
+    .select()
+    .from(schema.payments)
+    .where(eq(schema.payments.id, dec14PaymentId))
+    .limit(1);
+
+  if (
+    dec14Payment &&
+    (!dec14Payment.clientId || dec14Payment.allocationCategory === 'UNASSIGNED')
+  ) {
+    await reconcileMonzoTransaction(
+      {
+        paymentId: dec14PaymentId,
+        clientId,
+        allocationCategory: 'PT_CREDIT_OR_SESSION',
+        linkedPtSessionIds: [dec14SessionId],
+        notes: 'Monzo PT Transfer · Coyle 14/12/2026',
+      },
+      database
+    );
+    matchedDec14Payment = true;
+  }
+
+  // 4. Update upcoming scheduled PT sessions starting 2026-12-21 to alternate £60 RMR / £50 Direct
+  const toUtcNoonMs = (ymd: string) => {
+    const [y, m, d] = ymd.split('-').map(Number);
+    return Date.UTC(y, m - 1, d, 12, 0, 0);
+  };
+  const anchorMs = toUtcNoonMs('2026-12-21');
+  const scheduledRows = await database
+    .select()
+    .from(schema.ptSessions)
+    .where(
+      and(
+        eq(schema.ptSessions.clientId, clientId),
+        eq(schema.ptSessions.status, 'SCHEDULED')
+      )
+    );
+
+  let updatedScheduledCount = 0;
+  for (const s of scheduledRows) {
+    const dateYmd = toDateKey(s.startDatetime);
+    if (!dateYmd || dateYmd < '2026-12-21') continue;
+    const weeksDiff = Math.round((toUtcNoonMs(dateYmd) - anchorMs) / (7 * 86_400_000));
+    const isRmrWeek = Math.abs(weeksDiff % 2) === 0;
+    await database
+      .update(schema.ptSessions)
+      .set({
+        chargedRatePence: isRmrWeek ? 6000 : 5000,
+        medicalPartner: isRmrWeek ? 'RMR' : 'NONE',
+        rmrFeePence: isRmrWeek ? 1000 : 0,
+        updatedAt: nowIso,
+      })
+      .where(eq(schema.ptSessions.id, s.id));
+    updatedScheduledCount += 1;
+  }
+
+  await setSyncStateValue(migrationKey, nowIso, database);
+  await pushCloudflareClassSnapshot(database, { force: true }).catch(() => null);
+
+  return {
+    alreadyRan: false,
+    updated: true,
+    matchedDec14Payment,
+    updatedScheduledCount,
+  };
 }
 
 export interface IncomingCloudflareGoalItem {

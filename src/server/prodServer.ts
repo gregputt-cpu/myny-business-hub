@@ -16,6 +16,7 @@ import { cleanupDuplicateUnmatchedMonzoSheetRows } from './sync/monzoSheetDirect
 import { repairJoMeridithBackdatedSeries } from './sync/googleCalendarDirect.js';
 import {
   renameRachelTomlinsToTomkins,
+  repairSarahCoyleFinancesAndRates,
   resetJaneLewisMislinkedProfile,
   tickRachelTomlinsOct27MetaFit,
 } from './sync/cloudflareWebsiteSync.js';
@@ -228,6 +229,15 @@ server.listen(port, '0.0.0.0', async () => {
   if (rachelRename && !rachelRename.alreadyRan) {
     console.log(
       `[Migration] Rachel Tomkins rename complete (updated=${Boolean(rachelRename.updated)})`
+    );
+  }
+  const sarahCoyleRepair = await repairSarahCoyleFinancesAndRates().catch((err) => {
+    console.error('[Migration] Sarah Coyle finances repair failed:', err);
+    return null;
+  });
+  if (sarahCoyleRepair && !sarahCoyleRepair.alreadyRan) {
+    console.log(
+      `[Migration] Sarah Coyle finances & rates repair complete (updated=${Boolean(sarahCoyleRepair.updated)}, matchedDec14=${Boolean(sarahCoyleRepair.matchedDec14Payment)}, scheduledUpdated=${sarahCoyleRepair.updatedScheduledCount || 0})`
     );
   }
   ensureBackgroundSyncStarted();
