@@ -19,6 +19,7 @@ import {
   pushCloudflareClassSnapshot,
   receiveCloudflareBooking,
   receiveCloudflareClientEmailUpdate,
+  receiveCloudflareGoalsFeedbackUpdate,
   receiveCloudflareProfileParqUpdate,
 } from '../server/sync/cloudflareWebsiteSync.js';
 
@@ -1711,5 +1712,102 @@ describe('Cloudflare Website Two-Way Sync Engine', () => {
       paymentStatus: 'booked',
       paymentLabel: 'Booked & Paid',
     });
+  });
+
+  it('syncs member goals (preserving coach notes), training preferences, and session feedback from Cloudflare', async () => {
+    await testDb.insert(schema.clients).values({
+      id: 'c-goals-1',
+      fullName: 'Rachel Tomkins',
+      email: 'rachel@example.com',
+      serviceType: 'CLASSES_ONLY',
+    });
+
+    await testDb.insert(schema.clientGoals).values({
+      id: 'goal_keep_note',
+      clientId: 'c-goals-1',
+      title: '10 full push-ups on toes',
+      category: 'strength',
+      coachNote: 'Try tempo negatives this week!',
+      status: 'active',
+    });
+
+    await testDb.insert(schema.clientGoals).values({
+      id: 'goal_removed',
+      clientId: 'c-goals-1',
+      title: 'Old goal',
+      category: 'custom',
+      status: 'active',
+    });
+
+    const res = await receiveCloudflareGoalsFeedbackUpdate(
+      {
+        mynyClientId: 'c-goals-1',
+        goals: [
+          {
+            id: 'goal_keep_note',
+            title: '10 full push-ups on toes',
+            category: 'strength',
+            coachNote: '',
+            status: 'active',
+          },
+          {
+            id: 'goal_new_1',
+            title: 'Run a 5k under 30 mins',
+            category: 'strength',
+            targetDate: '2027-03-01',
+            status: 'active',
+          },
+        ],
+        preferences: {
+          weeklyTarget: 3,
+          enjoyTags: ['Core', 'Outdoor Circuits'],
+          focusTags: ['Upper Body'],
+          notes: 'Love Saturday bootcamps!',
+        },
+        feedback: {
+          id: 'fb_test_1',
+          sessionKey: 'inperson:2026-12-17:metapwr',
+          sessionType: 'inperson',
+          sessionTitle: 'MetaPWR',
+          sessionDate: '2026-12-17',
+          mood: 'niggle',
+          comment: 'Slight tight left calf on squats, loved the session otherwise.',
+          testimonialConsent: true,
+          testimonialStatus: 'pending',
+          publicAuthorName: 'Rachel',
+        },
+      },
+      testDb
+    );
+
+    expect(res.ok).toBe(true);
+    expect(res.goalsCount).toBe(2);
+    expect(res.preferencesUpdated).toBe(true);
+    expect(res.feedbackSaved).toBe(true);
+
+    const goals = await testDb
+      .select()
+      .from(schema.clientGoals)
+      .where(eq(schema.clientGoals.clientId, 'c-goals-1'));
+    expect(goals).toHaveLength(2);
+    const keepGoal = goals.find((g) => g.id === 'goal_keep_note');
+    expect(keepGoal?.coachNote).toBe('Try tempo negatives this week!');
+    expect(goals.find((g) => g.id === 'goal_removed')).toBeUndefined();
+
+    const [prefs] = await testDb
+      .select()
+      .from(schema.clientTrainingPreferences)
+      .where(eq(schema.clientTrainingPreferences.clientId, 'c-goals-1'));
+    expect(prefs.weeklyTarget).toBe(3);
+    expect(JSON.parse(prefs.enjoyTagsJson)).toEqual(['Core', 'Outdoor Circuits']);
+
+    const feedbackRows = await testDb
+      .select()
+      .from(schema.clientFeedback)
+      .where(eq(schema.clientFeedback.clientId, 'c-goals-1'));
+    expect(feedbackRows).toHaveLength(1);
+    expect(feedbackRows[0].mood).toBe('niggle');
+    expect(feedbackRows[0].testimonialConsent).toBe(1);
+    expect(feedbackRows[0].testimonialStatus).toBe('pending');
   });
 });

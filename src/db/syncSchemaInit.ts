@@ -176,6 +176,55 @@ export async function ensureLiveSyncSchema(client: typeof sqlite = sqlite): Prom
         ON pt_session_payment_links (client_id);
       CREATE INDEX IF NOT EXISTS pt_session_payment_links_session_idx
         ON pt_session_payment_links (session_id);
+
+      CREATE TABLE IF NOT EXISTS client_goals (
+        id TEXT PRIMARY KEY,
+        client_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        category TEXT NOT NULL DEFAULT 'custom',
+        preset_key TEXT NOT NULL DEFAULT '',
+        target_date TEXT NOT NULL DEFAULT '',
+        notes TEXT NOT NULL DEFAULT '',
+        coach_note TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'active',
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL,
+        achieved_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS client_goals_client_idx
+        ON client_goals (client_id);
+      CREATE INDEX IF NOT EXISTS client_goals_status_idx
+        ON client_goals (status);
+
+      CREATE TABLE IF NOT EXISTS client_training_preferences (
+        client_id TEXT PRIMARY KEY,
+        weekly_target INTEGER NOT NULL DEFAULT 0,
+        enjoy_tags_json TEXT NOT NULL DEFAULT '[]',
+        focus_tags_json TEXT NOT NULL DEFAULT '[]',
+        notes TEXT NOT NULL DEFAULT '',
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS client_feedback (
+        id TEXT PRIMARY KEY,
+        client_id TEXT NOT NULL,
+        client_name TEXT NOT NULL,
+        session_key TEXT NOT NULL DEFAULT '',
+        session_type TEXT NOT NULL DEFAULT 'general',
+        session_title TEXT NOT NULL DEFAULT '',
+        session_date TEXT NOT NULL DEFAULT '',
+        mood TEXT NOT NULL DEFAULT 'loved',
+        comment TEXT NOT NULL DEFAULT '',
+        enjoyed_tags_json TEXT NOT NULL DEFAULT '[]',
+        testimonial_consent INTEGER NOT NULL DEFAULT 0,
+        testimonial_status TEXT NOT NULL DEFAULT 'none',
+        public_author_name TEXT NOT NULL DEFAULT '',
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS client_feedback_client_idx
+        ON client_feedback (client_id);
+      CREATE INDEX IF NOT EXISTS client_feedback_mood_idx
+        ON client_feedback (mood);
     `);
 
     // Idempotent normalization of legacy UK DD/MM/YYYY date strings into ISO YYYY-MM-DD

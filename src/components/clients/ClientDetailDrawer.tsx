@@ -22,6 +22,7 @@ import {
   Square,
   Pencil,
   Trash2,
+  Target,
 } from 'lucide-react';
 import type { ActionItem } from '../../db/manusExtendedQueries';
 import { type ClientProfile360, type LedgerTransaction } from '../../db/queries';
@@ -49,6 +50,12 @@ import {
 } from '../finances/BookAndAssignClassPicker';
 import { ClientDriveTab } from './drawer/ClientDriveTab';
 import { ClientSessionsTab } from './drawer/ClientSessionsTab';
+import {
+  ClientGoalsFeedbackTab,
+  type HubClientFeedback,
+  type HubClientGoal,
+  type HubClientPreferences,
+} from './drawer/ClientGoalsFeedbackTab';
 
 const apiFetch = typeof window !== 'undefined' ? window.fetch : fetch;
 
@@ -95,7 +102,7 @@ interface ClientDetailDrawerProps {
   isOpen: boolean;
   onClose: () => void;
   onRefreshList: () => void;
-  initialTab?: 'FINANCES' | 'SESSIONS' | 'SOAP_NOTES' | 'PARQ' | 'DRIVE';
+  initialTab?: 'FINANCES' | 'SESSIONS' | 'SOAP_NOTES' | 'PARQ' | 'GOALS' | 'DRIVE';
   refreshTrigger?: number;
   triageSituation?: ActionItem | null;
   onDismissSituation?: () => void;
@@ -113,7 +120,14 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
   onDismissSituation,
   onOpenPartnersWorkspace,
 }) => {
-  const [activeTab, setActiveTab] = useState<'FINANCES' | 'SESSIONS' | 'SOAP_NOTES' | 'PARQ' | 'DRIVE'>(initialTab);
+  const [activeTab, setActiveTab] = useState<'FINANCES' | 'SESSIONS' | 'SOAP_NOTES' | 'PARQ' | 'GOALS' | 'DRIVE'>(initialTab);
+  const [goalsFeedbackData, setGoalsFeedbackData] = useState<{
+    goals: HubClientGoal[];
+    preferences: HubClientPreferences;
+    feedback: HubClientFeedback[];
+  } | null>(null);
+  const [loadingGoalsFeedback, setLoadingGoalsFeedback] = useState<boolean>(false);
+  const [goalsFeedbackError, setGoalsFeedbackError] = useState<string | null>(null);
   const [profile, setProfile] = useState<ClientProfile360 | null>(null);
   const client = profile?.client;
   const [loading, setLoading] = useState<boolean>(false);
@@ -1247,6 +1261,53 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
     }
   };
 
+  const fetchGoalsFeedback = async () => {
+    if (!clientId) return;
+    setLoadingGoalsFeedback(true);
+    setGoalsFeedbackError(null);
+    try {
+      const res = await apiFetch(`/api/clients/${encodeURIComponent(clientId)}/goals-feedback`);
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => ({}));
+        throw new Error(errJson.error || 'Failed to load goals & feedback');
+      }
+      const data = await res.json();
+      setGoalsFeedbackData({
+        goals: Array.isArray(data?.goals) ? data.goals : [],
+        preferences: data?.preferences || {
+          clientId,
+          weeklyTarget: 0,
+          enjoyTags: [],
+          focusTags: [],
+          notes: '',
+        },
+        feedback: Array.isArray(data?.feedback) ? data.feedback : [],
+      });
+    } catch (err: any) {
+      setGoalsFeedbackError(err?.message || 'Failed to load goals & feedback');
+    } finally {
+      setLoadingGoalsFeedback(false);
+    }
+  };
+
+  const handleSaveGoalCoachNote = async (goalId: string, coachNote: string) => {
+    if (!clientId) return;
+    const res = await apiFetch(
+      `/api/clients/${encodeURIComponent(clientId)}/goals/${encodeURIComponent(goalId)}/coach-note`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ coachNote }),
+      }
+    );
+    if (!res.ok) {
+      const errJson = await res.json().catch(() => ({}));
+      alert(`Error saving coach note: ${errJson.error || 'Request failed'}`);
+      return;
+    }
+    await fetchGoalsFeedback();
+  };
+
   const fetchSoapNotes = async () => {
     if (!clientId) return;
     setLoadingSoap(true);
@@ -1359,8 +1420,10 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
       setIsEditingDetails(triageSituation?.category === 'MISSING_CONTACT');
       setCopiedReminder(false);
       setAllocationFeedback(null);
+      setGoalsFeedbackData(null);
       fetchProfile();
       fetchSoapNotes();
+      fetchGoalsFeedback();
     }
   }, [isOpen, clientId, initialTab, triageSituation?.id]);
 
@@ -1765,6 +1828,21 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
           >
             <FileCheck className="w-4 h-4" />
             <span>PAR-Q Medical</span>
+          </button>
+
+          <button
+            onClick={() => {
+              setActiveTab('GOALS');
+              fetchGoalsFeedback();
+            }}
+            className={`py-3 font-semibold border-b-2 flex items-center space-x-1.5 whitespace-nowrap transition ${
+              activeTab === 'GOALS'
+                ? 'border-emerald-500 text-emerald-400'
+                : 'border-transparent text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Target className="w-4 h-4" />
+            <span>Goals &amp; Feedback</span>
           </button>
 
           <button
@@ -3685,6 +3763,19 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
               client={client}
               savingParq={savingParq}
               onUpdateParqStatus={handleUpdateParqStatus}
+            />
+          )}
+
+          {/* TAB: GOALS & FEEDBACK */}
+          {activeTab === 'GOALS' && client && (
+            <ClientGoalsFeedbackTab
+              clientId={client.id}
+              clientName={client.fullName}
+              data={goalsFeedbackData}
+              loading={loadingGoalsFeedback}
+              error={goalsFeedbackError}
+              onRefresh={fetchGoalsFeedback}
+              onSaveCoachNote={handleSaveGoalCoachNote}
             />
           )}
 

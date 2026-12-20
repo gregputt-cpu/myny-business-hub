@@ -16,7 +16,13 @@ import {
   syncClientCreditAllocationToManus,
   syncReconciledMonzoWithOptionalAttendance,
 } from '../sync/manusOutboundBridge.js';
-import { enqueueBackgroundCloudflarePush } from '../sync/cloudflareWebsiteSync.js';
+import { and, desc, eq } from 'drizzle-orm';
+import { db } from '../../db/index.js';
+import * as schema from '../../db/schema.js';
+import {
+  enqueueBackgroundCloudflarePush,
+  pushGoalCoachNoteToCloudflare,
+} from '../sync/cloudflareWebsiteSync.js';
 import { parseJsonBody, sendJson } from '../utils.js';
 
 export async function handleClientRoutes(
@@ -145,6 +151,98 @@ export async function handleClientRoutes(
         error: err?.message || 'Failed to mark weekly pass paid by cash',
       });
     }
+  }
+
+  const goalsFeedbackMatch = pathname.match(/^\/api\/clients\/([^/]+)\/goals-feedback$/);
+  if (goalsFeedbackMatch && method === 'GET') {
+    const clientId = goalsFeedbackMatch[1];
+    try {
+      const [goalsRows, prefRows, feedbackRows] = await Promise.all([
+        db
+          .select()
+          .from(schema.clientGoals)
+          .where(eq(schema.clientGoals.clientId, clientId))
+          .orderBy(desc(schema.clientGoals.updatedAt)),
+        db
+          .select()
+          .from(schema.clientTrainingPreferences)
+          .where(eq(schema.clientTrainingPreferences.clientId, clientId))
+          .limit(1),
+        db
+          .select()
+          .from(schema.clientFeedback)
+          .where(eq(schema.clientFeedback.clientId, clientId))
+          .orderBy(desc(schema.clientFeedback.createdAt)),
+      ]);
+      const parseTags = (raw: string | null | undefined): string[] => {
+        try {
+          const parsed = JSON.parse(raw || '[]');
+          return Array.isArray(parsed) ? parsed.map(String) : [];
+        } catch {
+          return [];
+        }
+      };
+      const prefRow = prefRows[0];
+      return sendJson(res, 200, {
+        goals: goalsRows,
+        preferences: prefRow
+          ? {
+              clientId: prefRow.clientId,
+              weeklyTarget: Number(prefRow.weeklyTarget || 0),
+              enjoyTags: parseTags(prefRow.enjoyTagsJson),
+              focusTags: parseTags(prefRow.focusTagsJson),
+              notes: prefRow.notes || '',
+              updatedAt: prefRow.updatedAt,
+            }
+          : {
+              clientId,
+              weeklyTarget: 0,
+              enjoyTags: [],
+              focusTags: [],
+              notes: '',
+              updatedAt: null,
+            },
+        feedback: feedbackRows.map((fb) => ({
+          ...fb,
+          enjoyedTags: parseTags(fb.enjoyedTagsJson),
+          testimonialConsent: Boolean(fb.testimonialConsent),
+        })),
+      });
+    } catch (err: any) {
+      return sendJson(res, 500, {
+        error: err?.message || 'Failed to load client goals and feedback',
+      });
+    }
+  }
+
+  const coachNoteMatch = pathname.match(
+    /^\/api\/clients\/([^/]+)\/goals\/([^/]+)\/coach-note$/
+  );
+  if (coachNoteMatch && method === 'PATCH') {
+    const [, clientId, goalId] = coachNoteMatch;
+    const body = await parseJsonBody(req);
+    const coachNote = String(body?.coachNote || '').trim().slice(0, 600);
+    const nowIso = new Date().toISOString();
+    const [existing] = await db
+      .select()
+      .from(schema.clientGoals)
+      .where(
+        and(
+          eq(schema.clientGoals.id, goalId),
+          eq(schema.clientGoals.clientId, clientId)
+        )
+      )
+      .limit(1);
+    if (!existing) {
+      return sendJson(res, 404, { error: 'Goal not found' });
+    }
+    const [updated] = await db
+      .update(schema.clientGoals)
+      .set({ coachNote, updatedAt: nowIso })
+      .where(eq(schema.clientGoals.id, goalId))
+      .returning();
+    await pushGoalCoachNoteToCloudflare(goalId, clientId, coachNote).catch(() => null);
+    return sendJson(res, 200, { ok: true, goal: updated });
   }
 
   const clientMatch = pathname.match(/^\/api\/clients\/([^/]+)$/);

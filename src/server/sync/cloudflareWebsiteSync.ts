@@ -1097,7 +1097,7 @@ async function insertWebsitePaymentIfPaid(
     const mergedNotes = currentNotes.includes(notes)
       ? currentNotes
       : currentNotes
-      ? `${notes} · ${currentNotes}`
+      ? `${notes} Â· ${currentNotes}`
       : notes;
     await database
       .update(schema.payments)
@@ -1204,7 +1204,7 @@ export async function receiveCloudflareBooking(
               amountPence,
               allocationCategory: 'SINGLE_CLASS',
               txKey,
-              notes: `Website Booking (${paymentMethodLabel}) — ${gc.title} ${dateKey}`,
+              notes: `Website Booking (${paymentMethodLabel}) â€” ${gc.title} ${dateKey}`,
             },
             tx as any
           );
@@ -1280,7 +1280,7 @@ export async function receiveCloudflareBooking(
               amountPence,
               allocationCategory: 'WEEKLY_CLASS_BUNDLE',
               txKey,
-              notes: `Website Weekly Bundle (${paymentMethodLabel}) — ${isoWeekKey}`,
+              notes: `Website Weekly Bundle (${paymentMethodLabel}) â€” ${isoWeekKey}`,
             },
             tx as any
           );
@@ -1440,7 +1440,7 @@ export async function receiveCloudflareBooking(
               amountPence,
               allocationCategory: 'SINGLE_CLASS',
               txKey,
-              notes: `Website Booking (${paymentMethodLabel}) — ${gc.title} ${dateKey}`,
+              notes: `Website Booking (${paymentMethodLabel}) â€” ${gc.title} ${dateKey}`,
             },
             tx as any
           );
@@ -1498,7 +1498,7 @@ export async function receiveCloudflareBooking(
               amountPence,
               allocationCategory: 'WEEKLY_CLASS_BUNDLE',
               txKey,
-              notes: `Website Virtual Weekly Pass (${paymentMethodLabel}) — ${baseIsoWeekKey}`,
+              notes: `Website Virtual Weekly Pass (${paymentMethodLabel}) â€” ${baseIsoWeekKey}`,
             },
             tx as any
           );
@@ -1977,9 +1977,9 @@ export async function receiveCloudflareProfileParqUpdate(
 
     const submittedDateUk = completedIso.slice(0, 10);
     const summaryLines: string[] = [
-      `[Website PAR-Q ${submittedDateUk} — ${parq.formVersion || 'UK-PARQ-PLUS-v1'}]`,
+      `[Website PAR-Q ${submittedDateUk} â€” ${parq.formVersion || 'UK-PARQ-PLUS-v1'}]`,
       anyYes
-        ? `⚠ YES ANSWERS FLAGGED (${yesKeys.map((k) => PARQ_QUESTION_SHORT_LABELS[k] || k).join('; ')})`
+        ? `âš  YES ANSWERS FLAGGED (${yesKeys.map((k) => PARQ_QUESTION_SHORT_LABELS[k] || k).join('; ')})`
         : 'All 7 PAR-Q+ screening questions answered NO.',
     ];
     if (medicalDetails) {
@@ -2112,7 +2112,7 @@ export async function resetJaneLewisMislinkedProfile(
 
 /**
  * One-time startup migration ticking Rachel Tomlins as attended on her paid
- * Tue 27 Oct 2026 MetaFit class (clearing the £8.00 phantom credit).
+ * Tue 27 Oct 2026 MetaFit class (clearing the Â£8.00 phantom credit).
  */
 export async function tickRachelTomlinsOct27MetaFit(
   database = db
@@ -2155,10 +2155,6 @@ export async function tickRachelTomlinsOct27MetaFit(
   return { alreadyRan: false, updated };
 }
 
-/**
- * One-time startup migration correcting Rachel Tomlins -> Rachel Tomkins
- * across MYNY Hub and syncing the corrected name to Cloudflare D1.
- */
 export async function renameRachelTomlinsToTomkins(
   database = db
 ): Promise<{ alreadyRan: boolean; updated?: boolean }> {
@@ -2213,4 +2209,329 @@ export async function renameRachelTomlinsToTomkins(
   await pushCloudflareClassSnapshot(database, { force: true }).catch(() => null);
 
   return { alreadyRan: false, updated };
+}
+
+export interface IncomingCloudflareGoalItem {
+  id: string;
+  title: string;
+  category?: string;
+  presetKey?: string;
+  targetDate?: string;
+  notes?: string;
+  coachNote?: string;
+  status?: string;
+  createdAt?: string | number;
+  updatedAt?: string | number;
+  achievedAt?: string | number | null;
+}
+
+export interface IncomingCloudflarePreferencesPayload {
+  weeklyTarget?: number;
+  enjoyTags?: string[];
+  focusTags?: string[];
+  notes?: string;
+  updatedAt?: string | number;
+}
+
+export interface IncomingCloudflareFeedbackPayload {
+  id: string;
+  sessionKey?: string;
+  sessionType?: string;
+  sessionTitle?: string;
+  sessionDate?: string;
+  mood?: string;
+  comment?: string;
+  enjoyedTags?: string[];
+  testimonialConsent?: boolean | number;
+  testimonialStatus?: string;
+  publicAuthorName?: string;
+  createdAt?: string | number;
+}
+
+export interface IncomingCloudflareGoalsFeedbackPayload {
+  mynyClientId?: string;
+  userEmail?: string;
+  userName?: string;
+  goals?: IncomingCloudflareGoalItem[];
+  preferences?: IncomingCloudflarePreferencesPayload | null;
+  feedback?: IncomingCloudflareFeedbackPayload | null;
+}
+
+function toIsoTimestamp(val: string | number | null | undefined, fallbackIso: string): string {
+  if (val === undefined || val === null || val === '') return fallbackIso;
+  const d = typeof val === 'number' ? new Date(val) : new Date(val);
+  if (Number.isNaN(d.getTime())) return fallbackIso;
+  return d.toISOString();
+}
+
+function sanitizeStringList(raw: unknown, maxItems = 12): string[] {
+  if (!Array.isArray(raw)) return [];
+  return Array.from(
+    new Set(
+      raw
+        .map((item) => String(item || '').trim().slice(0, 60))
+        .filter(Boolean)
+    )
+  ).slice(0, maxItems);
+}
+
+/**
+ * Receives client goals (max 3 live), training preferences, and/or post-session
+ * feedback from the Cloudflare Member Portal and stores them in MYNY Hub.
+ */
+export async function receiveCloudflareGoalsFeedbackUpdate(
+  payload: IncomingCloudflareGoalsFeedbackPayload,
+  database = db
+): Promise<{
+  ok: boolean;
+  clientId?: string;
+  goalsCount?: number;
+  preferencesUpdated?: boolean;
+  feedbackSaved?: boolean;
+  error?: string;
+}> {
+  const cleanClientId = String(payload?.mynyClientId || '').trim();
+  const emailLower = String(payload?.userEmail || '').trim().toLowerCase();
+  const hasValidEmail = Boolean(emailLower && emailLower.includes('@'));
+
+  if (!cleanClientId && !hasValidEmail) {
+    return { ok: false, error: 'Valid mynyClientId or userEmail is required' };
+  }
+
+  let client: schema.Client | undefined;
+  if (cleanClientId) {
+    const [byId] = await database
+      .select()
+      .from(schema.clients)
+      .where(eq(schema.clients.id, cleanClientId))
+      .limit(1);
+    client = byId;
+  }
+
+  if (!client && hasValidEmail) {
+    const allClients = await database.select().from(schema.clients);
+    client = allClients.find(
+      (c) =>
+        c.status !== 'Archived' &&
+        (String(c.email || '').trim().toLowerCase() === emailLower ||
+          String(c.secondaryEmail || '').trim().toLowerCase() === emailLower)
+    );
+  }
+
+  if (!client) {
+    return { ok: false, error: 'Client not found' };
+  }
+
+  const nowIso = new Date().toISOString();
+  let goalsCount = 0;
+  let preferencesUpdated = false;
+  let feedbackSaved = false;
+
+  if (Array.isArray(payload.goals)) {
+    const existingRows = await database
+      .select()
+      .from(schema.clientGoals)
+      .where(eq(schema.clientGoals.clientId, client.id));
+    const existingById = new Map(existingRows.map((r) => [r.id, r]));
+    const incomingIds = new Set<string>();
+
+    for (const raw of payload.goals) {
+      const id = String(raw?.id || '').trim();
+      const title = String(raw?.title || '').trim().slice(0, 140);
+      if (!id || !title) continue;
+      incomingIds.add(id);
+
+      const prev = existingById.get(id);
+      const status = raw?.status === 'achieved' ? 'achieved' : 'active';
+      const incomingCoachNote = String(raw?.coachNote || '').trim().slice(0, 600);
+      const coachNote = incomingCoachNote || prev?.coachNote || '';
+      const createdAt = toIsoTimestamp(raw?.createdAt, prev?.createdAt || nowIso);
+      const updatedAt = toIsoTimestamp(raw?.updatedAt, nowIso);
+      const achievedAt =
+        status === 'achieved'
+          ? toIsoTimestamp(raw?.achievedAt, prev?.achievedAt || nowIso)
+          : null;
+
+      await database
+        .insert(schema.clientGoals)
+        .values({
+          id,
+          clientId: client.id,
+          title,
+          category: String(raw?.category || 'custom').trim().slice(0, 40) || 'custom',
+          presetKey: String(raw?.presetKey || '').trim().slice(0, 60),
+          targetDate: String(raw?.targetDate || '').trim().slice(0, 20),
+          notes: String(raw?.notes || '').trim().slice(0, 400),
+          coachNote,
+          status,
+          createdAt,
+          updatedAt,
+          achievedAt,
+        })
+        .onConflictDoUpdate({
+          target: schema.clientGoals.id,
+          set: {
+            title,
+            category: String(raw?.category || 'custom').trim().slice(0, 40) || 'custom',
+            presetKey: String(raw?.presetKey || '').trim().slice(0, 60),
+            targetDate: String(raw?.targetDate || '').trim().slice(0, 20),
+            notes: String(raw?.notes || '').trim().slice(0, 400),
+            coachNote,
+            status,
+            updatedAt,
+            achievedAt,
+          },
+        });
+      goalsCount += 1;
+    }
+
+    for (const prev of existingRows) {
+      if (!incomingIds.has(prev.id)) {
+        await database
+          .delete(schema.clientGoals)
+          .where(
+            and(
+              eq(schema.clientGoals.id, prev.id),
+              eq(schema.clientGoals.clientId, client.id)
+            )
+          );
+      }
+    }
+  }
+
+  if (payload.preferences && typeof payload.preferences === 'object') {
+    const weeklyTargetRaw = Number(payload.preferences.weeklyTarget ?? 0);
+    const weeklyTarget = Number.isFinite(weeklyTargetRaw)
+      ? Math.max(0, Math.min(7, Math.round(weeklyTargetRaw)))
+      : 0;
+    const enjoyTagsJson = JSON.stringify(sanitizeStringList(payload.preferences.enjoyTags));
+    const focusTagsJson = JSON.stringify(sanitizeStringList(payload.preferences.focusTags));
+    const notes = String(payload.preferences.notes || '').trim().slice(0, 600);
+    const updatedAt = toIsoTimestamp(payload.preferences.updatedAt, nowIso);
+
+    await database
+      .insert(schema.clientTrainingPreferences)
+      .values({
+        clientId: client.id,
+        weeklyTarget,
+        enjoyTagsJson,
+        focusTagsJson,
+        notes,
+        updatedAt,
+      })
+      .onConflictDoUpdate({
+        target: schema.clientTrainingPreferences.clientId,
+        set: {
+          weeklyTarget,
+          enjoyTagsJson,
+          focusTagsJson,
+          notes,
+          updatedAt,
+        },
+      });
+    preferencesUpdated = true;
+  }
+
+  if (payload.feedback && typeof payload.feedback === 'object' && payload.feedback.id) {
+    const fb = payload.feedback;
+    const fbId = String(fb.id).trim();
+    const moodAllowed = new Set(['loved', 'just_right', 'tough_good', 'niggle']);
+    const mood = moodAllowed.has(String(fb.mood || '')) ? String(fb.mood) : 'loved';
+    const typeAllowed = new Set(['inperson', 'virtual', 'pt', 'general']);
+    const sessionType = typeAllowed.has(String(fb.sessionType || ''))
+      ? String(fb.sessionType)
+      : 'general';
+    const testimonialConsent = fb.testimonialConsent ? 1 : 0;
+    const statusAllowed = new Set(['none', 'pending', 'approved', 'declined']);
+    const testimonialStatus = statusAllowed.has(String(fb.testimonialStatus || ''))
+      ? String(fb.testimonialStatus)
+      : testimonialConsent
+      ? 'pending'
+      : 'none';
+    const createdAt = toIsoTimestamp(fb.createdAt, nowIso);
+    const enjoyedTagsJson = JSON.stringify(sanitizeStringList(fb.enjoyedTags, 10));
+    const publicAuthorName = String(
+      fb.publicAuthorName || client.fullName.split(/\s+/)[0] || 'Member'
+    )
+      .trim()
+      .slice(0, 60);
+
+    await database
+      .insert(schema.clientFeedback)
+      .values({
+        id: fbId,
+        clientId: client.id,
+        clientName: client.fullName,
+        sessionKey: String(fb.sessionKey || '').trim().slice(0, 120),
+        sessionType,
+        sessionTitle: String(fb.sessionTitle || '').trim().slice(0, 140),
+        sessionDate: String(fb.sessionDate || '').trim().slice(0, 20),
+        mood,
+        comment: String(fb.comment || '').trim().slice(0, 1000),
+        enjoyedTagsJson,
+        testimonialConsent,
+        testimonialStatus,
+        publicAuthorName,
+        createdAt,
+      })
+      .onConflictDoUpdate({
+        target: schema.clientFeedback.id,
+        set: {
+          mood,
+          comment: String(fb.comment || '').trim().slice(0, 1000),
+          enjoyedTagsJson,
+          testimonialConsent,
+          testimonialStatus,
+          publicAuthorName,
+        },
+      });
+    feedbackSaved = true;
+  }
+
+  return {
+    ok: true,
+    clientId: client.id,
+    goalsCount,
+    preferencesUpdated,
+    feedbackSaved,
+  };
+}
+
+/**
+ * Pushes a coach note saved in MYNY Hub directly to the member's goal in Cloudflare D1.
+ */
+export async function pushGoalCoachNoteToCloudflare(
+  goalId: string,
+  clientId: string,
+  coachNote: string,
+  options: { fetchFn?: typeof fetch } = {}
+): Promise<{ skipped?: boolean; ok?: boolean; error?: string }> {
+  if (!isCloudflareSyncConfigured()) {
+    return { skipped: true };
+  }
+
+  const { siteUrl, secret } = getCloudflareSyncConfig();
+  const fetchImpl = options.fetchFn || fetch;
+  try {
+    const res = await fetchImpl(`${siteUrl}/api/sync/myny-goal-coach-note`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${secret}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        goalId: String(goalId || '').trim(),
+        mynyClientId: String(clientId || '').trim(),
+        coachNote: String(coachNote || '').trim().slice(0, 600),
+      }),
+      signal: AbortSignal.timeout(12_000),
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => `HTTP ${res.status}`);
+      return { ok: false, error: errText };
+    }
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Failed to sync coach note to website' };
+  }
 }

@@ -525,3 +525,61 @@ export const ptSessionPaymentLinks = sqliteTable('pt_session_payment_links', {
 
 export type PtSessionPaymentLink = typeof ptSessionPaymentLinks.$inferSelect;
 export type NewPtSessionPaymentLink = typeof ptSessionPaymentLinks.$inferInsert;
+
+// ---------------------------------------------------------------------------
+// 20. CLIENT GOALS, TRAINING PREFERENCES & SESSION FEEDBACK TABLES
+// Two-way synced with the Cloudflare Member Portal (max 3 live goals per client)
+// ---------------------------------------------------------------------------
+export const clientGoals = sqliteTable('client_goals', {
+  id: text('id').primaryKey(),
+  clientId: text('client_id').notNull(),
+  title: text('title').notNull(),
+  category: text('category').notNull().default('custom'),
+  presetKey: text('preset_key').notNull().default(''),
+  targetDate: text('target_date').notNull().default(''),
+  notes: text('notes').notNull().default(''),
+  coachNote: text('coach_note').notNull().default(''),
+  status: text('status').notNull().default('active'),
+  createdAt: text('created_at').default(sql`CURRENT_TIMESTAMP`).notNull(),
+  updatedAt: text('updated_at').default(sql`CURRENT_TIMESTAMP`).notNull(),
+  achievedAt: text('achieved_at'),
+}, (table) => ({
+  clientIdx: index('client_goals_client_idx').on(table.clientId),
+  statusIdx: index('client_goals_status_idx').on(table.status),
+}));
+
+export const clientTrainingPreferences = sqliteTable('client_training_preferences', {
+  clientId: text('client_id').primaryKey(),
+  weeklyTarget: integer('weekly_target').notNull().default(0),
+  enjoyTagsJson: text('enjoy_tags_json').notNull().default('[]'),
+  focusTagsJson: text('focus_tags_json').notNull().default('[]'),
+  notes: text('notes').notNull().default(''),
+  updatedAt: text('updated_at').default(sql`CURRENT_TIMESTAMP`).notNull(),
+});
+
+export const clientFeedback = sqliteTable('client_feedback', {
+  id: text('id').primaryKey(),
+  clientId: text('client_id').notNull(),
+  clientName: text('client_name').notNull(),
+  sessionKey: text('session_key').notNull().default(''),
+  sessionType: text('session_type').notNull().default('general'),
+  sessionTitle: text('session_title').notNull().default(''),
+  sessionDate: text('session_date').notNull().default(''),
+  mood: text('mood').notNull().default('loved'),
+  comment: text('comment').notNull().default(''),
+  enjoyedTagsJson: text('enjoyed_tags_json').notNull().default('[]'),
+  testimonialConsent: integer('testimonial_consent').notNull().default(0),
+  testimonialStatus: text('testimonial_status').notNull().default('none'),
+  publicAuthorName: text('public_author_name').notNull().default(''),
+  createdAt: text('created_at').default(sql`CURRENT_TIMESTAMP`).notNull(),
+}, (table) => ({
+  clientIdx: index('client_feedback_client_idx').on(table.clientId),
+  moodIdx: index('client_feedback_mood_idx').on(table.mood),
+}));
+
+export type ClientGoal = typeof clientGoals.$inferSelect;
+export type NewClientGoal = typeof clientGoals.$inferInsert;
+export type ClientTrainingPreference = typeof clientTrainingPreferences.$inferSelect;
+export type NewClientTrainingPreference = typeof clientTrainingPreferences.$inferInsert;
+export type ClientFeedbackRow = typeof clientFeedback.$inferSelect;
+export type NewClientFeedbackRow = typeof clientFeedback.$inferInsert;
