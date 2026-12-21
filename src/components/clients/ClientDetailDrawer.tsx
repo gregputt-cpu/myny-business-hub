@@ -23,7 +23,7 @@ import {
   Pencil,
   Trash2,
   Target,
-  UserX,
+  Archive,
   RotateCcw,
 } from 'lucide-react';
 import type { ActionItem } from '../../db/manusExtendedQueries';
@@ -64,7 +64,7 @@ const apiFetch = typeof window !== 'undefined' ? window.fetch : fetch;
 const isInactiveClient = (status?: string | null) =>
   status === 'Archived' || status === 'Inactive';
 const formatStatusLabel = (status?: string | null) =>
-  isInactiveClient(status) ? 'Inactive' : status || 'Active';
+  isInactiveClient(status) ? 'Archived' : status || 'Active';
 
 /**
  * Full UK date formatter (DD MMM YYYY, e.g. 21 Aug 2026, 15 Oct 2025)
@@ -992,7 +992,7 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
     const currentlyInactive = isInactiveClient(client.status);
     if (!currentlyInactive) {
       const confirmed = window.confirm(
-        `Mark ${client.fullName} as Inactive?\n\nAll their records, payments, sessions, and notes will be kept safely, but they will be hidden from your main client list and Website Admin.`
+        `Archive ${client.fullName}?\n\nAll their records, payments, sessions, and notes will be kept safely, but they will be hidden from your Clients 360° Directory, class registers, and Website Admin.`
       );
       if (!confirmed) return;
     }
@@ -1612,8 +1612,8 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
                     </>
                   ) : (
                     <>
-                      <UserX className="w-3 h-3" />
-                      <span>{isTogglingStatus ? 'Updating…' : 'Make Inactive'}</span>
+                      <Archive className="w-3 h-3" />
+                      <span>{isTogglingStatus ? 'Updating…' : 'Archive'}</span>
                     </>
                   )}
                 </button>
@@ -1638,13 +1638,13 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
           </div>
         </div>
 
-        {/* Inactive Client Banner */}
+        {/* Archived Client Banner */}
         {client && isInactiveClient(client.status) && (
           <div className="px-5 py-2.5 bg-slate-950/90 border-b border-slate-800 flex items-center justify-between gap-3 text-xs">
             <div className="flex items-center space-x-2 text-slate-300 min-w-0">
-              <UserX className="w-4 h-4 text-amber-400 shrink-0" />
+              <Archive className="w-4 h-4 text-slate-400 shrink-0" />
               <span>
-                <strong className="text-slate-100">Inactive client</strong> — hidden from your main list &amp; class registers. All history, payments, and notes are preserved.
+                <strong className="text-slate-100">Archived client</strong> — hidden from your Clients 360° Directory, class registers, and Website Admin. All history, payments, and notes are preserved.
               </span>
             </div>
             <button
@@ -1818,7 +1818,7 @@ export const ClientDetailDrawer: React.FC<ClientDetailDrawerProps> = ({
                 >
                   <option value="Active">Active</option>
                   <option value="Paused">Paused</option>
-                  <option value="Archived">Inactive (hidden from main list)</option>
+                  <option value="Archived">Archived (hidden from directory)</option>
                 </select>
               </div>
 
