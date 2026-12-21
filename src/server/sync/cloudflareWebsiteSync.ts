@@ -2457,6 +2457,179 @@ export async function confirmAlistairWednesdayDec23Virtual(
   };
 }
 
+/**
+ * One-time booking & confirmation for Nancy Hayes' Mon 21 Dec & Wed 23 Dec 2026 Virtual HIIT (£8 total):
+ * - Ensures both class_attendance rows exist in MYNY Hub
+ * - Reconciles her unmatched £8.00 Monzo transfer if already synced
+ * - Confirms MYNY-NANCYMON & MYNY-NANCYWED on Cloudflare so both Zoom link emails are sent & Member Portal unlocks
+ * - Deduplicates any synthetic payment row if the real £8 transfer was already matched
+ */
+export async function confirmNancyDec21AndDec23Virtual(
+  database = db
+): Promise<{
+  alreadyRan: boolean;
+  reconciledMyny?: boolean;
+  matchedPaymentId?: string | null;
+  cloudflareMatchedCount?: number;
+  cloudflareEmailsSent?: number;
+  error?: string;
+}> {
+  const migrationKey = 'migration_confirm_nancy_mon_wed_2026_12_21_v1';
+  const already = await getSyncStateValue(migrationKey, database).catch(() => null);
+  if (already) {
+    return { alreadyRan: true };
+  }
+
+  const clientId = 'a2483504-d556-4395-b209-69faa606d0c2';
+  const monClassId = '1a6c675d-6c11-46e3-bf7e-58a1d3b6479e';
+  const wedClassId = 'd4ac8f10-f166-41d7-a0fc-a416500c91b1';
+  const nowIso = new Date().toISOString();
+
+  // 1. Ensure both class_attendance rows exist
+  const ensureAtt = async (classId: string): Promise<string> => {
+    const [existing] = await database
+      .select()
+      .from(schema.classAttendance)
+      .where(
+        and(
+          eq(schema.classAttendance.clientId, clientId),
+          eq(schema.classAttendance.classId, classId)
+        )
+      )
+      .limit(1);
+    if (existing) return existing.id;
+    const id = crypto.randomUUID();
+    await database.insert(schema.classAttendance).values({
+      id,
+      clientId,
+      classId,
+      attended: false,
+      paymentMode: 'SINGLE_MONZO',
+      chargedPence: 400,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+    return id;
+  };
+
+  const monAttId = await ensureAtt(monClassId);
+  const wedAttId = await ensureAtt(wedClassId);
+
+  // 2. Find & reconcile Nancy's unmatched £8.00 Monzo payment if present
+  const eightPoundPayments = await database
+    .select()
+    .from(schema.payments)
+    .where(eq(schema.payments.amountPence, 800));
+
+  const nancyPay =
+    eightPoundPayments.find((p) => {
+      const unassigned = !p.clientId || p.allocationCategory === 'UNASSIGNED';
+      const recent = String(p.paidAt || '') >= '2026-12-20';
+      const hay = `${p.monzoCounterpartyName || ''} ${p.monzoDescription || ''} ${p.notes || ''}`;
+      return unassigned && recent && /nancy|hayes/i.test(hay);
+    }) || null;
+
+  let reconciledMyny = false;
+  let realTxId = '';
+  if (nancyPay) {
+    realTxId = String(nancyPay.monzoTransactionId || nancyPay.id);
+    await reconcileMonzoTransaction(
+      {
+        paymentId: nancyPay.id,
+        clientId,
+        allocationCategory: 'SINGLE_CLASS',
+        linkedClassAttendanceIds: [monAttId, wedAttId],
+        notes: 'Monzo Class Payment · Mon 21 Dec & Wed 23 Dec Virtual HIIT',
+      },
+      database
+    );
+    reconciledMyny = true;
+  }
+
+  // 3. Confirm both intents on Cloudflare so bookings unlock & Zoom emails go out
+  const monTxKey = realTxId || 'nancy_mon_2026_12_21';
+  const wedTxKey = realTxId ? `${realTxId}_wed` : 'nancy_wed_2026_12_23';
+  let cloudflareMatchedCount = 0;
+  let cloudflareEmailsSent = 0;
+  let error: string | undefined;
+
+  if (isCloudflareSyncConfigured()) {
+    const { siteUrl, secret } = getCloudflareSyncConfig();
+    try {
+      const res = await fetch(`${siteUrl}/api/sync/myny-monzo-transactions`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${secret}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          transactions: [
+            {
+              transactionId: monTxKey,
+              amountPence: 400,
+              payerName: 'Nancy Hayes',
+              description: 'MYNY-NANCYMON',
+              transactionDate: '2026-12-21',
+              transactionTime: '06:30:00',
+            },
+            {
+              transactionId: wedTxKey,
+              amountPence: 400,
+              payerName: 'Nancy Hayes',
+              description: 'MYNY-NANCYWED',
+              transactionDate: '2026-12-21',
+              transactionTime: '06:30:01',
+            },
+          ],
+        }),
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!res.ok) {
+        error = await res.text().catch(() => `HTTP ${res.status}`);
+      } else {
+        const json = (await res.json()) as any;
+        cloudflareMatchedCount = Number(json?.matchedCount || 0);
+        const matchedArr = Array.isArray(json?.matched) ? json.matched : [];
+        cloudflareEmailsSent = matchedArr.filter((m: any) => Boolean(m?.emailSent)).length;
+      }
+    } catch (err: any) {
+      error = err?.message || 'Cloudflare Nancy booking confirmation failed';
+    }
+  }
+
+  // Deduplication guard: if the real £8 transfer was already linked, remove any synthetic wedTxKey payment row
+  if (reconciledMyny && nancyPay) {
+    try {
+      const [dup] = await database
+        .select()
+        .from(schema.payments)
+        .where(eq(schema.payments.monzoTransactionId, wedTxKey))
+        .limit(1);
+      if (dup && dup.id !== nancyPay.id) {
+        await database
+          .update(schema.classAttendance)
+          .set({ linkedPaymentId: nancyPay.id, updatedAt: nowIso })
+          .where(eq(schema.classAttendance.linkedPaymentId, dup.id));
+        await database.delete(schema.payments).where(eq(schema.payments.id, dup.id));
+      }
+    } catch {
+      // Ignore cleanup issues if dup doesn't exist
+    }
+  }
+
+  await setSyncStateValue(migrationKey, nowIso, database);
+  await pushCloudflareClassSnapshot(database, { force: true }).catch(() => null);
+
+  return {
+    alreadyRan: false,
+    reconciledMyny,
+    matchedPaymentId: nancyPay?.id || null,
+    cloudflareMatchedCount,
+    cloudflareEmailsSent,
+    error,
+  };
+}
+
 export interface IncomingCloudflareGoalItem {
   id: string;
   title: string;

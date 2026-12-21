@@ -16,6 +16,7 @@ import { cleanupDuplicateUnmatchedMonzoSheetRows } from './sync/monzoSheetDirect
 import { repairJoMeridithBackdatedSeries } from './sync/googleCalendarDirect.js';
 import {
   confirmAlistairWednesdayDec23Virtual,
+  confirmNancyDec21AndDec23Virtual,
   renameRachelTomlinsToTomkins,
   repairSarahCoyleFinancesAndRates,
   resetJaneLewisMislinkedProfile,
@@ -248,6 +249,15 @@ server.listen(port, '0.0.0.0', async () => {
   if (alistairWed && !alistairWed.alreadyRan) {
     console.log(
       `[Migration] Alistair Wednesday 23 Dec Virtual HIIT confirm complete (reconciledMyny=${Boolean(alistairWed.reconciledMyny)}, cloudflareMatchedCount=${alistairWed.cloudflareMatchedCount || 0}, cloudflareEmailSent=${Boolean(alistairWed.cloudflareEmailSent)}${alistairWed.error ? `, error=${alistairWed.error}` : ''})`
+    );
+  }
+  const nancyMonWed = await confirmNancyDec21AndDec23Virtual().catch((err) => {
+    console.error('[Migration] Nancy Mon & Wed Virtual HIIT confirm failed:', err);
+    return null;
+  });
+  if (nancyMonWed && !nancyMonWed.alreadyRan) {
+    console.log(
+      `[Migration] Nancy Mon 21 & Wed 23 Dec Virtual HIIT confirm complete (reconciledMyny=${Boolean(nancyMonWed.reconciledMyny)}, matchedPaymentId=${nancyMonWed.matchedPaymentId || 'none'}, cloudflareMatchedCount=${nancyMonWed.cloudflareMatchedCount || 0}, cloudflareEmailsSent=${nancyMonWed.cloudflareEmailsSent || 0}${nancyMonWed.error ? `, error=${nancyMonWed.error}` : ''})`
     );
   }
   ensureBackgroundSyncStarted();
