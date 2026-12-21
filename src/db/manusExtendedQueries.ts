@@ -1079,6 +1079,7 @@ export async function reconcileBankTransactionToClient(
     linkedClassAttendanceIds?: string[] | null;
     linkedPtSessionIds?: string[] | null;
     bookAndLinkClass?: BookAndLinkClassInput | null;
+    bookAndLinkClasses?: BookAndLinkClassInput[] | null;
     autoWriteOffFeePence?: number;
     feeWriteOffReason?: string;
   },
@@ -1119,28 +1120,31 @@ export async function reconcileBankTransactionToClient(
     : undefined;
   let effectiveSingleClassId = input.linkedClassAttendanceId ?? null;
 
-  const isWeeklyBundleSelection = Boolean(
-    input.bookAndLinkClass?.weeklyBundleKind || input.bookAndLinkClass?.weeklyBundleId
-  );
+  const allBookInputs: BookAndLinkClassInput[] = [
+    ...(input.bookAndLinkClass ? [input.bookAndLinkClass] : []),
+    ...(Array.isArray(input.bookAndLinkClasses) ? input.bookAndLinkClasses : []),
+  ];
+  const weeklyBundleEntry =
+    allBookInputs.find((b) => Boolean(b?.weeklyBundleKind || b?.weeklyBundleId)) || null;
+  const isWeeklyBundleSelection = Boolean(weeklyBundleEntry);
 
-  if (
-    !isWeeklyBundleSelection &&
-    input.bookAndLinkClass &&
-    (input.bookAndLinkClass.groupClassId || input.bookAndLinkClass.virtualClassDate)
-  ) {
-    const bookedAttendanceId = await resolveOrCreateBookedClassAttendance(
-      {
-        clientId: input.clientId,
-        paymentMethod: 'MONZO_TRANSFER',
-        bookAndLinkClass: input.bookAndLinkClass,
-      },
-      database
-    );
-    effectiveClassIds = Array.from(
-      new Set([...(effectiveClassIds || []), bookedAttendanceId])
-    );
-    if (!effectiveSingleClassId) {
-      effectiveSingleClassId = bookedAttendanceId;
+  if (!isWeeklyBundleSelection && allBookInputs.length > 0) {
+    for (const entry of allBookInputs) {
+      if (!entry?.groupClassId && !entry?.virtualClassDate) continue;
+      const bookedAttendanceId = await resolveOrCreateBookedClassAttendance(
+        {
+          clientId: input.clientId,
+          paymentMethod: 'MONZO_TRANSFER',
+          bookAndLinkClass: entry,
+        },
+        database
+      );
+      effectiveClassIds = Array.from(
+        new Set([...(effectiveClassIds || []), bookedAttendanceId])
+      );
+      if (!effectiveSingleClassId) {
+        effectiveSingleClassId = bookedAttendanceId;
+      }
     }
   }
 
@@ -1213,9 +1217,9 @@ export async function reconcileBankTransactionToClient(
       linkedPtSessionIds: input.linkedPtSessionIds,
       weeklyBundleTarget: isWeeklyBundleSelection
         ? {
-            kind: input.bookAndLinkClass?.weeklyBundleKind ?? null,
-            isoWeekKey: input.bookAndLinkClass?.weeklyBundleWeekKey ?? null,
-            bundleId: input.bookAndLinkClass?.weeklyBundleId ?? null,
+            kind: weeklyBundleEntry?.weeklyBundleKind ?? null,
+            isoWeekKey: weeklyBundleEntry?.weeklyBundleWeekKey ?? null,
+            bundleId: weeklyBundleEntry?.weeklyBundleId ?? null,
           }
         : null,
       autoWriteOffFeePence: input.autoWriteOffFeePence,

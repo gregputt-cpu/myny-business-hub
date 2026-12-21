@@ -514,7 +514,17 @@ export const FinancesScreen: React.FC<FinancesScreenProps> = ({
     return remaining.some((i) => !isItemLongevity(i));
   }, [monzoQueue, reconcileItem]);
 
-  const handleModalReconciled = (reconciledPaymentId?: string, advanceToNext?: boolean) => {
+  const handleModalReconciled = (
+    reconciledPaymentId?: string,
+    advanceToNext?: boolean,
+    feedbackMessage?: string | null
+  ) => {
+    if (feedbackMessage) {
+      setMonzoFeedback(feedbackMessage);
+      setTimeout(() => {
+        setMonzoFeedback((curr) => (curr === feedbackMessage ? null : curr));
+      }, 6000);
+    }
     if (!reconciledPaymentId) {
       void fetchFinanceData(selectedPeriod);
       return;

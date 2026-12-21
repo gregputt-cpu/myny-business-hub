@@ -1,11 +1,21 @@
 import crypto from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
-import { and, desc, eq, gt, gte } from 'drizzle-orm';
+import { and, desc, eq, gt, gte, inArray, isNull, ne } from 'drizzle-orm';
 import { formatInTimeZone, fromZonedTime } from 'date-fns-tz';
 import { db, runInDbTransaction } from '../../db/index.js';
 import * as schema from '../../db/schema.js';
-import { ensureVirtualHiitGroupClass } from '../../db/queries.js';
-import { reconcileMonzoTransaction } from '../../db/financeQueries.js';
+import {
+  ensureVirtualHiitGroupClass,
+  type BookAndLinkClassInput,
+} from '../../db/queries.js';
+import {
+  buildMatcherClientsWithHistoricalAliases,
+  reconcileMonzoTransaction,
+} from '../../db/financeQueries.js';
+import {
+  matchPayeeAndSuggestAllocation,
+  normalizePayeeName,
+} from '../../integrations/monzo.js';
 import {
   getSyncStateValue,
   setSyncStateValue,
@@ -2953,4 +2963,874 @@ export async function pushGoalCoachNoteToCloudflare(
   } catch (err: any) {
     return { ok: false, error: err?.message || 'Failed to sync coach note to website' };
   }
+}
+
+export interface DirectVirtualSyncResult {
+  ok: boolean;
+  skipped?: boolean;
+  itemType?: string;
+  weekMondayYmd?: string;
+  unlockedInPortal?: boolean;
+  bookedCount?: number;
+  bookedClassIds?: string[];
+  toEmail?: string;
+  emailSent?: boolean;
+  emailSkippedReason?: string;
+  emailError?: string;
+  error?: string;
+}
+
+export interface DirectVirtualClassPayload {
+  classDate: string;
+  title?: string;
+  startTime?: string;
+  amountGbp?: number;
+}
+
+/**
+ * Unlocks direct Virtual HIIT bookings or a Virtual Weekly Pass in Cloudflare D1
+ * and sends the Zoom confirmation email(s) via Resend.
+ */
+export async function pushDirectVirtualBookingToCloudflare(
+  params: {
+    mynyClientId: string;
+    userEmail?: string | null;
+    userName?: string | null;
+    monzoTxId?: string | null;
+    paymentMethod?: string;
+    amountGbp?: number;
+    sendEmail?: boolean;
+    itemType: 'virtual' | 'virtual_multi' | 'pass';
+    weekMondayYmd?: string | null;
+    classes?: DirectVirtualClassPayload[];
+  },
+  options: { fetchFn?: typeof fetch } = {}
+): Promise<DirectVirtualSyncResult> {
+  if (!isCloudflareSyncConfigured()) {
+    return { ok: false, skipped: true, emailSkippedReason: 'cloudflare_not_configured' };
+  }
+
+  const { siteUrl, secret } = getCloudflareSyncConfig();
+  const fetchImpl = options.fetchFn || fetch;
+  try {
+    const res = await fetchImpl(`${siteUrl}/api/sync/myny-direct-virtual-booking`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${secret}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        mynyClientId: String(params.mynyClientId || '').trim(),
+        userEmail: String(params.userEmail || '').trim().toLowerCase(),
+        userName: String(params.userName || '').trim(),
+        monzoTxId: String(params.monzoTxId || '').trim(),
+        paymentMethod: params.paymentMethod || 'Monzo Direct',
+        amountGbp: Number(params.amountGbp || 0),
+        sendEmail: params.sendEmail !== false,
+        itemType: params.itemType,
+        ...(params.weekMondayYmd ? { weekMondayYmd: params.weekMondayYmd } : {}),
+        ...(Array.isArray(params.classes) ? { classes: params.classes } : {}),
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const data: any = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: String(data?.error || `HTTP ${res.status}`),
+      };
+    }
+    return {
+      ok: true,
+      itemType: data?.itemType,
+      weekMondayYmd: data?.weekMondayYmd,
+      unlockedInPortal: Boolean(data?.unlockedInPortal),
+      bookedCount: Number(data?.bookedCount || 0),
+      bookedClassIds: Array.isArray(data?.bookedClassIds) ? data.bookedClassIds : undefined,
+      toEmail: data?.toEmail || '',
+      emailSent: Boolean(data?.emailSent),
+      emailSkippedReason: data?.emailSkippedReason || '',
+      emailError: data?.emailError || '',
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      error: err?.message || 'Network error syncing virtual booking to Cloudflare',
+    };
+  }
+}
+
+/**
+ * Inspects a newly reconciled Monzo payment's class/bundle selection.
+ * If it includes a Virtual Weekly Pass or any upcoming Virtual HIIT class(es),
+ * pushes the booking to Cloudflare Member Portal and sends the Zoom email(s).
+ */
+export async function syncReconciledVirtualSelectionToCloudflare(
+  params: {
+    clientId: string;
+    paymentId?: string | null;
+    monzoTxId?: string | null;
+    amountPence: number;
+    bookAndLinkClass?: BookAndLinkClassInput | null;
+    bookAndLinkClasses?: BookAndLinkClassInput[] | null;
+    linkedClassAttendanceIds?: string[];
+    sendEmail?: boolean;
+  },
+  database = db,
+  options: { fetchFn?: typeof fetch } = {}
+): Promise<DirectVirtualSyncResult | null> {
+  const allBookInputs: BookAndLinkClassInput[] = [
+    ...(params.bookAndLinkClass ? [params.bookAndLinkClass] : []),
+    ...(Array.isArray(params.bookAndLinkClasses) ? params.bookAndLinkClasses : []),
+  ];
+
+  const virtualPassInput = allBookInputs.find((b) => b?.weeklyBundleKind === 'VIRTUAL') || null;
+  const hasAnyBookInput = allBookInputs.length > 0;
+  const linkedAttIds = Array.isArray(params.linkedClassAttendanceIds)
+    ? params.linkedClassAttendanceIds.filter(Boolean)
+    : [];
+
+  if (!virtualPassInput && !hasAnyBookInput && linkedAttIds.length === 0) {
+    return null;
+  }
+
+  const [client] = await database
+    .select({
+      id: schema.clients.id,
+      fullName: schema.clients.fullName,
+      email: schema.clients.email,
+    })
+    .from(schema.clients)
+    .where(eq(schema.clients.id, params.clientId))
+    .limit(1);
+
+  if (!client) return null;
+
+  const txRef = String(params.monzoTxId || params.paymentId || '').trim();
+
+  if (virtualPassInput) {
+    const rawWeek = virtualPassInput.weeklyBundleWeekKey || getTargetIsoWeekKeyForPaymentDate(new Date());
+    const baseWeek = parseWeeklyBundleKey(rawWeek).baseIsoWeekKey;
+    const weekMondayYmd = isoWeekKeyToMondayYmd(baseWeek) || undefined;
+    return pushDirectVirtualBookingToCloudflare(
+      {
+        mynyClientId: client.id,
+        userEmail: client.email,
+        userName: client.fullName,
+        monzoTxId: txRef,
+        amountGbp: Number(params.amountPence || 1000) / 100,
+        sendEmail: params.sendEmail !== false,
+        itemType: 'pass',
+        weekMondayYmd,
+      },
+      options
+    );
+  }
+
+  // Collect upcoming virtual classes from both explicit book inputs and linked attendance rows
+  const virtualClassesByDate = new Map<string, DirectVirtualClassPayload>();
+  const nowMinus24hMs = Date.now() - 24 * 60 * 60 * 1000;
+
+  for (const entry of allBookInputs) {
+    if (!entry) continue;
+    let classDate = String(entry.virtualClassDate || '').trim();
+    let title = String(entry.title || '').trim();
+    let startTime = String(entry.startTime || '07:00').trim();
+    let isVirtual = isVirtualHiitClass(title) || Boolean(!entry.groupClassId && classDate);
+
+    if (entry.groupClassId) {
+      const [gc] = await database
+        .select()
+        .from(schema.groupClasses)
+        .where(eq(schema.groupClasses.id, entry.groupClassId))
+        .limit(1);
+      if (gc) {
+        isVirtual = isVirtualHiitClass(gc.title);
+        if (isVirtual) {
+          classDate = formatInTimeZone(new Date(gc.startDatetime), 'Europe/London', 'yyyy-MM-dd');
+          startTime = formatInTimeZone(new Date(gc.startDatetime), 'Europe/London', 'HH:mm');
+          title = gc.title;
+        }
+      }
+    }
+
+    if (isVirtual && /^\d{4}-\d{2}-\d{2}$/.test(classDate)) {
+      virtualClassesByDate.set(classDate, {
+        classDate,
+        title: title || 'Virtual HIIT & Strength',
+        startTime: /^\d{2}:\d{2}$/.test(startTime) ? startTime : '07:00',
+        amountGbp: entry.chargedPence && entry.chargedPence > 0 ? entry.chargedPence / 100 : 4,
+      });
+    }
+  }
+
+  if (linkedAttIds.length > 0) {
+    const attRows = await database
+      .select({
+        attId: schema.classAttendance.id,
+        chargedPence: schema.classAttendance.chargedPence,
+        classTitle: schema.groupClasses.title,
+        startDatetime: schema.groupClasses.startDatetime,
+      })
+      .from(schema.classAttendance)
+      .innerJoin(schema.groupClasses, eq(schema.classAttendance.classId, schema.groupClasses.id))
+      .where(inArray(schema.classAttendance.id, linkedAttIds));
+
+    for (const row of attRows) {
+      if (!isVirtualHiitClass(row.classTitle)) continue;
+      const startMs = new Date(row.startDatetime).getTime();
+      if (Number.isNaN(startMs) || startMs < nowMinus24hMs) continue;
+      const classDate = formatInTimeZone(new Date(startMs), 'Europe/London', 'yyyy-MM-dd');
+      const startTime = formatInTimeZone(new Date(startMs), 'Europe/London', 'HH:mm');
+      if (!virtualClassesByDate.has(classDate)) {
+        virtualClassesByDate.set(classDate, {
+          classDate,
+          title: row.classTitle,
+          startTime,
+          amountGbp: row.chargedPence > 0 ? row.chargedPence / 100 : 4,
+        });
+      }
+    }
+  }
+
+  const virtualClasses = Array.from(virtualClassesByDate.values()).sort((a, b) =>
+    a.classDate.localeCompare(b.classDate)
+  );
+  if (virtualClasses.length === 0) {
+    return null;
+  }
+
+  return pushDirectVirtualBookingToCloudflare(
+    {
+      mynyClientId: client.id,
+      userEmail: client.email,
+      userName: client.fullName,
+      monzoTxId: txRef,
+      amountGbp: Number(params.amountPence || 0) / 100,
+      sendEmail: params.sendEmail !== false,
+      itemType: virtualClasses.length === 1 ? 'virtual' : 'virtual_multi',
+      classes: virtualClasses,
+    },
+    options
+  );
+}
+
+const AUTO_DIRECT_VIRTUAL_CUTOVER_KEY = 'auto_direct_virtual_started_at';
+
+function hasUnambiguousClientMatch(
+  counterpartyName: string | undefined,
+  description: string,
+  amountPence: number,
+  matcherClients: Array<{
+    id: string;
+    fullName: string;
+    ptRatePence: number;
+    serviceType?: string | null;
+    monzoPayeeAliases: string[] | null;
+  }>
+): { clientId: string; clientName: string; confidence: 'EXACT_ALIAS' | 'PARTIAL_NAME' } | null {
+  const suggestion = matchPayeeAndSuggestAllocation(
+    counterpartyName,
+    description,
+    amountPence,
+    matcherClients
+  );
+  if (
+    !suggestion ||
+    !suggestion.clientId ||
+    (suggestion.confidence !== 'EXACT_ALIAS' && suggestion.confidence !== 'PARTIAL_NAME')
+  ) {
+    return null;
+  }
+
+  const normCounterparty = normalizePayeeName(counterpartyName || '');
+  const normDesc = normalizePayeeName(description || '');
+
+  // Double-check exact alias uniqueness across all active clients
+  if (suggestion.confidence === 'EXACT_ALIAS') {
+    const aliasMatches = matcherClients.filter((c) => {
+      const aliases = (c.monzoPayeeAliases || []).map(normalizePayeeName).filter(Boolean);
+      return (
+        (normCounterparty && aliases.includes(normCounterparty)) ||
+        (normDesc.length >= 4 && aliases.includes(normDesc))
+      );
+    });
+    if (aliasMatches.length !== 1 || aliasMatches[0].id !== suggestion.clientId) {
+      return null;
+    }
+    return {
+      clientId: suggestion.clientId,
+      clientName: suggestion.clientName || '',
+      confidence: 'EXACT_ALIAS',
+    };
+  }
+
+  // For PARTIAL_NAME, require either unambiguous full-name match OR unambiguous surname+first/initial corroboration
+  // (never auto-book on a bare surname-only match for common names when another client shares tokens)
+  const fullNameMatches = matcherClients.filter((c) => {
+    const normClient = normalizePayeeName(c.fullName);
+    if (normClient.length < 5) return false;
+    return (
+      (normCounterparty && normCounterparty.includes(normClient)) ||
+      (normDesc && normDesc.includes(normClient))
+    );
+  });
+  if (fullNameMatches.length === 1 && fullNameMatches[0].id === suggestion.clientId) {
+    return {
+      clientId: suggestion.clientId,
+      clientName: suggestion.clientName || '',
+      confidence: 'PARTIAL_NAME',
+    };
+  }
+
+  // Check surname + first name (or initial) uniqueness
+  const combinedTokens = `${normCounterparty} ${normDesc}`.split(' ').filter(Boolean);
+  const target = matcherClients.find((c) => c.id === suggestion.clientId);
+  if (!target) return null;
+  const tokens = normalizePayeeName(target.fullName).split(' ').filter(Boolean);
+  if (tokens.length < 2) return null;
+  const surname = tokens[tokens.length - 1];
+  const firstName = tokens[0];
+  if (surname.length < 3 || firstName.length < 2) return null;
+  const hasSurname = combinedTokens.includes(surname);
+  const hasFirst =
+    combinedTokens.includes(firstName) ||
+    combinedTokens.some((t) => t.length === 1 && t === firstName[0]);
+  if (!hasSurname || !hasFirst) return null;
+
+  // Ensure no other active client also has surname + firstName/initial match
+  const otherCorroborated = matcherClients.filter((c) => {
+    if (c.id === target.id) return false;
+    const ot = normalizePayeeName(c.fullName).split(' ').filter(Boolean);
+    if (ot.length < 2) return false;
+    const oSur = ot[ot.length - 1];
+    const oFirst = ot[0];
+    return (
+      combinedTokens.includes(oSur) &&
+      (combinedTokens.includes(oFirst) ||
+        combinedTokens.some((t) => t.length === 1 && t === oFirst[0]))
+    );
+  });
+  if (otherCorroborated.length > 0) return null;
+
+  return {
+    clientId: target.id,
+    clientName: target.fullName,
+    confidence: 'PARTIAL_NAME',
+  };
+}
+
+/**
+ * Option 1: Auto-matches, books, and emails Zoom links for fresh direct Monzo transfers
+ * (£4 single, £8 two-class, £10 weekly pass) from established Virtual HIIT regulars
+ * who send money directly without clicking through the website checkout.
+ */
+export async function autoProcessDirectVirtualMonzoTransfers(
+  database = db,
+  options: {
+    nowMs?: number;
+    fetchFn?: typeof fetch;
+    ignoreCutoverForTests?: boolean;
+  } = {}
+): Promise<{
+  initializedCutover?: boolean;
+  processedCount: number;
+  skippedCount: number;
+  items: Array<{
+    paymentId: string;
+    clientId: string;
+    clientName: string;
+    amountPence: number;
+    action: string;
+    emailSent: boolean;
+    error?: string;
+  }>;
+}> {
+  const nowMs = options.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  // Guard 1: Initialize cutover timestamp on first run so existing backlog is NEVER touched
+  const storedCutover = await getSyncStateValue(AUTO_DIRECT_VIRTUAL_CUTOVER_KEY, database).catch(
+    () => null
+  );
+  if (!storedCutover && !options.ignoreCutoverForTests) {
+    await setSyncStateValue(AUTO_DIRECT_VIRTUAL_CUTOVER_KEY, nowIso, database);
+    return { initializedCutover: true, processedCount: 0, skippedCount: 0, items: [] };
+  }
+
+  const cutoverMs = storedCutover && !options.ignoreCutoverForTests ? new Date(storedCutover).getTime() : 0;
+  const freshSinceMs = Math.max(
+    Number.isFinite(cutoverMs) ? cutoverMs : 0,
+    nowMs - 48 * 60 * 60 * 1000
+  );
+
+  // Load candidate unassigned £4 / £8 / £10 Monzo transfers
+  const candidatePayments = await database
+    .select()
+    .from(schema.payments)
+    .where(
+      and(
+        isNull(schema.payments.clientId),
+        eq(schema.payments.allocationCategory, 'UNASSIGNED'),
+        eq(schema.payments.method, 'MONZO_TRANSFER'),
+        inArray(schema.payments.amountPence, [400, 800, 1000])
+      )
+    );
+
+  if (candidatePayments.length === 0) {
+    return { processedCount: 0, skippedCount: 0, items: [] };
+  }
+
+  const freshPayments = candidatePayments.filter((p) => {
+    const paidMs = new Date(p.paidAt).getTime();
+    if (Number.isNaN(paidMs) || paidMs < freshSinceMs) return false;
+    const hay = `${p.monzoDescription || ''} ${p.notes || ''}`;
+    if (/MYNY-[A-Z0-9]{4,10}/i.test(hay)) return false; // belongs to website intent flow
+    return true;
+  });
+
+  if (freshPayments.length === 0) {
+    return { processedCount: 0, skippedCount: candidatePayments.length, items: [] };
+  }
+
+  // Load active clients & matcher aliases
+  const allClients = await database.select().from(schema.clients);
+  const activeClients = allClients.filter((c) => {
+    const st = String(c.status || 'ACTIVE').trim().toUpperCase();
+    return st !== 'ARCHIVED' && st !== 'INACTIVE';
+  });
+  const activeClientById = new Map(activeClients.map((c) => [c.id, c]));
+
+  const matcherClients = await buildMatcherClientsWithHistoricalAliases(
+    activeClients.map((c) => ({
+      id: c.id,
+      fullName: c.fullName,
+      ptRatePence: c.ptRatePence,
+      serviceType: c.serviceType,
+      monzoPayeeAliases: (c.monzoPayeeAliases as string[]) || [],
+    })),
+    database
+  );
+
+  // Load upcoming scheduled Virtual HIIT classes (next 10 days from group_classes + gcal cache)
+  const upcomingVirtualByDate = new Map<
+    string,
+    {
+      groupClassId: string | null;
+      title: string;
+      classDate: string;
+      startTime: string;
+      startMs: number;
+      isoWeekKey: string;
+    }
+  >();
+
+  const gcRows = await database
+    .select()
+    .from(schema.groupClasses)
+    .where(ne(schema.groupClasses.status, 'CANCELLED'));
+
+  const windowStartMs = nowMs - 15 * 60 * 1000;
+  const windowEndMs = nowMs + 10 * 86400000;
+
+  for (const gc of gcRows) {
+    if (!isVirtualHiitClass(gc.title)) continue;
+    const startMs = new Date(gc.startDatetime).getTime();
+    if (Number.isNaN(startMs) || startMs < windowStartMs || startMs > windowEndMs) continue;
+    const classDate = formatInTimeZone(new Date(startMs), 'Europe/London', 'yyyy-MM-dd');
+    const startTime = formatInTimeZone(new Date(startMs), 'Europe/London', 'HH:mm');
+    upcomingVirtualByDate.set(classDate, {
+      groupClassId: gc.id,
+      title: gc.title,
+      classDate,
+      startTime,
+      startMs,
+      isoWeekKey: getISOWeekKey(`${classDate}T12:00:00Z`),
+    });
+  }
+
+  const rawGcalVirtuals = await getSyncStateValue('gcal_virtual_classes_json', database).catch(
+    () => null
+  );
+  if (rawGcalVirtuals) {
+    try {
+      const parsed = JSON.parse(rawGcalVirtuals);
+      if (Array.isArray(parsed)) {
+        for (const vc of parsed) {
+          const classDate = String(vc?.classDate || '').trim();
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(classDate) || upcomingVirtualByDate.has(classDate)) {
+            continue;
+          }
+          const startTimeRaw = String(vc?.startTime || '07:00').trim();
+          const startTime = /^\d{2}:\d{2}$/.test(startTimeRaw) ? startTimeRaw : '07:00';
+          const startIso = fromZonedTime(`${classDate}T${startTime}:00`, 'Europe/London').toISOString();
+          const startMs = new Date(startIso).getTime();
+          if (Number.isNaN(startMs) || startMs < windowStartMs || startMs > windowEndMs) continue;
+          upcomingVirtualByDate.set(classDate, {
+            groupClassId: null,
+            title: String(vc?.title || 'Virtual HIIT & Strength'),
+            classDate,
+            startTime,
+            startMs,
+            isoWeekKey: getISOWeekKey(`${classDate}T12:00:00Z`),
+          });
+        }
+      }
+    } catch {
+      // ignore malformed gcal cache
+    }
+  }
+
+  const upcomingVirtualList = Array.from(upcomingVirtualByDate.values()).sort(
+    (a, b) => a.startMs - b.startMs
+  );
+
+  // Build gc lookup for client history checks
+  const gcById = new Map(gcRows.map((g) => [g.id, g]));
+  const items: Array<{
+    paymentId: string;
+    clientId: string;
+    clientName: string;
+    amountPence: number;
+    action: string;
+    emailSent: boolean;
+    error?: string;
+  }> = [];
+  let skippedCount = candidatePayments.length - freshPayments.length;
+
+  for (const payment of freshPayments) {
+    // Verify linked bank_transaction is still UNMATCHED (if linked)
+    if (payment.bankTransactionId) {
+      const [bt] = await database
+        .select({ matchStatus: schema.bankTransactions.matchStatus })
+        .from(schema.bankTransactions)
+        .where(eq(schema.bankTransactions.id, payment.bankTransactionId))
+        .limit(1);
+      if (bt && bt.matchStatus !== 'UNMATCHED') {
+        skippedCount++;
+        continue;
+      }
+    }
+
+    const match = hasUnambiguousClientMatch(
+      payment.monzoCounterpartyName || undefined,
+      payment.monzoDescription || '',
+      payment.amountPence,
+      matcherClients
+    );
+    if (!match) {
+      skippedCount++;
+      continue;
+    }
+
+    const client = activeClientById.get(match.clientId);
+    if (!client || !client.email || !client.email.includes('@')) {
+      skippedCount++;
+      continue;
+    }
+
+    // Load client class history & weekly bundles
+    const [attRows, bundleRows] = await Promise.all([
+      database
+        .select()
+        .from(schema.classAttendance)
+        .where(eq(schema.classAttendance.clientId, client.id)),
+      database
+        .select()
+        .from(schema.weeklyClassBundles)
+        .where(eq(schema.weeklyClassBundles.clientId, client.id)),
+    ]);
+
+    const descMentionsVirtual = /\b(virtual|zoom|hiit|online)\b/i.test(
+      `${payment.monzoDescription || ''} ${payment.notes || ''}`
+    );
+
+    const hasVirtualBundle = bundleRows.some(
+      (b) => parseWeeklyBundleKey(b.isoWeekKey).kind === 'VIRTUAL'
+    );
+    const activeVirtualBundleWeeks = new Set(
+      bundleRows
+        .filter((b) => parseWeeklyBundleKey(b.isoWeekKey).kind === 'VIRTUAL' && Boolean(b.paymentId))
+        .map((b) => parseWeeklyBundleKey(b.isoWeekKey).baseIsoWeekKey)
+    );
+
+    let hasVirtualAttendance = false;
+    let hasRecentInPersonClassHistory = false;
+    let hasUnpaidPastVirtualClass = false;
+    const paidVirtualDates = new Set<string>();
+    const recent180dMs = nowMs - 180 * 86400000;
+    const recent14dMs = nowMs - 14 * 86400000;
+
+    for (const att of attRows) {
+      const gc = gcById.get(att.classId);
+      if (!gc) continue;
+      const startMs = new Date(gc.startDatetime).getTime();
+      if (isVirtualHiitClass(gc.title)) {
+        hasVirtualAttendance = true;
+        const classDate = formatInTimeZone(new Date(startMs), 'Europe/London', 'yyyy-MM-dd');
+        if (att.linkedPaymentId || att.paymentMode === 'WEEKLY_BUNDLE') {
+          paidVirtualDates.add(classDate);
+        } else if (att.attended && startMs < nowMs - 3600000 && startMs >= recent14dMs) {
+          hasUnpaidPastVirtualClass = true;
+        }
+      } else if (
+        !isStaySteadyOrFallPreventionClass(gc.title) &&
+        !isParkinsonsClass(gc.title)
+      ) {
+        const isPaid = Boolean(att.linkedPaymentId || att.paymentMode === 'WEEKLY_BUNDLE');
+        if (startMs >= recent180dMs || (!isPaid && att.attended)) {
+          hasRecentInPersonClassHistory = true;
+        }
+      }
+    }
+
+    const hasVirtualHistory = hasVirtualAttendance || hasVirtualBundle;
+    if ((!hasVirtualHistory && !descMentionsVirtual) || hasUnpaidPastVirtualClass) {
+      skippedCount++;
+      continue;
+    }
+
+    const unbookedUpcoming = upcomingVirtualList.filter(
+      (vc) =>
+        !paidVirtualDates.has(vc.classDate) &&
+        !activeVirtualBundleWeeks.has(vc.isoWeekKey) &&
+        vc.startMs <= nowMs + 8 * 86400000
+    );
+
+    const txRef = String(payment.monzoTransactionId || payment.id).trim();
+
+    if (payment.amountPence === 1000) {
+      // Virtual Weekly Pass (£10)
+      const thisWeekKey = getISOWeekKey(`${formatInTimeZone(new Date(nowMs), 'Europe/London', 'yyyy-MM-dd')}T12:00:00Z`);
+      const nextWeekDate = new Date(nowMs + 7 * 86400000);
+      const nextWeekKey = getISOWeekKey(`${formatInTimeZone(nextWeekDate, 'Europe/London', 'yyyy-MM-dd')}T12:00:00Z`);
+
+      const thisWeekClasses = upcomingVirtualList.filter((vc) => vc.isoWeekKey === thisWeekKey);
+      const nextWeekClasses = upcomingVirtualList.filter((vc) => vc.isoWeekKey === nextWeekKey);
+
+      let targetWeekKey = '';
+      if (thisWeekClasses.length > 0 && !activeVirtualBundleWeeks.has(thisWeekKey)) {
+        targetWeekKey = thisWeekKey;
+      } else if (nextWeekClasses.length > 0 && !activeVirtualBundleWeeks.has(nextWeekKey)) {
+        targetWeekKey = nextWeekKey;
+      }
+
+      if (!targetWeekKey) {
+        skippedCount++;
+        continue;
+      }
+
+      const weekMondayYmd = isoWeekKeyToMondayYmd(targetWeekKey);
+      try {
+        await reconcileMonzoTransaction(
+          {
+            paymentId: payment.id,
+            clientId: client.id,
+            allocationCategory: 'WEEKLY_CLASS_BUNDLE',
+            saveAlias: true,
+            bookAndLinkClass: {
+              weeklyBundleKind: 'VIRTUAL',
+              weeklyBundleWeekKey: targetWeekKey,
+              chargedPence: 1000,
+            },
+            notes: `Auto-booked Virtual Weekly Pass (${targetWeekKey}) via direct Monzo transfer`,
+          },
+          database
+        );
+        const cfRes = await pushDirectVirtualBookingToCloudflare(
+          {
+            mynyClientId: client.id,
+            userEmail: client.email,
+            userName: client.fullName,
+            monzoTxId: txRef,
+            amountGbp: 10,
+            sendEmail: true,
+            itemType: 'pass',
+            weekMondayYmd,
+          },
+          { fetchFn: options.fetchFn }
+        );
+        items.push({
+          paymentId: payment.id,
+          clientId: client.id,
+          clientName: client.fullName,
+          amountPence: 1000,
+          action: `WEEKLY_PASS:${targetWeekKey}`,
+          emailSent: Boolean(cfRes.emailSent),
+          ...(cfRes.error ? { error: cfRes.error } : {}),
+        });
+      } catch (err: any) {
+        skippedCount++;
+        items.push({
+          paymentId: payment.id,
+          clientId: client.id,
+          clientName: client.fullName,
+          amountPence: 1000,
+          action: 'FAILED',
+          emailSent: false,
+          error: err?.message || 'Failed to auto-book weekly pass',
+        });
+      }
+      continue;
+    }
+
+    if (payment.amountPence === 400) {
+      // Single Virtual HIIT (£4)
+      if (unbookedUpcoming.length < 1) {
+        skippedCount++;
+        continue;
+      }
+      const targetClass = unbookedUpcoming[0];
+      try {
+        await reconcileMonzoTransaction(
+          {
+            paymentId: payment.id,
+            clientId: client.id,
+            allocationCategory: 'SINGLE_CLASS',
+            saveAlias: true,
+            bookAndLinkClasses: [
+              {
+                groupClassId: targetClass.groupClassId,
+                virtualClassDate: targetClass.classDate,
+                title: targetClass.title,
+                startTime: targetClass.startTime,
+                chargedPence: 400,
+              },
+            ],
+            notes: `Auto-booked Virtual HIIT (${targetClass.classDate}) via direct Monzo transfer`,
+          },
+          database
+        );
+        const cfRes = await pushDirectVirtualBookingToCloudflare(
+          {
+            mynyClientId: client.id,
+            userEmail: client.email,
+            userName: client.fullName,
+            monzoTxId: txRef,
+            amountGbp: 4,
+            sendEmail: true,
+            itemType: 'virtual',
+            classes: [
+              {
+                classDate: targetClass.classDate,
+                title: targetClass.title,
+                startTime: targetClass.startTime,
+                amountGbp: 4,
+              },
+            ],
+          },
+          { fetchFn: options.fetchFn }
+        );
+        items.push({
+          paymentId: payment.id,
+          clientId: client.id,
+          clientName: client.fullName,
+          amountPence: 400,
+          action: `SINGLE:${targetClass.classDate}`,
+          emailSent: Boolean(cfRes.emailSent),
+          ...(cfRes.error ? { error: cfRes.error } : {}),
+        });
+      } catch (err: any) {
+        skippedCount++;
+        items.push({
+          paymentId: payment.id,
+          clientId: client.id,
+          clientName: client.fullName,
+          amountPence: 400,
+          action: 'FAILED',
+          emailSent: false,
+          error: err?.message || 'Failed to auto-book single virtual class',
+        });
+      }
+      continue;
+    }
+
+    if (payment.amountPence === 800) {
+      // Safety guard: hybrid clients who also attend Weybridge In-Person classes could be paying £8 for a park class
+      if (hasRecentInPersonClassHistory && !descMentionsVirtual) {
+        skippedCount++;
+        continue;
+      }
+      if (unbookedUpcoming.length < 2) {
+        skippedCount++;
+        continue;
+      }
+
+      // Prefer 2 classes in the same ISO week (e.g. Mon + Wed), otherwise next 2 unbooked virtual classes
+      const byWeek = new Map<string, typeof unbookedUpcoming>();
+      for (const vc of unbookedUpcoming) {
+        const list = byWeek.get(vc.isoWeekKey) || [];
+        list.push(vc);
+        byWeek.set(vc.isoWeekKey, list);
+      }
+      const sameWeekPair = Array.from(byWeek.values()).find((list) => list.length >= 2) || null;
+      const picked = (sameWeekPair || unbookedUpcoming).slice(0, 2);
+
+      try {
+        await reconcileMonzoTransaction(
+          {
+            paymentId: payment.id,
+            clientId: client.id,
+            allocationCategory: 'SINGLE_CLASS',
+            saveAlias: true,
+            bookAndLinkClasses: picked.map((vc) => ({
+              groupClassId: vc.groupClassId,
+              virtualClassDate: vc.classDate,
+              title: vc.title,
+              startTime: vc.startTime,
+              chargedPence: 400,
+            })),
+            notes: `Auto-booked 2 Virtual HIIT classes (${picked.map((p) => p.classDate).join(' & ')}) via direct Monzo transfer`,
+          },
+          database
+        );
+        const cfRes = await pushDirectVirtualBookingToCloudflare(
+          {
+            mynyClientId: client.id,
+            userEmail: client.email,
+            userName: client.fullName,
+            monzoTxId: txRef,
+            amountGbp: 8,
+            sendEmail: true,
+            itemType: 'virtual_multi',
+            classes: picked.map((vc) => ({
+              classDate: vc.classDate,
+              title: vc.title,
+              startTime: vc.startTime,
+              amountGbp: 4,
+            })),
+          },
+          { fetchFn: options.fetchFn }
+        );
+        items.push({
+          paymentId: payment.id,
+          clientId: client.id,
+          clientName: client.fullName,
+          amountPence: 800,
+          action: `MULTI:${picked.map((p) => p.classDate).join(',')}`,
+          emailSent: Boolean(cfRes.emailSent),
+          ...(cfRes.error ? { error: cfRes.error } : {}),
+        });
+      } catch (err: any) {
+        skippedCount++;
+        items.push({
+          paymentId: payment.id,
+          clientId: client.id,
+          clientName: client.fullName,
+          amountPence: 800,
+          action: 'FAILED',
+          emailSent: false,
+          error: err?.message || 'Failed to auto-book 2 virtual classes',
+        });
+      }
+      continue;
+    }
+  }
+
+  const processedCount = items.filter((i) => i.action !== 'FAILED').length;
+  if (processedCount > 0) {
+    await pushCloudflareClassSnapshot(database, { force: true }).catch(() => null);
+  }
+
+  return { processedCount, skippedCount, items };
 }

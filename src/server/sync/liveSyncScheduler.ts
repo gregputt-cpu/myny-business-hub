@@ -11,6 +11,7 @@ import {
 import { autoCompletePastScheduledPtSessions } from '../../db/scheduleQueries.js';
 import { setSyncStateValue } from '../../db/syncSchemaInit.js';
 import {
+  autoProcessDirectVirtualMonzoTransfers,
   isCloudflareSyncConfigured,
   pushCloudflareClassSnapshot,
   pushRecentMonzoTransactionsToCloudflare,
@@ -111,6 +112,15 @@ export function ensureBackgroundSyncStarted(): void {
           }
         }
         await pushOffsiteBackupToCloudflare({ force: false }).catch(() => {});
+        const autoVirtualRes = await autoProcessDirectVirtualMonzoTransfers().catch((err) => {
+          console.warn('[Auto Direct Virtual Monzo Error]:', err?.message || err);
+          return null;
+        });
+        if (autoVirtualRes && autoVirtualRes.processedCount > 0) {
+          console.log(
+            `[Auto Direct Virtual Monzo]: Auto-booked ${autoVirtualRes.processedCount} direct virtual transfer(s).`
+          );
+        }
       }
     } catch {
       // Background sync errors are persisted into sync_state by individual integrations

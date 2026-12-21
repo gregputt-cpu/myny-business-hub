@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'http';
 import { getSyncStateValue } from '../../db/syncSchemaInit.js';
 import { isPublicHostRequest, verifyAppRequestAuth } from '../auth/localAuth.js';
 import {
+  autoProcessDirectVirtualMonzoTransfers,
   CLOUDFLARE_SYNC_KEYS,
   isCloudflareSyncConfigured,
   pushCloudflareClassSnapshot,
@@ -32,6 +33,7 @@ interface MonzoMatchNowResult {
   pushed: number;
   matchedCount: number;
   matched: Array<Record<string, unknown>>;
+  directVirtualAutoBookedCount?: number;
   syncedAt: number;
   error?: string;
 }
@@ -65,12 +67,17 @@ async function runMonzoMatchNowOnce(): Promise<MonzoMatchNowResult> {
       );
     }
   }
+  const autoVirtualRes = await autoProcessDirectVirtualMonzoTransfers().catch((err: any) => {
+    console.warn('[Auto Direct Virtual Monzo Error]:', err?.message || err);
+    return null;
+  });
   return {
     ok: !matchRes.error,
     sheetSynced,
     pushed: matchRes.pushed ?? 0,
     matchedCount: matchRes.matchedCount ?? 0,
     matched: matchRes.matched || [],
+    directVirtualAutoBookedCount: autoVirtualRes?.processedCount ?? 0,
     syncedAt: Date.now(),
     ...(matchRes.error ? { error: matchRes.error } : {}),
   };
@@ -109,11 +116,13 @@ export async function handleCloudflareSyncRoutes(
       return sendJson(res, 502, { ok: false, error: result.error });
     }
     const matchRes = await pushRecentMonzoTransactionsToCloudflare().catch(() => null);
+    const autoVirtualRes = await autoProcessDirectVirtualMonzoTransfers().catch(() => null);
     return sendJson(res, 200, {
       ok: true,
       ...result,
       monzoMatchedCount: matchRes?.matchedCount ?? 0,
       monzoMatched: matchRes?.matched || [],
+      directVirtualAutoBookedCount: autoVirtualRes?.processedCount ?? 0,
     });
   }
 

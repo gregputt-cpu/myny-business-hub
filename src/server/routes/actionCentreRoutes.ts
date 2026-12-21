@@ -1,4 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'http';
+import { eq } from 'drizzle-orm';
+import { db } from '../../db/index.js';
+import * as schema from '../../db/schema.js';
 import {
   getActionCentreSummary,
   reconcileBankTransactionToClient,
@@ -9,7 +12,10 @@ import {
   syncReconciledMonzoWithOptionalAttendance,
   syncCalendarReviewResolutionToManus,
 } from '../sync/manusOutboundBridge.js';
-import { enqueueBackgroundCloudflarePush } from '../sync/cloudflareWebsiteSync.js';
+import {
+  enqueueBackgroundCloudflarePush,
+  syncReconciledVirtualSelectionToCloudflare,
+} from '../sync/cloudflareWebsiteSync.js';
 import { parseJsonBody, sendJson } from '../utils.js';
 
 export async function handleActionCentreRoutes(
@@ -35,6 +41,10 @@ export async function handleActionCentreRoutes(
       ? body.linkedPtSessionIds.map((id: unknown) => String(id))
       : undefined;
 
+    const bookAndLinkClasses = Array.isArray(body?.bookAndLinkClasses)
+      ? body.bookAndLinkClasses
+      : null;
+
     const result = await reconcileBankTransactionToClient({
       transactionId: body.transactionId,
       clientId: body.clientId,
@@ -49,6 +59,7 @@ export async function handleActionCentreRoutes(
         body?.bookAndLinkClass && typeof body.bookAndLinkClass === 'object'
           ? body.bookAndLinkClass
           : null,
+      bookAndLinkClasses,
       autoWriteOffFeePence: body?.autoWriteOffFeePence
         ? Number(body.autoWriteOffFeePence)
         : undefined,
@@ -56,6 +67,35 @@ export async function handleActionCentreRoutes(
         ? String(body.feeWriteOffReason)
         : undefined,
     });
+
+    const shouldSyncVirtual = body?.syncVirtualToWebsiteAndEmail !== false;
+    let cloudflareVirtualSync = null;
+    if (shouldSyncVirtual) {
+      const [payRow] = await db
+        .select({
+          amountPence: schema.payments.amountPence,
+          monzoTransactionId: schema.payments.monzoTransactionId,
+        })
+        .from(schema.payments)
+        .where(eq(schema.payments.id, result.paymentId))
+        .limit(1);
+      cloudflareVirtualSync = await syncReconciledVirtualSelectionToCloudflare({
+        clientId: body.clientId,
+        paymentId: result.paymentId,
+        monzoTxId: payRow?.monzoTransactionId || body.transactionId,
+        amountPence: Number(payRow?.amountPence || 0),
+        bookAndLinkClass:
+          body?.bookAndLinkClass && typeof body.bookAndLinkClass === 'object'
+            ? body.bookAndLinkClass
+            : null,
+        bookAndLinkClasses,
+        linkedClassAttendanceIds: result.linkedClassAttendanceIds,
+        sendEmail: true,
+      }).catch((err: any) => ({
+        ok: false,
+        error: err?.message || 'Virtual booking sync failed',
+      }));
+    }
 
     enqueueBackgroundManusSync(() =>
       syncReconciledMonzoWithOptionalAttendance({
@@ -71,7 +111,7 @@ export async function handleActionCentreRoutes(
     );
 
     enqueueBackgroundCloudflarePush();
-    return sendJson(res, 200, result);
+    return sendJson(res, 200, { ...result, cloudflareVirtualSync });
   }
 
   if (pathname === '/api/action-centre/resolve-calendar-review' && method === 'POST') {

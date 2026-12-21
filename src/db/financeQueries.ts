@@ -1123,6 +1123,7 @@ export interface ClientUnpaidWeeklyBundle {
 
 export interface ClientUnpaidChargesResult {
   clientId: string;
+  clientEmail: string | null;
   runningBalancePence: number;
   unpaidClasses: ClientUnpaidClassCharge[];
   unpaidPtSessions: ClientUnpaidPtCharge[];
@@ -1474,6 +1475,7 @@ export async function getClientUnpaidCharges(
 
   return {
     clientId,
+    clientEmail: profile.client.email || null,
     runningBalancePence: profile.ledger.runningBalancePence,
     unpaidClasses,
     unpaidPtSessions,
@@ -2213,6 +2215,7 @@ export async function reconcileMonzoTransaction(
     linkedClassAttendanceIds?: string[] | null;
     linkedPtSessionIds?: string[] | null;
     bookAndLinkClass?: BookAndLinkClassInput | null;
+    bookAndLinkClasses?: BookAndLinkClassInput[] | null;
     autoWriteOffFeePence?: number;
     feeWriteOffReason?: string;
   },
@@ -2237,6 +2240,7 @@ async function reconcileMonzoTransactionInTx(
     linkedClassAttendanceIds?: string[] | null;
     linkedPtSessionIds?: string[] | null;
     bookAndLinkClass?: BookAndLinkClassInput | null;
+    bookAndLinkClasses?: BookAndLinkClassInput[] | null;
     autoWriteOffFeePence?: number;
     feeWriteOffReason?: string;
   },
@@ -2262,28 +2266,31 @@ async function reconcileMonzoTransactionInTx(
     : undefined;
   let effectiveSingleClassId = data.linkedClassAttendanceId ?? null;
 
-  const isWeeklyBundleSelection = Boolean(
-    data.bookAndLinkClass?.weeklyBundleKind || data.bookAndLinkClass?.weeklyBundleId
-  );
+  const allBookInputs: BookAndLinkClassInput[] = [
+    ...(data.bookAndLinkClass ? [data.bookAndLinkClass] : []),
+    ...(Array.isArray(data.bookAndLinkClasses) ? data.bookAndLinkClasses : []),
+  ];
+  const weeklyBundleEntry =
+    allBookInputs.find((b) => Boolean(b?.weeklyBundleKind || b?.weeklyBundleId)) || null;
+  const isWeeklyBundleSelection = Boolean(weeklyBundleEntry);
 
-  if (
-    !isWeeklyBundleSelection &&
-    data.bookAndLinkClass &&
-    (data.bookAndLinkClass.groupClassId || data.bookAndLinkClass.virtualClassDate)
-  ) {
-    const bookedAttendanceId = await resolveOrCreateBookedClassAttendance(
-      {
-        clientId: data.clientId,
-        paymentMethod: payment.method,
-        bookAndLinkClass: data.bookAndLinkClass,
-      },
-      database
-    );
-    effectiveClassIds = Array.from(
-      new Set([...(effectiveClassIds || []), bookedAttendanceId])
-    );
-    if (!effectiveSingleClassId) {
-      effectiveSingleClassId = bookedAttendanceId;
+  if (!isWeeklyBundleSelection && allBookInputs.length > 0) {
+    for (const entry of allBookInputs) {
+      if (!entry?.groupClassId && !entry?.virtualClassDate) continue;
+      const bookedAttendanceId = await resolveOrCreateBookedClassAttendance(
+        {
+          clientId: data.clientId,
+          paymentMethod: payment.method,
+          bookAndLinkClass: entry,
+        },
+        database
+      );
+      effectiveClassIds = Array.from(
+        new Set([...(effectiveClassIds || []), bookedAttendanceId])
+      );
+      if (!effectiveSingleClassId) {
+        effectiveSingleClassId = bookedAttendanceId;
+      }
     }
   }
 
@@ -2306,9 +2313,9 @@ async function reconcileMonzoTransactionInTx(
       linkedPtSessionIds: data.linkedPtSessionIds,
       weeklyBundleTarget: isWeeklyBundleSelection
         ? {
-            kind: data.bookAndLinkClass?.weeklyBundleKind ?? null,
-            isoWeekKey: data.bookAndLinkClass?.weeklyBundleWeekKey ?? null,
-            bundleId: data.bookAndLinkClass?.weeklyBundleId ?? null,
+            kind: weeklyBundleEntry?.weeklyBundleKind ?? null,
+            isoWeekKey: weeklyBundleEntry?.weeklyBundleWeekKey ?? null,
+            bundleId: weeklyBundleEntry?.weeklyBundleId ?? null,
           }
         : null,
       autoWriteOffFeePence: data.autoWriteOffFeePence,

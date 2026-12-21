@@ -31,7 +31,7 @@ import { formatDateUK } from '../../core/dates';
 import { isFacilityContractTransaction } from '../../core/classPricing';
 import {
   BookAndAssignClassPicker,
-  buildBookAndLinkClassPayload,
+  buildBookAndLinkClassesPayload,
   getDefaultBookableVirtualDateYmd,
   type BookClassPickerMode,
 } from '../finances/BookAndAssignClassPicker';
@@ -318,7 +318,9 @@ export function ActionCentreWorkspace({
     'SumUp / card reader processing fee shortfall'
   );
   const [acBookClassMode, setAcBookClassMode] = useState<BookClassPickerMode>('none');
-  const [acSelectedUpcomingKey, setAcSelectedUpcomingKey] = useState<string>('');
+  const [acSelectedUpcomingKeys, setAcSelectedUpcomingKeys] = useState<string[]>([]);
+  const [acWeeklyPassKey, setAcWeeklyPassKey] = useState<string>('');
+  const [acSyncVirtualAndEmail, setAcSyncVirtualAndEmail] = useState<boolean>(true);
   const [acCustomVirtualDate, setAcCustomVirtualDate] = useState<string>(
     getDefaultBookableVirtualDateYmd
   );
@@ -509,7 +511,9 @@ export function ActionCentreWorkspace({
     setLinkedClassAttendanceIds([]);
     setLinkedPtSessionIds([]);
     setAcBookClassMode('none');
-    setAcSelectedUpcomingKey('');
+    setAcSelectedUpcomingKeys([]);
+    setAcWeeklyPassKey('');
+    setAcSyncVirtualAndEmail(true);
     setAcCustomVirtualDate(getDefaultBookableVirtualDateYmd());
     setApplyFeeSplit(true);
     setFeeSplitReason('SumUp / card reader processing fee shortfall');
@@ -840,9 +844,10 @@ export function ActionCentreWorkspace({
 
     setIsSubmittingMatch(true);
     try {
-      const bookAndLinkClass = buildBookAndLinkClassPayload({
+      const { bookAndLinkClass, bookAndLinkClasses } = buildBookAndLinkClassesPayload({
         mode: acBookClassMode,
-        selectedUpcomingKey: acSelectedUpcomingKey,
+        selectedUpcomingKeys: acSelectedUpcomingKeys,
+        weeklyKey: acWeeklyPassKey,
         customVirtualDate: acCustomVirtualDate,
         upcomingClasses: unpaidCharges?.upcomingBookableClasses,
         paymentAmountPence: matchingItem.amountPence ?? 0,
@@ -863,6 +868,8 @@ export function ActionCentreWorkspace({
             linkedClassAttendanceIds.length > 0 ? linkedClassAttendanceIds : undefined,
           linkedPtSessionIds: linkedPtSessionIds.length > 0 ? linkedPtSessionIds : undefined,
           ...(bookAndLinkClass ? { bookAndLinkClass } : {}),
+          ...(bookAndLinkClasses.length > 0 ? { bookAndLinkClasses } : {}),
+          syncVirtualToWebsiteAndEmail: acSyncVirtualAndEmail,
           autoWriteOffFeePence:
             applyFeeSplit && cardFeeShortfall ? cardFeeShortfall.shortfallPence : undefined,
           feeWriteOffReason:
@@ -871,16 +878,26 @@ export function ActionCentreWorkspace({
       });
 
       if (res.ok) {
+        const resData = await res.json().catch(() => ({}));
+        const vs = resData?.cloudflareVirtualSync;
         const clientName =
           clientsLookup.find((c) => c.id === selectedClientId)?.fullName || 'Client';
-        setFeedback(`Matched transfer to ${clientName}! Ledger updated.`);
+        if (vs?.ok && vs?.emailSent) {
+          setFeedback(
+            `Matched transfer to ${clientName} & emailed Zoom link(s) to ${vs.toEmail || 'client'}!`
+          );
+        } else if (vs && vs.ok === false && vs.error) {
+          setFeedback(`Matched ${clientName} in Hub, but Zoom email failed: ${vs.error}`);
+        } else {
+          setFeedback(`Matched transfer to ${clientName}! Ledger updated.`);
+        }
         const matchedItemId = matchingItem.id;
         setMatchingItem(null);
         setLinkedClassAttendanceIds([]);
         setLinkedPtSessionIds([]);
         setItems((prev) => prev.filter((i) => i.id !== matchedItemId));
         setTotalUrgent((prev) => Math.max(0, prev - 1));
-        setTimeout(() => setFeedback(null), 3000);
+        setTimeout(() => setFeedback(null), 5000);
       }
     } catch (err) {
       console.error('Failed to match bank transaction:', err);
@@ -2270,16 +2287,23 @@ export function ActionCentreWorkspace({
                   <BookAndAssignClassPicker
                     upcomingClasses={unpaidCharges?.upcomingBookableClasses}
                     mode={acBookClassMode}
-                    selectedUpcomingKey={acSelectedUpcomingKey}
+                    selectedUpcomingKeys={acSelectedUpcomingKeys}
+                    weeklyKey={acWeeklyPassKey}
                     customVirtualDate={acCustomVirtualDate}
-                    onSelectClass={(nextMode, nextKey) => {
-                      setAcBookClassMode(nextMode);
-                      setAcSelectedUpcomingKey(nextKey);
-                      if (nextMode === 'weekly_virtual' || nextMode === 'weekly_inperson') {
+                    paymentAmountPence={matchingItem?.amountPence ?? 0}
+                    clientEmail={unpaidCharges?.clientEmail}
+                    syncVirtualAndEmail={acSyncVirtualAndEmail}
+                    onToggleSyncVirtualAndEmail={setAcSyncVirtualAndEmail}
+                    onChangeSelection={(next) => {
+                      setAcBookClassMode(next.mode);
+                      setAcSelectedUpcomingKeys(next.selectedUpcomingKeys);
+                      setAcWeeklyPassKey(next.weeklyKey);
+                      setAcCustomVirtualDate(next.customVirtualDate);
+                      if (next.mode === 'weekly_virtual' || next.mode === 'weekly_inperson') {
                         setLinkedClassAttendanceIds([]);
                         setLinkedPtSessionIds([]);
                         setSelectedCategory('WEEKLY_CLASS_BUNDLE');
-                      } else if (nextMode !== 'none') {
+                      } else if (next.mode !== 'none') {
                         setLinkedPtSessionIds([]);
                         setSelectedCategory('SINGLE_CLASS');
                       }

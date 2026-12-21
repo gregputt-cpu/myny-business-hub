@@ -16,7 +16,7 @@ import {
 import { SplitMonzoPayoutPanel } from './SplitMonzoPayoutPanel';
 import {
   BookAndAssignClassPicker,
-  buildBookAndLinkClassPayload,
+  buildBookAndLinkClassesPayload,
   getDefaultBookableVirtualDateYmd,
   type BookClassPickerMode,
 } from './BookAndAssignClassPicker';
@@ -47,7 +47,11 @@ interface MonzoReconcileModalProps {
   onClose: () => void;
   item: UnassignedMonzoItem | null;
   clients: ClientOption[];
-  onReconciled: (reconciledPaymentId?: string, advanceToNext?: boolean) => void;
+  onReconciled: (
+    reconciledPaymentId?: string,
+    advanceToNext?: boolean,
+    feedbackMessage?: string | null
+  ) => void;
   onOpenLongevityPartners?: () => void;
   hasNextItem?: boolean;
 }
@@ -94,7 +98,9 @@ export const MonzoReconcileModal: React.FC<MonzoReconcileModalProps> = ({
     'SumUp / card reader processing fee shortfall'
   );
   const [bookClassMode, setBookClassMode] = useState<BookClassPickerMode>('none');
-  const [selectedUpcomingKey, setSelectedUpcomingKey] = useState<string>('');
+  const [selectedUpcomingKeys, setSelectedUpcomingKeys] = useState<string[]>([]);
+  const [weeklyPassKey, setWeeklyPassKey] = useState<string>('');
+  const [syncVirtualAndEmail, setSyncVirtualAndEmail] = useState<boolean>(true);
   const [customVirtualDate, setCustomVirtualDate] = useState<string>(
     getDefaultBookableVirtualDateYmd
   );
@@ -216,7 +222,9 @@ export const MonzoReconcileModal: React.FC<MonzoReconcileModalProps> = ({
       setLinkedClassAttendanceIds([]);
       setLinkedPtSessionIds([]);
       setBookClassMode('none');
-      setSelectedUpcomingKey('');
+      setSelectedUpcomingKeys([]);
+      setWeeklyPassKey('');
+      setSyncVirtualAndEmail(true);
       setCustomVirtualDate(getDefaultBookableVirtualDateYmd());
       return;
     }
@@ -446,9 +454,10 @@ export const MonzoReconcileModal: React.FC<MonzoReconcileModalProps> = ({
     setError(null);
 
     try {
-      const bookAndLinkClass = buildBookAndLinkClassPayload({
+      const { bookAndLinkClass, bookAndLinkClasses } = buildBookAndLinkClassesPayload({
         mode: bookClassMode,
-        selectedUpcomingKey,
+        selectedUpcomingKeys,
+        weeklyKey: weeklyPassKey,
         customVirtualDate,
         upcomingClasses: unpaidCharges?.upcomingBookableClasses,
         paymentAmountPence: payment.amountPence,
@@ -471,6 +480,8 @@ export const MonzoReconcileModal: React.FC<MonzoReconcileModalProps> = ({
             linkedClassAttendanceIds.length > 0 ? linkedClassAttendanceIds : undefined,
           linkedPtSessionIds: linkedPtSessionIds.length > 0 ? linkedPtSessionIds : undefined,
           ...(bookAndLinkClass ? { bookAndLinkClass } : {}),
+          ...(bookAndLinkClasses.length > 0 ? { bookAndLinkClasses } : {}),
+          syncVirtualToWebsiteAndEmail: syncVirtualAndEmail,
           autoWriteOffFeePence:
             applyCardFeeSplit && cardFeeShortfall ? cardFeeShortfall.shortfallPence : undefined,
           feeWriteOffReason:
@@ -484,10 +495,21 @@ export const MonzoReconcileModal: React.FC<MonzoReconcileModalProps> = ({
         throw new Error(errorData.error || 'Failed to reconcile Monzo transaction');
       }
 
+      const resData = await res.json().catch(() => ({}));
+      const vs = resData?.cloudflareVirtualSync;
+      let feedbackMsg: string | null = null;
+      if (vs?.ok && vs?.emailSent) {
+        feedbackMsg = `✓ Reconciled & booked Virtual HIIT · Zoom email sent to ${vs.toEmail || 'client'}`;
+      } else if (vs?.ok && vs?.unlockedInPortal) {
+        feedbackMsg = `✓ Reconciled & unlocked in Member Portal${vs.emailSkippedReason ? ` (${vs.emailSkippedReason})` : ''}`;
+      } else if (vs && vs.ok === false && vs.error) {
+        feedbackMsg = `Matched in Hub, but Zoom sync/email failed: ${vs.error}`;
+      }
+
       if (advanceToNext && hasNextItem) {
-        onReconciled(payment.id, true);
+        onReconciled(payment.id, true, feedbackMsg);
       } else {
-        onReconciled(payment.id, false);
+        onReconciled(payment.id, false, feedbackMsg);
         onClose();
       }
     } catch (err: any) {
@@ -1299,16 +1321,23 @@ export const MonzoReconcileModal: React.FC<MonzoReconcileModalProps> = ({
           <BookAndAssignClassPicker
             upcomingClasses={unpaidCharges?.upcomingBookableClasses}
             mode={bookClassMode}
-            selectedUpcomingKey={selectedUpcomingKey}
+            selectedUpcomingKeys={selectedUpcomingKeys}
+            weeklyKey={weeklyPassKey}
             customVirtualDate={customVirtualDate}
-            onSelectClass={(nextMode, nextKey) => {
-              setBookClassMode(nextMode);
-              setSelectedUpcomingKey(nextKey);
-              if (nextMode === 'weekly_virtual' || nextMode === 'weekly_inperson') {
+            paymentAmountPence={payment.amountPence}
+            clientEmail={unpaidCharges?.clientEmail}
+            syncVirtualAndEmail={syncVirtualAndEmail}
+            onToggleSyncVirtualAndEmail={setSyncVirtualAndEmail}
+            onChangeSelection={(next) => {
+              setBookClassMode(next.mode);
+              setSelectedUpcomingKeys(next.selectedUpcomingKeys);
+              setWeeklyPassKey(next.weeklyKey);
+              setCustomVirtualDate(next.customVirtualDate);
+              if (next.mode === 'weekly_virtual' || next.mode === 'weekly_inperson') {
                 setLinkedClassAttendanceIds([]);
                 setLinkedPtSessionIds([]);
                 setAllocationCategory('WEEKLY_CLASS_BUNDLE');
-              } else if (nextMode !== 'none') {
+              } else if (next.mode !== 'none') {
                 setLinkedPtSessionIds([]);
                 setAllocationCategory('SINGLE_CLASS');
               }

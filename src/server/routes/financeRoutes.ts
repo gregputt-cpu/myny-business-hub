@@ -58,7 +58,10 @@ import {
   syncLongevityPayoutToManus,
   syncRmrFeeSettlementToManus,
 } from '../sync/manusOutboundBridge.js';
-import { enqueueBackgroundCloudflarePush } from '../sync/cloudflareWebsiteSync.js';
+import {
+  enqueueBackgroundCloudflarePush,
+  syncReconciledVirtualSelectionToCloudflare,
+} from '../sync/cloudflareWebsiteSync.js';
 import {
   exportDatabaseSnapshotPayload,
   listLocalBackups,
@@ -197,6 +200,9 @@ export async function handleFinanceRoutes(
     const linkedClassAttendanceIds = Array.isArray(body?.linkedClassAttendanceIds)
       ? body.linkedClassAttendanceIds.map((id: unknown) => String(id))
       : undefined;
+    const bookAndLinkClasses = Array.isArray(body?.bookAndLinkClasses)
+      ? body.bookAndLinkClasses
+      : null;
     const reconciled = await reconcileMonzoTransaction({
       ...body,
       linkedClassAttendanceIds,
@@ -204,9 +210,29 @@ export async function handleFinanceRoutes(
         body?.bookAndLinkClass && typeof body.bookAndLinkClass === 'object'
           ? body.bookAndLinkClass
           : null,
+      bookAndLinkClasses,
       autoWriteOffFeePence: body?.autoWriteOffFeePence ? Number(body.autoWriteOffFeePence) : undefined,
       feeWriteOffReason: body?.feeWriteOffReason ? String(body.feeWriteOffReason) : undefined,
     });
+    const shouldSyncVirtual = body?.syncVirtualToWebsiteAndEmail !== false;
+    const cloudflareVirtualSync = shouldSyncVirtual
+      ? await syncReconciledVirtualSelectionToCloudflare({
+          clientId: String(body.clientId),
+          paymentId: reconciled.id,
+          monzoTxId: reconciled.monzoTransactionId,
+          amountPence: Number(reconciled.amountPence || 0),
+          bookAndLinkClass:
+            body?.bookAndLinkClass && typeof body.bookAndLinkClass === 'object'
+              ? body.bookAndLinkClass
+              : null,
+          bookAndLinkClasses,
+          linkedClassAttendanceIds: reconciled.linkedClassAttendanceIds,
+          sendEmail: true,
+        }).catch((err: any) => ({
+          ok: false,
+          error: err?.message || 'Virtual booking sync failed',
+        }))
+      : null;
     enqueueBackgroundManusSync(() =>
       syncReconciledMonzoWithOptionalAttendance({
         localPaymentId: reconciled.id,
@@ -221,10 +247,14 @@ export async function handleFinanceRoutes(
     );
     enqueueBackgroundCloudflarePush();
     if (body?.skipOverview === true) {
-      return sendJson(res, 200, { payment: reconciled });
+      return sendJson(res, 200, { payment: reconciled, cloudflareVirtualSync });
     }
     const updatedOverview = await getFinancialOverview();
-    return sendJson(res, 200, { payment: reconciled, overview: updatedOverview });
+    return sendJson(res, 200, {
+      payment: reconciled,
+      cloudflareVirtualSync,
+      overview: updatedOverview,
+    });
   }
 
   if (pathname === '/api/finances/split-monzo' && method === 'POST') {
