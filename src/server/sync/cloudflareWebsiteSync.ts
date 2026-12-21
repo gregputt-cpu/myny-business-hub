@@ -2355,6 +2355,108 @@ export async function repairSarahCoyleFinancesAndRates(
   };
 }
 
+/**
+ * One-time confirmation for Alistair Lapping's Wednesday 23 Dec 2026 Virtual HIIT:
+ * - Reconciles his unmatched £8.00 Monzo transfer (tx_0000BDejqIuHNX9QCEriN7, 2026-12-20 22:12:29) in MYNY Hub
+ * - Confirms his pending website intent (MYNY-ARBMZ9) on Cloudflare so Wednesday unlocks & sends the Zoom link email
+ */
+export async function confirmAlistairWednesdayDec23Virtual(
+  database = db
+): Promise<{
+  alreadyRan: boolean;
+  reconciledMyny?: boolean;
+  cloudflareMatchedCount?: number;
+  cloudflareEmailSent?: boolean;
+  error?: string;
+}> {
+  const migrationKey = 'migration_confirm_alistair_wed_2026_12_23_v1';
+  const already = await getSyncStateValue(migrationKey, database).catch(() => null);
+  if (already) {
+    return { alreadyRan: true };
+  }
+
+  const clientId = 'b8ad08bc-960b-4a10-aed6-76342a8faa4c';
+  const paymentId = 'f88f3daa-68c1-439c-95d3-4fb6aa35dc25';
+  const wedClassId = 'd4ac8f10-f166-41d7-a0fc-a416500c91b1';
+  const monzoTxId = 'tx_0000BDejqIuHNX9QCEriN7';
+  const nowIso = new Date().toISOString();
+
+  let reconciledMyny = false;
+  const [payment] = await database
+    .select()
+    .from(schema.payments)
+    .where(eq(schema.payments.id, paymentId))
+    .limit(1);
+
+  if (
+    payment &&
+    (!payment.clientId || payment.allocationCategory === 'UNASSIGNED')
+  ) {
+    await reconcileMonzoTransaction(
+      {
+        paymentId,
+        clientId,
+        allocationCategory: 'SINGLE_CLASS',
+        bookAndLinkClass: { groupClassId: wedClassId },
+        notes: 'Monzo Class Payment · Wednesday - Virtual HIIT (23 Dec 2026) · LAPPINGS',
+      },
+      database
+    );
+    reconciledMyny = true;
+  }
+
+  let cloudflareMatchedCount = 0;
+  let cloudflareEmailSent = false;
+  let error: string | undefined;
+
+  if (isCloudflareSyncConfigured()) {
+    const { siteUrl, secret } = getCloudflareSyncConfig();
+    try {
+      const res = await fetch(`${siteUrl}/api/sync/myny-monzo-transactions`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${secret}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          transactions: [
+            {
+              transactionId: monzoTxId,
+              amountPence: 800,
+              payerName: 'A Lapping',
+              description: 'MYNY-ARBMZ9 LAPPINGS',
+              transactionDate: '2026-12-20',
+              transactionTime: '22:12:29',
+            },
+          ],
+        }),
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!res.ok) {
+        error = await res.text().catch(() => `HTTP ${res.status}`);
+      } else {
+        const json = (await res.json()) as any;
+        cloudflareMatchedCount = Number(json?.matchedCount || 0);
+        const firstMatch = Array.isArray(json?.matched) ? json.matched[0] : null;
+        cloudflareEmailSent = Boolean(firstMatch?.emailSent);
+      }
+    } catch (err: any) {
+      error = err?.message || 'Cloudflare Monzo match request failed';
+    }
+  }
+
+  await setSyncStateValue(migrationKey, nowIso, database);
+  await pushCloudflareClassSnapshot(database, { force: true }).catch(() => null);
+
+  return {
+    alreadyRan: false,
+    reconciledMyny,
+    cloudflareMatchedCount,
+    cloudflareEmailSent,
+    error,
+  };
+}
+
 export interface IncomingCloudflareGoalItem {
   id: string;
   title: string;

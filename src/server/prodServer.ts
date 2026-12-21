@@ -15,6 +15,7 @@ import { autoArchivePreCutoffMonzoTransactions } from '../db/financeQueries.js';
 import { cleanupDuplicateUnmatchedMonzoSheetRows } from './sync/monzoSheetDirect.js';
 import { repairJoMeridithBackdatedSeries } from './sync/googleCalendarDirect.js';
 import {
+  confirmAlistairWednesdayDec23Virtual,
   renameRachelTomlinsToTomkins,
   repairSarahCoyleFinancesAndRates,
   resetJaneLewisMislinkedProfile,
@@ -238,6 +239,15 @@ server.listen(port, '0.0.0.0', async () => {
   if (sarahCoyleRepair && !sarahCoyleRepair.alreadyRan) {
     console.log(
       `[Migration] Sarah Coyle finances & rates repair complete (updated=${Boolean(sarahCoyleRepair.updated)}, matchedDec14=${Boolean(sarahCoyleRepair.matchedDec14Payment)}, scheduledUpdated=${sarahCoyleRepair.updatedScheduledCount || 0})`
+    );
+  }
+  const alistairWed = await confirmAlistairWednesdayDec23Virtual().catch((err) => {
+    console.error('[Migration] Alistair Wednesday Virtual HIIT confirm failed:', err);
+    return null;
+  });
+  if (alistairWed && !alistairWed.alreadyRan) {
+    console.log(
+      `[Migration] Alistair Wednesday 23 Dec Virtual HIIT confirm complete (reconciledMyny=${Boolean(alistairWed.reconciledMyny)}, cloudflareMatchedCount=${alistairWed.cloudflareMatchedCount || 0}, cloudflareEmailSent=${Boolean(alistairWed.cloudflareEmailSent)}${alistairWed.error ? `, error=${alistairWed.error}` : ''})`
     );
   }
   ensureBackgroundSyncStarted();
