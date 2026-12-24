@@ -2208,6 +2208,7 @@ export function App() {
             <FinancesScreen
               initialSubTab={moneySubTab}
               onOpenClient360={openClient360}
+              refreshTrigger={clientsRefreshTrigger}
             />
           )}
           </Suspense>

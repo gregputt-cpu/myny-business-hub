@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   TrendingUp,
   AlertTriangle,
@@ -106,6 +106,7 @@ export type MoneySubTab = 'OVERVIEW' | 'INVOICES' | 'PARTNERS' | 'CHARITY' | 'LE
 interface FinancesScreenProps {
   initialSubTab?: MoneySubTab;
   onOpenClient360?: (clientId: string, tab?: 'FINANCES' | 'SESSIONS' | 'SOAP_NOTES' | 'PARQ' | 'DRIVE') => void;
+  refreshTrigger?: number;
 }
 
 const isItemLongevity = (item: UnassignedMonzoItem): boolean => {
@@ -130,6 +131,7 @@ const isItemFacilityContract = (item: UnassignedMonzoItem): boolean => {
 export const FinancesScreen: React.FC<FinancesScreenProps> = ({
   initialSubTab = 'OVERVIEW',
   onOpenClient360,
+  refreshTrigger,
 }) => {
   const [subTab, setSubTab] = useState<MoneySubTab>(initialSubTab);
   const [overview, setOverview] = useState<FinancialOverview | null>(null);
@@ -960,9 +962,23 @@ export const FinancesScreen: React.FC<FinancesScreenProps> = ({
     }
   };
 
+  const lastRefreshTriggerRef = useRef(refreshTrigger);
+
   useEffect(() => {
     fetchFinanceData(selectedPeriod);
   }, [selectedPeriod]);
+
+  useEffect(() => {
+    if (lastRefreshTriggerRef.current === refreshTrigger) return;
+    lastRefreshTriggerRef.current = refreshTrigger;
+    fetchFinanceData(selectedPeriod);
+    if (subTab === 'PARTNERS') {
+      fetchLongevityWorkspace();
+      fetchRmrWorkspace();
+    } else if (subTab === 'TAX') {
+      fetchTaxReport();
+    }
+  }, [refreshTrigger]);
 
   const openReconcileModal = (item: UnassignedMonzoItem) => {
     setReconcileItem(item);
@@ -1210,7 +1226,7 @@ export const FinancesScreen: React.FC<FinancesScreenProps> = ({
         </div>
       )}
 
-      {subTab === 'INVOICES' && <InvoiceWorkspace />}
+      {subTab === 'INVOICES' && <InvoiceWorkspace refreshTrigger={refreshTrigger} />}
       {subTab === 'CHARITY' && (
         <CharityWorkspace onChanged={() => refreshOverviewQuietly()} />
       )}

@@ -11,7 +11,7 @@ import { formatPence } from '../../core/ledger';
 import { formatDateUK, toDateKey } from '../../core/dates';
 import type { InvoiceWithLines, AgedDebtorItem } from '../../db/manusExtendedQueries';
 
-export function InvoiceWorkspace() {
+export function InvoiceWorkspace({ refreshTrigger }: { refreshTrigger?: number }) {
   const [activeTab, setActiveTab] = useState<'INVOICES' | 'COLLECTIONS'>('INVOICES');
   const [invoices, setInvoices] = useState<InvoiceWithLines[]>([]);
   const [collections, setCollections] = useState<{
@@ -57,7 +57,7 @@ export function InvoiceWorkspace() {
 
   useEffect(() => {
     fetchData();
-  }, []);
+  }, [refreshTrigger]);
 
   const handleUpdateStatus = async (
     invoiceId: string,
