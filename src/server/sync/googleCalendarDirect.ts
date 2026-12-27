@@ -1962,7 +1962,8 @@ export async function syncWebsiteVirtualClassesToGoogleCalendar(options?: {
 
   const siteUrl = String(options?.siteUrl || process.env.CLOUDFLARE_SITE_URL || '')
     .trim()
-    .replace(/\/+$/, '');
+    .replace(/\/+$/, '')
+    .replace(/^https:\/\/meyounewyou\.co\.uk$/i, 'https://www.meyounewyou.co.uk');
   if (!siteUrl) {
     return { skipped: true, createdCount: 0, createdEvents: [], updatedCount: 0, updatedEvents: [] };
   }
@@ -1984,7 +1985,12 @@ export async function syncWebsiteVirtualClassesToGoogleCalendar(options?: {
 
   try {
     const webRes = await fetchFn(`${siteUrl}/api/virtual-classes`, {
-      headers: syncSecret ? { Authorization: `Bearer ${syncSecret}` } : undefined,
+      headers: syncSecret
+        ? {
+            Authorization: `Bearer ${syncSecret}`,
+            'x-myny-sync-secret': syncSecret,
+          }
+        : undefined,
       signal: AbortSignal.timeout(10_000),
     });
     const webData: any = await webRes.json().catch(() => ({}));

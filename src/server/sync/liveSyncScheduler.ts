@@ -95,7 +95,12 @@ export function ensureBackgroundSyncStarted(): void {
       }
       if (isCloudflareSyncConfigured()) {
         if (await isDirectGoogleCalendarConnected().catch(() => false)) {
-          await syncWebsiteVirtualClassesToGoogleCalendar().catch(() => null);
+          const webCalRes = await syncWebsiteVirtualClassesToGoogleCalendar().catch((err: any) => ({
+            error: err?.message || String(err),
+          }));
+          if (webCalRes?.error) {
+            console.warn('[Website -> Google Calendar Virtual Sync Error]:', webCalRes.error);
+          }
         }
         await pushCloudflareClassSnapshot(undefined, { force: isFirstBootTick }).catch(() => {});
         isFirstBootTick = false;
