@@ -22,6 +22,7 @@ import {
   getCachedGoogleVirtualClasses,
   isDirectGoogleCalendarConnected,
   syncGoogleCalendarVirtualClasses,
+  syncWebsiteVirtualClassesToGoogleCalendar,
 } from '../sync/googleCalendarDirect.js';
 import { parseJsonBody, sendJson } from '../utils.js';
 
@@ -110,6 +111,9 @@ export async function handleCloudflareSyncRoutes(
     }
     if (await isDirectMonzoSheetConfigured().catch(() => false)) {
       await syncMonzoFromGoogleSheet({ force: true }).catch(() => null);
+    }
+    if (await isDirectGoogleCalendarConnected().catch(() => false)) {
+      await syncWebsiteVirtualClassesToGoogleCalendar().catch(() => null);
     }
     const result = await pushCloudflareClassSnapshot(undefined, { force: true });
     if (result.error) {

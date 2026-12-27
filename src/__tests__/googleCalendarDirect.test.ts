@@ -30,6 +30,7 @@ import {
   pushRecurringRuleUpdatedToGoogleCalendar,
   saveGoogleCalendarConfig,
   syncGoogleCalendarVirtualClasses,
+  syncWebsiteVirtualClassesToGoogleCalendar,
   getCachedGoogleInPersonClasses,
 } from '../server/sync/googleCalendarDirect.js';
 import { handleApiRequest } from '../server/apiHandler.js';
@@ -1829,5 +1830,160 @@ describe('Direct Google Calendar API v3 Integration', () => {
     const remainingIds = new Set(remainingSessions.map((s) => s.id));
     expect(remainingIds.has('sess_today_keep')).toBe(true);
     expect(remainingIds.has('sess_future_old_drop')).toBe(false);
+  });
+
+  it('extracts Zoom details from event description and excludes website-admin-originated events from outbound virtualClasses', async () => {
+    await setSyncStateValue(GCAL_KEYS.ACCESS_TOKEN, 'valid-tok', testDb as any);
+    await setSyncStateValue(
+      GCAL_KEYS.TOKEN_EXPIRES_AT,
+      String(Date.now() + 3600_000),
+      testDb as any
+    );
+    await setSyncStateValue(GCAL_KEYS.CLASSES_CALENDAR_ID, 'classes_cal_id', testDb as any);
+
+    const mockFetch: typeof fetch = async () =>
+      makeJsonResponse({
+        items: [
+          {
+            id: 'evt_plain_zoom',
+            status: 'confirmed',
+            summary: 'Monday - Virtual HIIT',
+            description:
+              'Virtual HIIT & Strength\nJoin Zoom Meeting: https://us05web.zoom.us/j/87234866959?pwd=abc123\nMeeting ID: 87234866959\nPasscode: 7A1MD4',
+            start: { dateTime: '2026-12-28T07:00:00Z' },
+            end: { dateTime: '2026-12-28T07:30:00Z' },
+          },
+          {
+            id: 'evt_web_origin',
+            status: 'confirmed',
+            summary: 'Wednesday - Virtual HIIT',
+            start: { dateTime: '2026-12-30T07:00:00Z' },
+            end: { dateTime: '2026-12-30T07:30:00Z' },
+            extendedProperties: {
+              private: {
+                websiteVirtualClassId: 'vc_abc123',
+                source: 'myny-website-admin',
+              },
+            },
+          },
+        ],
+      });
+
+    const virtuals = await syncGoogleCalendarVirtualClasses({
+      database: testDb as any,
+      fetchFn: mockFetch,
+      nowMs: Date.parse('2026-12-27T09:00:00.000Z'),
+    });
+
+    expect(virtuals).toHaveLength(1);
+    expect(virtuals[0]).toMatchObject({
+      id: 'gcal_evt_plain_zoom',
+      googleEventId: 'evt_plain_zoom',
+      zoomMeetingId: '87234866959',
+      zoomJoinUrl: 'https://us05web.zoom.us/j/87234866959?pwd=abc123',
+      zoomPasscode: '7A1MD4',
+    });
+  });
+
+  it('syncs new Website Admin virtual classes to Google Calendar without duplicating existing dates or gcal_ items', async () => {
+    await setSyncStateValue(GCAL_KEYS.ACCESS_TOKEN, 'valid-tok', testDb as any);
+    await setSyncStateValue(
+      GCAL_KEYS.TOKEN_EXPIRES_AT,
+      String(Date.now() + 3600_000),
+      testDb as any
+    );
+    await setSyncStateValue(GCAL_KEYS.CLASSES_CALENDAR_ID, 'classes_cal_id', testDb as any);
+
+    const postedEvents: Array<{ url: string; body: any }> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = (init?.method || 'GET').toUpperCase();
+
+      if (url === 'https://www.meyounewyou.co.uk/api/virtual-classes') {
+        return makeJsonResponse({
+          classes: [
+            {
+              id: 'gcal_existing_1',
+              title: 'Monday - Virtual HIIT',
+              classDate: '2026-12-28',
+              startTime: '07:00',
+              durationMinutes: 30,
+              priceGbp: 4,
+              status: 'scheduled',
+            },
+            {
+              id: 'vc_already_on_cal',
+              title: 'Virtual HIIT & Strength',
+              classDate: '2026-12-30',
+              startTime: '07:00',
+              durationMinutes: 30,
+              priceGbp: 4,
+              status: 'scheduled',
+            },
+            {
+              id: 'vc_new_jan4',
+              title: 'Virtual HIIT & Strength',
+              classDate: '2027-01-04',
+              startTime: '07:00',
+              durationMinutes: 30,
+              priceGbp: 4,
+              status: 'scheduled',
+            },
+          ],
+        });
+      }
+
+      if (method === 'GET' && url.includes('/calendars/classes_cal_id/events')) {
+        return makeJsonResponse({
+          items: [
+            {
+              id: 'existing_wed_evt',
+              status: 'confirmed',
+              summary: 'Wednesday - Virtual HIIT',
+              start: { dateTime: '2026-12-30T07:00:00Z' },
+              end: { dateTime: '2026-12-30T07:30:00Z' },
+            },
+          ],
+        });
+      }
+
+      if (method === 'POST' && url.includes('/calendars/classes_cal_id/events')) {
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        postedEvents.push({ url, body });
+        return makeJsonResponse({ id: 'gcal_created_jan4' });
+      }
+
+      return makeJsonResponse({}, 404);
+    };
+
+    const result = await syncWebsiteVirtualClassesToGoogleCalendar({
+      siteUrl: 'https://www.meyounewyou.co.uk',
+      database: testDb as any,
+      fetchFn: mockFetch,
+      nowMs: Date.parse('2026-12-27T09:00:00.000Z'),
+    });
+
+    expect(result.createdCount).toBe(1);
+    expect(result.createdEvents).toEqual([
+      {
+        websiteClassId: 'vc_new_jan4',
+        googleEventId: 'gcal_created_jan4',
+        classDate: '2027-01-04',
+        summary: 'Monday - Virtual HIIT',
+      },
+    ]);
+    expect(postedEvents).toHaveLength(1);
+    expect(postedEvents[0].body.extendedProperties?.private).toEqual({
+      websiteVirtualClassId: 'vc_new_jan4',
+      source: 'myny-website-admin',
+    });
+
+    const [localRow] = await testDb
+      .select()
+      .from(schema.groupClasses)
+      .where(eq(schema.groupClasses.googleEventId, 'gcal_created_jan4'));
+    expect(localRow).toBeDefined();
+    expect(localRow.title).toBe('Monday - Virtual HIIT');
+    expect(localRow.singleClassPricePence).toBe(400);
   });
 });

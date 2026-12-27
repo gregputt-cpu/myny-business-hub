@@ -3,6 +3,7 @@ import { pushOffsiteBackupToCloudflare } from '../backupManager.js';
 import {
   isDirectGoogleCalendarConnected,
   syncGoogleCalendarDirect,
+  syncWebsiteVirtualClassesToGoogleCalendar,
 } from './googleCalendarDirect.js';
 import {
   isDirectMonzoSheetConfigured,
@@ -93,6 +94,9 @@ export function ensureBackgroundSyncStarted(): void {
         }
       }
       if (isCloudflareSyncConfigured()) {
+        if (await isDirectGoogleCalendarConnected().catch(() => false)) {
+          await syncWebsiteVirtualClassesToGoogleCalendar().catch(() => null);
+        }
         await pushCloudflareClassSnapshot(undefined, { force: isFirstBootTick }).catch(() => {});
         isFirstBootTick = false;
         const matchRes = await pushRecentMonzoTransactionsToCloudflare().catch(() => null);

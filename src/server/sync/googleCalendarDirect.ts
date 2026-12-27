@@ -21,6 +21,7 @@ import {
   isStaySteadyOrFallPreventionClass,
   isVirtualHiitClass,
 } from '../../core/classPricing.js';
+import { getISOWeekKey } from '../../core/dates.js';
 import { SYNC_KEYS } from './manusClient.js';
 import {
   dismissCalendarCancellationNotices,
@@ -1624,7 +1625,7 @@ function extractZoomFromGoogleEvent(ev: any): {
       ev?.extendedProperties?.shared?.meetingId ||
       ''
   ).trim();
-  const zoomPasscode = String(videoEp?.passcode || '').trim();
+  let zoomPasscode = String(videoEp?.passcode || '').trim();
 
   if (!zoomJoinUrl) {
     const searchable = `${ev?.description || ''} ${ev?.location || ''}`;
@@ -1636,6 +1637,11 @@ function extractZoomFromGoogleEvent(ev: any): {
   if (!zoomMeetingId && zoomJoinUrl) {
     const idMatch = zoomJoinUrl.match(/\/j\/(\d{9,13})/);
     if (idMatch) zoomMeetingId = idMatch[1];
+  }
+  if (!zoomPasscode) {
+    const searchable = `${ev?.description || ''} ${ev?.location || ''}`;
+    const passMatch = searchable.match(/passcode\s*[:\-]\s*([A-Za-z0-9._-]{3,32})/i);
+    if (passMatch) zoomPasscode = passMatch[1].trim();
   }
 
   return { zoomMeetingId, zoomJoinUrl, zoomPasscode };
@@ -1733,20 +1739,26 @@ export async function syncGoogleCalendarVirtualClasses(options?: {
           ? Math.max(15, Math.round((endDate.getTime() - startDate.getTime()) / 60000))
           : 30;
       const { zoomMeetingId, zoomJoinUrl, zoomPasscode } = extractZoomFromGoogleEvent(ev);
-      virtualClasses.push({
-        id: `gcal_${googleEventId}`,
-        googleEventId,
-        title: summary,
-        classDate: formatInTimeZone(startDate, 'Europe/London', 'yyyy-MM-dd'),
-        startTime: formatInTimeZone(startDate, 'Europe/London', 'HH:mm'),
-        durationMinutes,
-        priceGbp: 4,
-        capacity: 25,
-        timezone: 'Europe/London',
-        zoomMeetingId,
-        zoomJoinUrl,
-        zoomPasscode,
-      });
+      const isWebsiteAdminOrigin = Boolean(
+        ev?.extendedProperties?.private?.websiteVirtualClassId ||
+          ev?.extendedProperties?.private?.source === 'myny-website-admin'
+      );
+      if (!isWebsiteAdminOrigin) {
+        virtualClasses.push({
+          id: `gcal_${googleEventId}`,
+          googleEventId,
+          title: summary,
+          classDate: formatInTimeZone(startDate, 'Europe/London', 'yyyy-MM-dd'),
+          startTime: formatInTimeZone(startDate, 'Europe/London', 'HH:mm'),
+          durationMinutes,
+          priceGbp: 4,
+          capacity: 25,
+          timezone: 'Europe/London',
+          zoomMeetingId,
+          zoomJoinUrl,
+          zoomPasscode,
+        });
+      }
       continue;
     }
 
@@ -1865,6 +1877,272 @@ export async function syncGoogleCalendarVirtualClasses(options?: {
   }
 
   return virtualClasses;
+}
+
+export async function syncWebsiteVirtualClassesToGoogleCalendar(options?: {
+  siteUrl?: string;
+  database?: typeof db;
+  fetchFn?: typeof fetch;
+  nowMs?: number;
+}): Promise<{
+  skipped?: boolean;
+  createdCount: number;
+  createdEvents: Array<{
+    websiteClassId: string;
+    googleEventId: string;
+    classDate: string;
+    summary: string;
+  }>;
+  error?: string;
+}> {
+  const database = options?.database ?? db;
+  const fetchFn = options?.fetchFn ?? fetch;
+  const nowMs = options?.nowMs ?? Date.now();
+
+  if (database === db) {
+    await ensureLiveSyncSchema();
+  }
+
+  if (!(await isDirectGoogleCalendarConnected(database))) {
+    return { skipped: true, createdCount: 0, createdEvents: [] };
+  }
+
+  const siteUrl = String(options?.siteUrl || process.env.CLOUDFLARE_SITE_URL || '')
+    .trim()
+    .replace(/\/+$/, '');
+  if (!siteUrl) {
+    return { skipped: true, createdCount: 0, createdEvents: [] };
+  }
+
+  let websiteClasses: Array<{
+    id: string;
+    title?: string;
+    classDate: string;
+    startTime?: string;
+    durationMinutes?: number;
+    priceGbp?: number;
+    status?: string;
+  }> = [];
+
+  try {
+    const webRes = await fetchFn(`${siteUrl}/api/virtual-classes`, {
+      signal: AbortSignal.timeout(10_000),
+    });
+    const webData: any = await webRes.json().catch(() => ({}));
+    if (!webRes.ok || !Array.isArray(webData?.classes)) {
+      return {
+        createdCount: 0,
+        createdEvents: [],
+        error: webData?.error || `Failed to fetch website virtual classes (${webRes.status})`,
+      };
+    }
+    websiteClasses = webData.classes;
+  } catch (err: any) {
+    return {
+      createdCount: 0,
+      createdEvents: [],
+      error: err?.message || 'Network error fetching website virtual classes',
+    };
+  }
+
+  const todayLondonYmd = formatInTimeZone(new Date(nowMs), 'Europe/London', 'yyyy-MM-dd');
+  const pending = websiteClasses.filter(
+    (c) =>
+      c &&
+      c.status === 'scheduled' &&
+      c.id &&
+      !String(c.id).startsWith('gcal_') &&
+      /^\d{4}-\d{2}-\d{2}$/.test(String(c.classDate || '')) &&
+      c.classDate >= todayLondonYmd
+  );
+
+  if (pending.length === 0) {
+    return { createdCount: 0, createdEvents: [] };
+  }
+
+  const token = await getValidGoogleAccessToken(database, fetchFn);
+  let classesCalId = (
+    (await getSyncStateValue(GCAL_KEYS.CLASSES_CALENDAR_ID, database).catch(() => null)) ||
+    ''
+  ).trim();
+
+  if (!classesCalId) {
+    const cals = await listGoogleCalendars(database, fetchFn);
+    const exactMatch = cals.find(
+      (c) => String(c.summary || '').trim().toLowerCase() === 'classes'
+    );
+    const partialMatch =
+      exactMatch ||
+      cals.find((c) => String(c.summary || '').toLowerCase().includes('classes'));
+    if (!partialMatch) {
+      return {
+        createdCount: 0,
+        createdEvents: [],
+        error: 'Classes Google Calendar not found',
+      };
+    }
+    classesCalId = partialMatch.id;
+    await setSyncStateValue(GCAL_KEYS.CLASSES_CALENDAR_ID, classesCalId, database).catch(
+      () => {}
+    );
+  }
+
+  const timeMin = new Date(nowMs - 86400000).toISOString();
+  const timeMax = new Date(nowMs + 90 * 86400000).toISOString();
+  const existingEvents: any[] = [];
+  let pageToken: string | undefined;
+
+  try {
+    do {
+      const qs = new URLSearchParams({
+        singleEvents: 'true',
+        orderBy: 'startTime',
+        maxResults: '250',
+        timeMin,
+        timeMax,
+      });
+      if (pageToken) qs.set('pageToken', pageToken);
+
+      const res = await fetchFn(
+        `${GOOGLE_CALENDAR_API_BASE}/calendars/${encodeURIComponent(
+          classesCalId
+        )}/events?${qs.toString()}`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      const data: any = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return {
+          createdCount: 0,
+          createdEvents: [],
+          error: data?.error?.message || `Failed to read Classes calendar events (${res.status})`,
+        };
+      }
+      if (Array.isArray(data?.items)) {
+        existingEvents.push(...data.items);
+      }
+      pageToken = data?.nextPageToken;
+    } while (pageToken);
+  } catch (err: any) {
+    return {
+      createdCount: 0,
+      createdEvents: [],
+      error: err?.message || 'Network error reading Classes calendar events',
+    };
+  }
+
+  const existingWebsiteIds = new Set<string>();
+  const existingVirtualDates = new Set<string>();
+  for (const ev of existingEvents) {
+    if (!ev || ev.status === 'cancelled') continue;
+    const webId = String(ev?.extendedProperties?.private?.websiteVirtualClassId || '').trim();
+    if (webId) existingWebsiteIds.add(webId);
+    if (ev.start?.dateTime && isVirtualHiitClass(String(ev.summary || ''))) {
+      const d = new Date(ev.start.dateTime);
+      if (!Number.isNaN(d.getTime())) {
+        existingVirtualDates.add(formatInTimeZone(d, 'Europe/London', 'yyyy-MM-dd'));
+      }
+    }
+  }
+
+  const existingGroupClasses = await database.select().from(schema.groupClasses);
+  const createdEvents: Array<{
+    websiteClassId: string;
+    googleEventId: string;
+    classDate: string;
+    summary: string;
+  }> = [];
+
+  for (const wc of pending) {
+    const websiteClassId = String(wc.id).trim();
+    if (existingWebsiteIds.has(websiteClassId) || existingVirtualDates.has(wc.classDate)) {
+      continue;
+    }
+
+    const startTime = /^\d{2}:\d{2}$/.test(String(wc.startTime || '').trim())
+      ? String(wc.startTime).trim()
+      : '07:00';
+    const durationMinutes = Math.max(15, Number(wc.durationMinutes || 30));
+    const startIso = fromZonedTime(
+      `${wc.classDate}T${startTime}:00`,
+      'Europe/London'
+    ).toISOString();
+    const endIso = new Date(Date.parse(startIso) + durationMinutes * 60000).toISOString();
+    const rawTitle = String(wc.title || '').trim();
+    const summary =
+      !rawTitle || /^virtual hiit(\s*&\s*strength)?$/i.test(rawTitle)
+        ? `${formatInTimeZone(new Date(startIso), 'Europe/London', 'EEEE')} - Virtual HIIT`
+        : rawTitle;
+
+    const createRes = await fetchFn(
+      `${GOOGLE_CALENDAR_API_BASE}/calendars/${encodeURIComponent(classesCalId)}/events`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          summary,
+          location: 'Virtual / Online (Zoom)',
+          description: `Created via Me You New You Website Admin.\nWebsite Class ID: ${websiteClassId}\nManage Zoom link & bookings: ${siteUrl}/admin`,
+          start: { dateTime: startIso, timeZone: 'Europe/London' },
+          end: { dateTime: endIso, timeZone: 'Europe/London' },
+          extendedProperties: {
+            private: {
+              websiteVirtualClassId: websiteClassId,
+              source: 'myny-website-admin',
+            },
+          },
+        }),
+      }
+    );
+
+    const created: any = await createRes.json().catch(() => ({}));
+    if (!createRes.ok || !created?.id) {
+      continue;
+    }
+
+    const googleEventId = String(created.id).trim();
+    createdEvents.push({
+      websiteClassId,
+      googleEventId,
+      classDate: wc.classDate,
+      summary,
+    });
+    existingWebsiteIds.add(websiteClassId);
+    existingVirtualDates.add(wc.classDate);
+
+    const matchingLocal = existingGroupClasses.find((gc) => {
+      if (gc.status === 'CANCELLED' || !isVirtualHiitClass(gc.title)) return false;
+      const gcDate = formatInTimeZone(new Date(gc.startDatetime), 'Europe/London', 'yyyy-MM-dd');
+      return gcDate === wc.classDate;
+    });
+
+    if (!matchingLocal) {
+      const pricePence = Math.round((Number(wc.priceGbp) || 4) * 100);
+      const [inserted] = await database
+        .insert(schema.groupClasses)
+        .values({
+          title: summary,
+          startDatetime: startIso,
+          endDatetime: endIso,
+          isoWeekKey: getISOWeekKey(new Date(startIso)),
+          singleClassPricePence: pricePence,
+          location: 'Virtual / Online',
+          status: 'SCHEDULED',
+          googleEventId,
+        })
+        .returning();
+      if (inserted) {
+        existingGroupClasses.push(inserted);
+      }
+    }
+  }
+
+  return {
+    createdCount: createdEvents.length,
+    createdEvents,
+  };
 }
 
 // ---------------------------------------------------------------------------
