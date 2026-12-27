@@ -1879,8 +1879,54 @@ export async function syncGoogleCalendarVirtualClasses(options?: {
   return virtualClasses;
 }
 
+function buildWebsiteVirtualCalendarFields(
+  wc: {
+    id: string;
+    title?: string;
+    zoomMeetingId?: string;
+    zoomJoinUrl?: string;
+    zoomPasscode?: string;
+  },
+  siteUrl: string
+): { location: string; description: string; zoomMeetingId: string; zoomJoinUrl: string; zoomPasscode: string; hasZoomDetails: boolean } {
+  const websiteClassId = String(wc.id).trim();
+  const zoomMeetingId = String(wc.zoomMeetingId || '').trim();
+  const zoomJoinUrl = String(wc.zoomJoinUrl || '').trim();
+  const zoomPasscode = String(wc.zoomPasscode || '').trim();
+  const hasZoomDetails = Boolean(zoomJoinUrl || zoomMeetingId || zoomPasscode);
+
+  const location = zoomMeetingId
+    ? formatVirtualZoomLocation(zoomMeetingId)
+    : 'Virtual / Online (Zoom)';
+
+  const descriptionLines = hasZoomDetails
+    ? [
+        String(wc.title || '').trim() || 'Virtual HIIT & Strength',
+        ...(zoomJoinUrl ? [`Join Zoom Meeting: ${zoomJoinUrl}`] : []),
+        ...(zoomMeetingId ? [`Meeting ID: ${zoomMeetingId}`] : []),
+        ...(zoomPasscode ? [`Passcode: ${zoomPasscode}`] : []),
+        `Website Class ID: ${websiteClassId}`,
+        `Manage bookings: ${siteUrl}/admin`,
+      ]
+    : [
+        'Created via Me You New You Website Admin.',
+        `Website Class ID: ${websiteClassId}`,
+        `Manage Zoom link & bookings: ${siteUrl}/admin`,
+      ];
+
+  return {
+    location,
+    description: descriptionLines.join('\n'),
+    zoomMeetingId,
+    zoomJoinUrl,
+    zoomPasscode,
+    hasZoomDetails,
+  };
+}
+
 export async function syncWebsiteVirtualClassesToGoogleCalendar(options?: {
   siteUrl?: string;
+  syncSecret?: string;
   database?: typeof db;
   fetchFn?: typeof fetch;
   nowMs?: number;
@@ -1888,6 +1934,13 @@ export async function syncWebsiteVirtualClassesToGoogleCalendar(options?: {
   skipped?: boolean;
   createdCount: number;
   createdEvents: Array<{
+    websiteClassId: string;
+    googleEventId: string;
+    classDate: string;
+    summary: string;
+  }>;
+  updatedCount?: number;
+  updatedEvents?: Array<{
     websiteClassId: string;
     googleEventId: string;
     classDate: string;
@@ -1904,15 +1957,17 @@ export async function syncWebsiteVirtualClassesToGoogleCalendar(options?: {
   }
 
   if (!(await isDirectGoogleCalendarConnected(database))) {
-    return { skipped: true, createdCount: 0, createdEvents: [] };
+    return { skipped: true, createdCount: 0, createdEvents: [], updatedCount: 0, updatedEvents: [] };
   }
 
   const siteUrl = String(options?.siteUrl || process.env.CLOUDFLARE_SITE_URL || '')
     .trim()
     .replace(/\/+$/, '');
   if (!siteUrl) {
-    return { skipped: true, createdCount: 0, createdEvents: [] };
+    return { skipped: true, createdCount: 0, createdEvents: [], updatedCount: 0, updatedEvents: [] };
   }
+
+  const syncSecret = String(options?.syncSecret ?? process.env.MYNY_SYNC_SECRET ?? '').trim();
 
   let websiteClasses: Array<{
     id: string;
@@ -1922,10 +1977,14 @@ export async function syncWebsiteVirtualClassesToGoogleCalendar(options?: {
     durationMinutes?: number;
     priceGbp?: number;
     status?: string;
+    zoomMeetingId?: string;
+    zoomJoinUrl?: string;
+    zoomPasscode?: string;
   }> = [];
 
   try {
     const webRes = await fetchFn(`${siteUrl}/api/virtual-classes`, {
+      headers: syncSecret ? { Authorization: `Bearer ${syncSecret}` } : undefined,
       signal: AbortSignal.timeout(10_000),
     });
     const webData: any = await webRes.json().catch(() => ({}));
@@ -1933,6 +1992,8 @@ export async function syncWebsiteVirtualClassesToGoogleCalendar(options?: {
       return {
         createdCount: 0,
         createdEvents: [],
+        updatedCount: 0,
+        updatedEvents: [],
         error: webData?.error || `Failed to fetch website virtual classes (${webRes.status})`,
       };
     }
@@ -1941,6 +2002,8 @@ export async function syncWebsiteVirtualClassesToGoogleCalendar(options?: {
     return {
       createdCount: 0,
       createdEvents: [],
+      updatedCount: 0,
+      updatedEvents: [],
       error: err?.message || 'Network error fetching website virtual classes',
     };
   }
@@ -1957,7 +2020,7 @@ export async function syncWebsiteVirtualClassesToGoogleCalendar(options?: {
   );
 
   if (pending.length === 0) {
-    return { createdCount: 0, createdEvents: [] };
+    return { createdCount: 0, createdEvents: [], updatedCount: 0, updatedEvents: [] };
   }
 
   const token = await getValidGoogleAccessToken(database, fetchFn);
@@ -1978,6 +2041,8 @@ export async function syncWebsiteVirtualClassesToGoogleCalendar(options?: {
       return {
         createdCount: 0,
         createdEvents: [],
+        updatedCount: 0,
+        updatedEvents: [],
         error: 'Classes Google Calendar not found',
       };
     }
@@ -2014,6 +2079,8 @@ export async function syncWebsiteVirtualClassesToGoogleCalendar(options?: {
         return {
           createdCount: 0,
           createdEvents: [],
+          updatedCount: 0,
+          updatedEvents: [],
           error: data?.error?.message || `Failed to read Classes calendar events (${res.status})`,
         };
       }
@@ -2026,16 +2093,22 @@ export async function syncWebsiteVirtualClassesToGoogleCalendar(options?: {
     return {
       createdCount: 0,
       createdEvents: [],
+      updatedCount: 0,
+      updatedEvents: [],
       error: err?.message || 'Network error reading Classes calendar events',
     };
   }
 
   const existingWebsiteIds = new Set<string>();
+  const existingEventsByWebsiteId = new Map<string, any>();
   const existingVirtualDates = new Set<string>();
   for (const ev of existingEvents) {
     if (!ev || ev.status === 'cancelled') continue;
     const webId = String(ev?.extendedProperties?.private?.websiteVirtualClassId || '').trim();
-    if (webId) existingWebsiteIds.add(webId);
+    if (webId) {
+      existingWebsiteIds.add(webId);
+      existingEventsByWebsiteId.set(webId, ev);
+    }
     if (ev.start?.dateTime && isVirtualHiitClass(String(ev.summary || ''))) {
       const d = new Date(ev.start.dateTime);
       if (!Number.isNaN(d.getTime())) {
@@ -2051,10 +2124,88 @@ export async function syncWebsiteVirtualClassesToGoogleCalendar(options?: {
     classDate: string;
     summary: string;
   }> = [];
+  const updatedEvents: Array<{
+    websiteClassId: string;
+    googleEventId: string;
+    classDate: string;
+    summary: string;
+  }> = [];
 
   for (const wc of pending) {
     const websiteClassId = String(wc.id).trim();
-    if (existingWebsiteIds.has(websiteClassId) || existingVirtualDates.has(wc.classDate)) {
+    const calFields = buildWebsiteVirtualCalendarFields(wc, siteUrl);
+
+    if (existingWebsiteIds.has(websiteClassId)) {
+      const existingEv = existingEventsByWebsiteId.get(websiteClassId);
+      if (existingEv?.id && calFields.hasZoomDetails) {
+        const currentDesc = String(existingEv.description || '');
+        const currentLoc = String(existingEv.location || '');
+        const missingId = Boolean(
+          calFields.zoomMeetingId &&
+            (!currentDesc.includes(calFields.zoomMeetingId) ||
+              !currentLoc.includes(calFields.zoomMeetingId))
+        );
+        const missingUrl = Boolean(
+          calFields.zoomJoinUrl && !currentDesc.includes(calFields.zoomJoinUrl)
+        );
+        const missingPasscode = Boolean(
+          calFields.zoomPasscode && !currentDesc.includes(calFields.zoomPasscode)
+        );
+
+        if (missingId || missingUrl || missingPasscode) {
+          const patchRes = await fetchFn(
+            `${GOOGLE_CALENDAR_API_BASE}/calendars/${encodeURIComponent(
+              classesCalId
+            )}/events/${encodeURIComponent(String(existingEv.id))}`,
+            {
+              method: 'PATCH',
+              headers: {
+                Authorization: `Bearer ${token}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                location: calFields.location,
+                description: calFields.description,
+              }),
+            }
+          );
+          if (patchRes.ok) {
+            updatedEvents.push({
+              websiteClassId,
+              googleEventId: String(existingEv.id),
+              classDate: wc.classDate,
+              summary: String(existingEv.summary || wc.title || 'Virtual HIIT'),
+            });
+            if (calFields.zoomMeetingId) {
+              const matchingLocal = existingGroupClasses.find((gc) => {
+                if (gc.status === 'CANCELLED' || !isVirtualHiitClass(gc.title)) return false;
+                if (gc.googleEventId && gc.googleEventId === String(existingEv.id)) return true;
+                const gcDate = formatInTimeZone(
+                  new Date(gc.startDatetime),
+                  'Europe/London',
+                  'yyyy-MM-dd'
+                );
+                return gcDate === wc.classDate;
+              });
+              if (matchingLocal && matchingLocal.location !== calFields.location) {
+                await database
+                  .update(schema.groupClasses)
+                  .set({
+                    location: calFields.location,
+                    updatedAt: new Date().toISOString(),
+                  })
+                  .where(eq(schema.groupClasses.id, matchingLocal.id))
+                  .catch(() => {});
+                matchingLocal.location = calFields.location;
+              }
+            }
+          }
+        }
+      }
+      continue;
+    }
+
+    if (existingVirtualDates.has(wc.classDate)) {
       continue;
     }
 
@@ -2083,8 +2234,8 @@ export async function syncWebsiteVirtualClassesToGoogleCalendar(options?: {
         },
         body: JSON.stringify({
           summary,
-          location: 'Virtual / Online (Zoom)',
-          description: `Created via Me You New You Website Admin.\nWebsite Class ID: ${websiteClassId}\nManage Zoom link & bookings: ${siteUrl}/admin`,
+          location: calFields.location,
+          description: calFields.description,
           start: { dateTime: startIso, timeZone: 'Europe/London' },
           end: { dateTime: endIso, timeZone: 'Europe/London' },
           extendedProperties: {
@@ -2128,7 +2279,7 @@ export async function syncWebsiteVirtualClassesToGoogleCalendar(options?: {
           endDatetime: endIso,
           isoWeekKey: getISOWeekKey(new Date(startIso)),
           singleClassPricePence: pricePence,
-          location: 'Virtual / Online',
+          location: calFields.zoomMeetingId ? calFields.location : 'Virtual / Online',
           status: 'SCHEDULED',
           googleEventId,
         })
@@ -2142,6 +2293,8 @@ export async function syncWebsiteVirtualClassesToGoogleCalendar(options?: {
   return {
     createdCount: createdEvents.length,
     createdEvents,
+    updatedCount: updatedEvents.length,
+    updatedEvents,
   };
 }
 

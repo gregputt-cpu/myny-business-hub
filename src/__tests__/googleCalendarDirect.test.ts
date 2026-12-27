@@ -1885,7 +1885,7 @@ describe('Direct Google Calendar API v3 Integration', () => {
     });
   });
 
-  it('syncs new Website Admin virtual classes to Google Calendar without duplicating existing dates or gcal_ items', async () => {
+  it('syncs new Website Admin virtual classes to Google Calendar with Zoom details and backfills existing tagged events', async () => {
     await setSyncStateValue(GCAL_KEYS.ACCESS_TOKEN, 'valid-tok', testDb as any);
     await setSyncStateValue(
       GCAL_KEYS.TOKEN_EXPIRES_AT,
@@ -1895,11 +1895,16 @@ describe('Direct Google Calendar API v3 Integration', () => {
     await setSyncStateValue(GCAL_KEYS.CLASSES_CALENDAR_ID, 'classes_cal_id', testDb as any);
 
     const postedEvents: Array<{ url: string; body: any }> = [];
+    const patchedEvents: Array<{ url: string; body: any }> = [];
+    let websiteAuthHeader = '';
+
     const mockFetch: typeof fetch = async (input, init) => {
       const url = String(input);
       const method = (init?.method || 'GET').toUpperCase();
 
       if (url === 'https://www.meyounewyou.co.uk/api/virtual-classes') {
+        const hdrs = init?.headers as Record<string, string> | undefined;
+        websiteAuthHeader = hdrs?.Authorization || '';
         return makeJsonResponse({
           classes: [
             {
@@ -1919,6 +1924,9 @@ describe('Direct Google Calendar API v3 Integration', () => {
               durationMinutes: 30,
               priceGbp: 4,
               status: 'scheduled',
+              zoomMeetingId: '86174644751',
+              zoomJoinUrl: 'https://us05web.zoom.us/j/86174644751?pwd=wed',
+              zoomPasscode: 'DSN5fF',
             },
             {
               id: 'vc_new_jan4',
@@ -1928,6 +1936,9 @@ describe('Direct Google Calendar API v3 Integration', () => {
               durationMinutes: 30,
               priceGbp: 4,
               status: 'scheduled',
+              zoomMeetingId: '87548663838',
+              zoomJoinUrl: 'https://us05web.zoom.us/j/87548663838?pwd=mon',
+              zoomPasscode: '0B1XLH',
             },
           ],
         });
@@ -1940,8 +1951,17 @@ describe('Direct Google Calendar API v3 Integration', () => {
               id: 'existing_wed_evt',
               status: 'confirmed',
               summary: 'Wednesday - Virtual HIIT',
+              location: 'Virtual / Online (Zoom)',
+              description:
+                'Created via Me You New You Website Admin.\nWebsite Class ID: vc_already_on_cal',
               start: { dateTime: '2026-12-30T07:00:00Z' },
               end: { dateTime: '2026-12-30T07:30:00Z' },
+              extendedProperties: {
+                private: {
+                  websiteVirtualClassId: 'vc_already_on_cal',
+                  source: 'myny-website-admin',
+                },
+              },
             },
           ],
         });
@@ -1953,16 +1973,24 @@ describe('Direct Google Calendar API v3 Integration', () => {
         return makeJsonResponse({ id: 'gcal_created_jan4' });
       }
 
+      if (method === 'PATCH' && url.includes('/calendars/classes_cal_id/events/existing_wed_evt')) {
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        patchedEvents.push({ url, body });
+        return makeJsonResponse({ id: 'existing_wed_evt' });
+      }
+
       return makeJsonResponse({}, 404);
     };
 
     const result = await syncWebsiteVirtualClassesToGoogleCalendar({
       siteUrl: 'https://www.meyounewyou.co.uk',
+      syncSecret: 'test-sync-secret',
       database: testDb as any,
       fetchFn: mockFetch,
       nowMs: Date.parse('2026-12-27T09:00:00.000Z'),
     });
 
+    expect(websiteAuthHeader).toBe('Bearer test-sync-secret');
     expect(result.createdCount).toBe(1);
     expect(result.createdEvents).toEqual([
       {
@@ -1973,10 +2001,21 @@ describe('Direct Google Calendar API v3 Integration', () => {
       },
     ]);
     expect(postedEvents).toHaveLength(1);
+    expect(postedEvents[0].body.location).toBe('Virtual / Online · Zoom 87548663838');
+    expect(postedEvents[0].body.description).toContain('Join Zoom Meeting: https://us05web.zoom.us/j/87548663838?pwd=mon');
+    expect(postedEvents[0].body.description).toContain('Meeting ID: 87548663838');
+    expect(postedEvents[0].body.description).toContain('Passcode: 0B1XLH');
     expect(postedEvents[0].body.extendedProperties?.private).toEqual({
       websiteVirtualClassId: 'vc_new_jan4',
       source: 'myny-website-admin',
     });
+
+    expect(result.updatedCount).toBe(1);
+    expect(patchedEvents).toHaveLength(1);
+    expect(patchedEvents[0].body.location).toBe('Virtual / Online · Zoom 86174644751');
+    expect(patchedEvents[0].body.description).toContain('Join Zoom Meeting: https://us05web.zoom.us/j/86174644751?pwd=wed');
+    expect(patchedEvents[0].body.description).toContain('Meeting ID: 86174644751');
+    expect(patchedEvents[0].body.description).toContain('Passcode: DSN5fF');
 
     const [localRow] = await testDb
       .select()
@@ -1984,6 +2023,7 @@ describe('Direct Google Calendar API v3 Integration', () => {
       .where(eq(schema.groupClasses.googleEventId, 'gcal_created_jan4'));
     expect(localRow).toBeDefined();
     expect(localRow.title).toBe('Monday - Virtual HIIT');
+    expect(localRow.location).toBe('Virtual / Online · Zoom 87548663838');
     expect(localRow.singleClassPricePence).toBe(400);
   });
 });
