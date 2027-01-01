@@ -248,10 +248,15 @@ export async function handleScheduleRoutes(
     const classId = updateAttendanceMatch[1];
     const clientId = updateAttendanceMatch[2];
     const body = await parseJsonBody(req);
-    const result = await updateAttendeePaymentAndAttendance(classId, clientId, body);
-    enqueueBackgroundManusSync(() => syncWeybridgeAttendanceToManus(classId, clientId));
-    enqueueBackgroundCloudflarePush();
-    return sendJson(res, 200, result);
+    try {
+      const result = await updateAttendeePaymentAndAttendance(classId, clientId, body);
+      enqueueBackgroundManusSync(() => syncWeybridgeAttendanceToManus(classId, clientId));
+      enqueueBackgroundCloudflarePush();
+      return sendJson(res, 200, result);
+    } catch (err: any) {
+      const status = err?.message === 'Class not found' ? 404 : 400;
+      return sendJson(res, status, { error: err?.message || 'Failed to update attendance' });
+    }
   }
 
   if (pathname === '/api/navigation/eta' && method === 'GET') {

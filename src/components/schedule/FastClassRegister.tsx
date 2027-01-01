@@ -186,6 +186,8 @@ export const FastClassRegister: React.FC<FastClassRegisterProps> = ({
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [showAllEligible, setShowAllEligible] = useState<boolean>(false);
   const [updatingClientId, setUpdatingClientId] = useState<string | null>(null);
+  const [editingChargeClientId, setEditingChargeClientId] = useState<string | null>(null);
+  const [editingChargePounds, setEditingChargePounds] = useState<string>('');
   const [isEditingDetails, setIsEditingDetails] = useState<boolean>(false);
   const [editTitle, setEditTitle] = useState<string>('');
   const [editDateUk, setEditDateUk] = useState<string>('');
@@ -487,6 +489,73 @@ export const FastClassRegister: React.FC<FastClassRegisterProps> = ({
       alert(`Error updating weekly pass payment: ${err.message}`);
     } finally {
       setUpdatingClientId(null);
+    }
+  };
+
+  const handleUpdateAttendeeCharge = async (
+    clientId: string,
+    nextChargedPence: number
+  ) => {
+    if (!Number.isFinite(nextChargedPence) || nextChargedPence < 0 || nextChargedPence > 50000) {
+      alert('Charge amount must be between £0.00 and £500.00.');
+      return;
+    }
+    const prevAttendee = data?.attendees.find((a) => a.clientId === clientId);
+    const prevChargedPence = prevAttendee?.chargedPence;
+    const prevAttended = prevAttendee?.attended;
+
+    setUpdatingClientId(clientId);
+    setData((prev) =>
+      prev
+        ? {
+            ...prev,
+            attendees: prev.attendees.map((attendee) =>
+              attendee.clientId === clientId
+                ? { ...attendee, attended: true, chargedPence: nextChargedPence }
+                : attendee
+            ),
+          }
+        : prev
+    );
+
+    pendingSyncCountRef.current += 1;
+    try {
+      const res = await fetch(`/api/classes/${classId}/attendance/${clientId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ attended: true, chargedPence: nextChargedPence }),
+      });
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => ({}));
+        throw new Error(errJson.error || 'Failed to update class charge');
+      }
+      setEditingChargeClientId(null);
+    } catch (err: any) {
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              attendees: prev.attendees.map((attendee) =>
+                attendee.clientId === clientId &&
+                prevChargedPence !== undefined &&
+                prevAttended !== undefined
+                  ? {
+                      ...attendee,
+                      attended: prevAttended,
+                      chargedPence: prevChargedPence,
+                    }
+                  : attendee
+              ),
+            }
+          : prev
+      );
+      alert(`Error updating class charge: ${err.message}`);
+    } finally {
+      pendingSyncCountRef.current = Math.max(0, pendingSyncCountRef.current - 1);
+      setUpdatingClientId(null);
+      if (pendingSyncCountRef.current === 0) {
+        void fetchRegister(true);
+      }
     }
   };
 
@@ -1109,7 +1178,7 @@ export const FastClassRegister: React.FC<FastClassRegisterProps> = ({
                         )}
                       </div>
 
-                      <div className="text-xs text-slate-400 mt-0.5 flex items-center space-x-2">
+                      <div className="text-xs text-slate-400 mt-0.5 flex items-center flex-wrap gap-x-2 gap-y-1">
                         <span>
                           Status:{' '}
                           {attendee.attended
@@ -1121,9 +1190,144 @@ export const FastClassRegister: React.FC<FastClassRegisterProps> = ({
                             : 'Not Arrived'}
                         </span>
                         <span className="text-slate-600">·</span>
-                        <span className={`font-mono ${attendee.chargedPence === 0 ? 'text-emerald-400 font-bold' : 'text-slate-300'}`}>
-                          Charge: £{(attendee.chargedPence / 100).toFixed(2)}
-                        </span>
+                        {editingChargeClientId === attendee.clientId ? (
+                          <form
+                            className="inline-flex items-center gap-1"
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              const pounds = Number(editingChargePounds);
+                              if (!Number.isFinite(pounds) || pounds < 0 || pounds > 500) {
+                                alert('Please enter a valid charge between £0.00 and £500.00.');
+                                return;
+                              }
+                              void handleUpdateAttendeeCharge(
+                                attendee.clientId,
+                                Math.round(pounds * 100)
+                              );
+                            }}
+                          >
+                            <span className="text-slate-400">Charge: £</span>
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="0"
+                              max="500"
+                              autoFocus
+                              value={editingChargePounds}
+                              onChange={(e) => setEditingChargePounds(e.target.value)}
+                              className="w-20 px-1.5 py-0.5 bg-slate-950 border border-cyan-600/80 rounded text-xs font-mono text-slate-100 focus:outline-none"
+                            />
+                            <button
+                              type="submit"
+                              disabled={isUpdating}
+                              className="px-1.5 py-0.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded text-[11px] font-bold disabled:opacity-50"
+                            >
+                              Save
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditingChargeClientId(null)}
+                              className="px-1 py-0.5 text-slate-400 hover:text-slate-200 text-[11px]"
+                            >
+                              Cancel
+                            </button>
+                          </form>
+                        ) : (
+                          <>
+                            <span
+                              className={`font-mono ${
+                                attendee.chargedPence === 0
+                                  ? 'text-emerald-400 font-bold'
+                                  : 'text-slate-300'
+                              }`}
+                            >
+                              Charge: £{(attendee.chargedPence / 100).toFixed(2)}
+                            </span>
+                            {attendee.paymentMode !== 'WEEKLY_BUNDLE' &&
+                              (attendee.attended ||
+                                Boolean(attendee.linkedPaymentId) ||
+                                !attendee.id.startsWith('roster:')) && (() => {
+                                const unitPricePence =
+                                  attendee.paymentMode === 'SINGLE_CASH'
+                                    ? cashPricePence
+                                    : groupClass.singleClassPricePence;
+                                const extraGuests =
+                                  unitPricePence > 0 &&
+                                  attendee.chargedPence > unitPricePence &&
+                                  attendee.chargedPence % unitPricePence === 0
+                                    ? Math.round(attendee.chargedPence / unitPricePence) - 1
+                                    : null;
+                                const isCustom =
+                                  attendee.chargedPence !== unitPricePence && extraGuests === null;
+                                return (
+                                  <span className="inline-flex items-center gap-1">
+                                    {extraGuests !== null && (
+                                      <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-cyan-950/90 text-cyan-300 border border-cyan-700/60">
+                                        +{extraGuests} Guest{extraGuests > 1 ? 's' : ''}
+                                      </span>
+                                    )}
+                                    {isCustom && (
+                                      <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-950/80 text-amber-300 border border-amber-700/60">
+                                        Custom
+                                      </span>
+                                    )}
+                                    {unitPricePence > 0 && attendee.chargedPence > unitPricePence && (
+                                      <button
+                                        type="button"
+                                        disabled={isUpdating}
+                                        title="Remove 1 guest spot"
+                                        onClick={() =>
+                                          void handleUpdateAttendeeCharge(
+                                            attendee.clientId,
+                                            Math.max(
+                                              unitPricePence,
+                                              attendee.chargedPence - unitPricePence
+                                            )
+                                          )
+                                        }
+                                        className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-[10px] font-bold leading-none transition disabled:opacity-50"
+                                      >
+                                        −
+                                      </button>
+                                    )}
+                                    {unitPricePence > 0 && (
+                                      <button
+                                        type="button"
+                                        disabled={
+                                          isUpdating ||
+                                          attendee.chargedPence + unitPricePence > 50000
+                                        }
+                                        title={`Add a guest (+£${(unitPricePence / 100).toFixed(2)})`}
+                                        onClick={() =>
+                                          void handleUpdateAttendeeCharge(
+                                            attendee.clientId,
+                                            attendee.chargedPence + unitPricePence
+                                          )
+                                        }
+                                        className="px-1.5 py-0.5 rounded bg-cyan-950/80 hover:bg-cyan-900/80 text-cyan-300 border border-cyan-800/70 text-[10px] font-bold leading-none transition disabled:opacity-50"
+                                      >
+                                        + Guest
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      disabled={isUpdating}
+                                      title="Edit custom charge"
+                                      onClick={() => {
+                                        setEditingChargeClientId(attendee.clientId);
+                                        setEditingChargePounds(
+                                          (attendee.chargedPence / 100).toFixed(2)
+                                        );
+                                      }}
+                                      className="p-0.5 rounded text-slate-400 hover:text-cyan-300 hover:bg-slate-800 transition disabled:opacity-50"
+                                    >
+                                      <Edit3 className="w-3 h-3" />
+                                    </button>
+                                  </span>
+                                );
+                              })()}
+                          </>
+                        )}
                       </div>
 
                       {/* Weekly Pass Cash / Monzo Settlement Strip */}

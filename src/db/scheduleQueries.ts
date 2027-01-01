@@ -1381,9 +1381,16 @@ export async function updateAttendeePaymentAndAttendance(
     paymentMode?: 'SINGLE_MONZO' | 'SINGLE_CASH' | 'ACCOUNT_CREDIT' | 'WEEKLY_BUNDLE';
     unlinkPayment?: boolean;
     bundlePaymentMethod?: 'CASH' | 'MONZO' | 'UNPAID';
+    chargedPence?: number | null;
   },
   database = db
 ) {
+  if (data.chargedPence !== undefined && data.chargedPence !== null) {
+    const parsed = Number(data.chargedPence);
+    if (!Number.isFinite(parsed) || parsed < 0 || parsed > 50000) {
+      throw new Error('Charge amount must be between £0.00 and £500.00');
+    }
+  }
   const [groupClass] = await database
     .select()
     .from(schema.groupClasses)
@@ -1567,13 +1574,44 @@ export async function updateAttendeePaymentAndAttendance(
     }
   }
 
-  const chargedPence = computeClassAttendanceChargePence({
+  const baseSingleChargePence = computeClassAttendanceChargePence({
     title: groupClass.title,
     singleClassPricePence: groupClass.singleClassPricePence,
     paymentMode,
     hasActiveWeeklyBundle: Boolean(existingBundle),
     isEligibleBundleDay: isEligibleDay,
   });
+
+  let chargedPence = baseSingleChargePence;
+  if (paymentMode === 'WEEKLY_BUNDLE') {
+    chargedPence = 0;
+  } else if (data.chargedPence !== undefined) {
+    chargedPence =
+      data.chargedPence === null ? baseSingleChargePence : Math.round(Number(data.chargedPence));
+  } else if (
+    existingAttendance &&
+    existingAttendance.paymentMode !== 'WEEKLY_BUNDLE' &&
+    existingAttendance.chargedPence > 0
+  ) {
+    const prevDefaultPence = computeClassAttendanceChargePence({
+      title: groupClass.title,
+      singleClassPricePence: groupClass.singleClassPricePence,
+      paymentMode: existingAttendance.paymentMode as ClassPaymentMode,
+      hasActiveWeeklyBundle: Boolean(existingBundle),
+      isEligibleBundleDay: isEligibleDay,
+    });
+    if (existingAttendance.chargedPence !== prevDefaultPence) {
+      if (
+        prevDefaultPence > 0 &&
+        existingAttendance.chargedPence % prevDefaultPence === 0
+      ) {
+        const multiplier = existingAttendance.chargedPence / prevDefaultPence;
+        chargedPence = Math.round(multiplier * baseSingleChargePence);
+      } else {
+        chargedPence = existingAttendance.chargedPence;
+      }
+    }
+  }
 
   // Synchronize linked CASH payment while preserving explicitly reconciled MONZO_TRANSFER links
   let linkedPaymentId: string | null = existingAttendance?.linkedPaymentId ?? null;
